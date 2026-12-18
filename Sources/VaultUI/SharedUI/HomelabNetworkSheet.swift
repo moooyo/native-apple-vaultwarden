@@ -30,6 +30,163 @@ struct HomelabNetworkSheet: View {
     }
 
     var body: some View {
+        Group {
+            #if os(macOS)
+            macBody
+            #else
+            iosBody
+            #endif
+        }
+        .task {
+            switch mode {
+            case .accountSettings(let store):
+                let headers = await store.engine.customHeaders()
+                activeHeaderNames = headers.keys.sorted()
+            case .preLogin(let loginVM):
+                if let parsed = try? parseCustomHeadersText(loginVM.customHeadersText) {
+                    activeHeaderNames = parsed.keys.sorted()
+                }
+            }
+        }
+        .onDisappear { replacementHeadersText = "" }
+    }
+
+    #if os(macOS)
+    private var macBody: some View {
+        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Homelab Networking", bundle: .module)
+                .font(.system(size: 16, weight: .bold))
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let error = localError {
+                        ErrorBannerView(message: error, isInline: true)
+                    }
+
+                    Text("Custom HTTP Headers", bundle: .module)
+                        .font(VaultTokens.Typography.macSectionHeader)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    VStack(spacing: 0) {
+                        if !activeHeaderNames.isEmpty && !shouldClearHeaders {
+                            HStack(spacing: 12) {
+                                Text("Active Headers", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(activeHeaderNames.joined(separator: ", "))
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            Divider().padding(.leading, 12)
+                        }
+
+                        HStack {
+                            Toggle(isOn: $shouldReplaceHeaders) {
+                                Text("Set or Replace Custom Headers", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                            }
+                            .toggleStyle(.checkbox)
+                            .onChange(of: shouldReplaceHeaders) { _, replacing in if replacing { shouldClearHeaders = false } }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+
+                        if shouldReplaceHeaders {
+                            Divider().padding(.leading, 12)
+                            TextField("", text: $replacementHeadersText, axis: .vertical)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                .lineLimit(3...5)
+                                .autocorrectionDisabled()
+                                .privacySensitive()
+                                .macPlaceholder(when: replacementHeadersText.isEmpty, alignment: .topLeading, singleLine: false) {
+                                    Text(verbatim: "CF-Access-Client-Id: value")
+                                        .font(.system(size: 12, design: .monospaced))
+                                }
+                                .accessibilityLabel(Text("Headers (Name: Value)", bundle: .module))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                        }
+
+                        if !activeHeaderNames.isEmpty && !shouldClearHeaders {
+                            Divider().padding(.leading, 12)
+                            HStack {
+                                Button(role: .destructive) {
+                                    shouldClearHeaders = true
+                                    shouldReplaceHeaders = false
+                                    replacementHeadersText = ""
+                                } label: {
+                                    Text("Clear Custom Headers", bundle: .module)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.red)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    Text("Header values (such as Cloudflare Access service tokens) are stored exclusively in Keychain and are never displayed back.", bundle: .module)
+                        .font(VaultTokens.Typography.macFootnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button(role: .cancel) {
+                    replacementHeadersText = ""
+                    onDismiss()
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .keyboardShortcut(.cancelAction)
+
+                Button { Task { await saveChanges() } } label: {
+                    if isSaving {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel(Text("Saving…", bundle: .module))
+                    } else {
+                        Text("Save", bundle: .module)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .disabled(isSaving)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 480, height: 320)
+        .background(VaultTokens.Colors.groupedBackground)
+    }
+    #endif
+
+    private var iosBody: some View {
         NavigationStack {
             Form {
                 if let error = localError {
@@ -51,7 +208,7 @@ struct HomelabNetworkSheet: View {
                     .onChange(of: shouldReplaceHeaders) { _, replacing in if replacing { shouldClearHeaders = false } }
 
                     if shouldReplaceHeaders {
-                        TextField(text: $replacementHeadersText, prompt: Text("CF-Access-Client-Id: value", bundle: .module), axis: .vertical) {
+                        TextField(text: $replacementHeadersText, prompt: Text(verbatim: "CF-Access-Client-Id: value"), axis: .vertical) {
                             Text("Headers (Name: Value)", bundle: .module)
                         }
                         .font(VaultTokens.Typography.footnote.monospaced())
@@ -96,22 +253,7 @@ struct HomelabNetworkSheet: View {
                     .disabled(isSaving)
                 }
             }
-            .task {
-                switch mode {
-                case .accountSettings(let store):
-                    let headers = await store.engine.customHeaders()
-                    activeHeaderNames = headers.keys.sorted()
-                case .preLogin(let loginVM):
-                    if let parsed = try? parseCustomHeadersText(loginVM.customHeadersText) {
-                        activeHeaderNames = parsed.keys.sorted()
-                    }
-                }
-            }
-            .onDisappear { replacementHeadersText = "" }
         }
-        #if os(macOS)
-        .frame(minWidth: 440, minHeight: 320)
-        #endif
     }
 
     private func saveChanges() async {

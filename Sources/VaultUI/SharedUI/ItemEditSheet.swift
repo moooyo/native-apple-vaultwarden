@@ -205,7 +205,8 @@ public struct ItemEditSheet: View {
                         iosSectionTitle("Login Credentials")
                         iosGroupCard {
                             iosFieldRow("Username") {
-                                TextField("name@example.com", text: $viewModel.username)
+                                TextField("", text: $viewModel.username, prompt: Text(verbatim: "name@example.com"))
+                                    .labelsHidden()
                                     .textFieldStyle(.plain)
                                     .textContentType(.username)
                                     .textInputAutocapitalization(.never)
@@ -260,7 +261,8 @@ public struct ItemEditSheet: View {
                             Divider().padding(.leading, 16)
 
                             iosFieldRow("Codes") {
-                                TextField(String(localized: "Authenticator key", bundle: .module), text: $viewModel.totp)
+                                TextField("", text: $viewModel.totp, prompt: Text("Authenticator key", bundle: .module))
+                                    .labelsHidden()
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
                                     .textInputAutocapitalization(.never)
@@ -336,12 +338,14 @@ public struct ItemEditSheet: View {
                             Divider().padding(.leading, 16)
                             iosFieldRow("Expiration") {
                                 HStack(spacing: 6) {
-                                    TextField(String(localized: "MM", bundle: .module), text: $viewModel.cardExpMonth)
+                                    TextField("", text: $viewModel.cardExpMonth, prompt: Text("MM", bundle: .module))
+                                        .labelsHidden()
                                         .textFieldStyle(.plain)
                                         .keyboardType(.numberPad)
                                         .frame(width: 46)
                                     Text("/").foregroundStyle(.secondary)
-                                    TextField(String(localized: "YYYY", bundle: .module), text: $viewModel.cardExpYear)
+                                    TextField("", text: $viewModel.cardExpYear, prompt: Text("YYYY", bundle: .module))
+                                        .labelsHidden()
                                         .textFieldStyle(.plain)
                                         .keyboardType(.numberPad)
                                         .frame(width: 68)
@@ -385,7 +389,8 @@ public struct ItemEditSheet: View {
                             }
                             Divider().padding(.leading, 16)
                             iosFieldRow("Passport Number") {
-                                TextField(String(localized: "Passport or ID number", bundle: .module), text: $viewModel.identityPassportNumber)
+                                TextField("", text: $viewModel.identityPassportNumber, prompt: Text("Passport or ID number", bundle: .module))
+                                    .labelsHidden()
                                     .textFieldStyle(.plain)
                             }
                         }
@@ -459,10 +464,12 @@ public struct ItemEditSheet: View {
                                 ForEach($viewModel.fields) { $field in
                                     Divider().padding(.leading, 16)
                                     HStack(spacing: 8) {
-                                        TextField(String(localized: "Field Name", bundle: .module), text: $field.name)
+                                        TextField("", text: $field.name, prompt: Text("Field Name", bundle: .module))
+                                            .labelsHidden()
                                             .textFieldStyle(.plain)
                                             .frame(width: 100)
-                                        TextField(String(localized: "Value", bundle: .module), text: $field.value)
+                                        TextField("", text: $field.value, prompt: Text("Value", bundle: .module))
+                                            .labelsHidden()
                                             .textFieldStyle(.plain)
                                         Button(role: .destructive) { viewModel.removeCustomField(id: field.id) } label: {
                                             Image(systemName: "minus.circle.fill").foregroundStyle(.red)
@@ -729,42 +736,54 @@ public struct ItemEditSheet: View {
                                 }
 
                         case .card:
-                            macFormRow("Cardholder Name") { TextField("", text: $viewModel.cardholderName).textFieldStyle(.plain) }
+                            macFormRow("Cardholder Name") { TextField("", text: $viewModel.cardholderName).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Brand") { TextField("", text: $viewModel.cardBrand).textFieldStyle(.plain) }
+                            macFormRow("Brand") { TextField("", text: $viewModel.cardBrand).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Card Number") { TextField("", text: $viewModel.cardNumber).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Card Number") { TextField("", text: $viewModel.cardNumber).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
                             Divider().padding(.leading, 12)
                             macFormRow("Expiration") {
                                 HStack(spacing: 6) {
-                                    TextField("MM", text: $viewModel.cardExpMonth).textFieldStyle(.plain).frame(width: 40)
+                                    TextField("", text: $viewModel.cardExpMonth)
+                                        .labelsHidden()
+                                        .textFieldStyle(.plain)
+                                        .macPlaceholder(when: viewModel.cardExpMonth.isEmpty) {
+                                            Text("MM", bundle: .module).font(VaultTokens.Typography.macBody)
+                                        }
+                                        .frame(width: 28)
                                     Text("/").foregroundStyle(.secondary)
-                                    TextField("YYYY", text: $viewModel.cardExpYear).textFieldStyle(.plain).frame(width: 60)
+                                    TextField("", text: $viewModel.cardExpYear)
+                                        .labelsHidden()
+                                        .textFieldStyle(.plain)
+                                        .macPlaceholder(when: viewModel.cardExpYear.isEmpty) {
+                                            Text("YYYY", bundle: .module).font(VaultTokens.Typography.macBody)
+                                        }
+                                        .frame(width: 60)
                                     Spacer()
                                 }
                             }
                             Divider().padding(.leading, 12)
-                            macFormRow("Security Code") { SecureField("", text: $viewModel.cardCode).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Security Code") { SecureField("", text: $viewModel.cardCode).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
 
                         case .identity:
-                            macFormRow("First Name") { TextField("", text: $viewModel.identityFirstName).textFieldStyle(.plain) }
+                            macFormRow("First Name") { TextField("", text: $viewModel.identityFirstName).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Last Name") { TextField("", text: $viewModel.identityLastName).textFieldStyle(.plain) }
+                            macFormRow("Last Name") { TextField("", text: $viewModel.identityLastName).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Company") { TextField("", text: $viewModel.identityCompany).textFieldStyle(.plain) }
+                            macFormRow("Company") { TextField("", text: $viewModel.identityCompany).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Passport Number") { TextField("", text: $viewModel.identityPassportNumber).textFieldStyle(.plain) }
+                            macFormRow("Passport Number") { TextField("", text: $viewModel.identityPassportNumber).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Email") { TextField("", text: $viewModel.identityEmail).textFieldStyle(.plain) }
+                            macFormRow("Email") { TextField("", text: $viewModel.identityEmail).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Country") { TextField("", text: $viewModel.identityCountry).textFieldStyle(.plain) }
+                            macFormRow("Country") { TextField("", text: $viewModel.identityCountry).labelsHidden().textFieldStyle(.plain) }
 
                         case .sshKey:
-                            macFormRow("Private Key") { TextField("", text: $viewModel.sshPrivateKey).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Private Key") { TextField("", text: $viewModel.sshPrivateKey).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Public Key") { TextField("", text: $viewModel.sshPublicKey).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Public Key") { TextField("", text: $viewModel.sshPublicKey).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Fingerprint") { TextField("", text: $viewModel.sshKeyFingerprint).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Fingerprint") { TextField("", text: $viewModel.sshKeyFingerprint).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
 
                         case .secureNote:
                             EmptyView()

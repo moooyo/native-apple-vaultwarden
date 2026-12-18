@@ -199,7 +199,8 @@ struct AutoFillPickerView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField(String(localized: "Name, username, or website", bundle: .vaultUI), text: $model.searchText)
+                TextField("", text: $model.searchText, prompt: Text("Name, username, or website", bundle: .vaultUI))
+                    .labelsHidden()
                     .textFieldStyle(.plain)
                     .focused($isSearchFocused)
                     .autocorrectionDisabled()
@@ -262,7 +263,8 @@ struct AutoFillPickerView: View {
                 if model.canUnlock {
                     if showPasswordUnlock {
                         VStack(spacing: 10) {
-                            SecureField(String(localized: "Master Password", bundle: .vaultUI), text: $model.passwordFallback)
+                            SecureField("", text: $model.passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(maxWidth: 280)
                                 .onSubmit { submitPasswordFallback() }

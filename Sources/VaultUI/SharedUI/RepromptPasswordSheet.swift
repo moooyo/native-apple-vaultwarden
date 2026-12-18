@@ -31,6 +31,109 @@ public struct RepromptPasswordSheet: View {
     }
 
     public var body: some View {
+        Group {
+            #if os(macOS)
+            macBody
+            #else
+            iosBody
+            #endif
+        }
+        .sensoryFeedback(.error, trigger: failCount)
+        .onAppear { isPasswordFocused = true }
+        .onDisappear { password = "" }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { password = "" } }
+    }
+
+    #if os(macOS)
+    private var macBody: some View {
+        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            title
+                .font(.system(size: 16, weight: .bold))
+
+            if let errorMessage {
+                ErrorBannerView(message: errorMessage, isInline: true)
+            }
+
+            HStack(spacing: 8) {
+                Group {
+                    if showPassword {
+                        TextField("", text: $password)
+                    } else {
+                        SecureField("", text: $password)
+                    }
+                }
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .macPlaceholder(when: password.isEmpty) {
+                    Text("Enter master password", bundle: .module)
+                        .font(.system(size: 14))
+                }
+                .accessibilityLabel(Text("Master Password", bundle: .module))
+                .textContentType(.password)
+                .privacySensitive()
+                .autocorrectionDisabled()
+                .focused($isPasswordFocused)
+                .onSubmit { submit() }
+
+                Button { showPassword.toggle() } label: {
+                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
+                .accessibilityLabel(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(VaultTokens.Colors.cardBackground, in: cardShape)
+            .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+            message
+                .font(VaultTokens.Typography.macFootnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Spacer()
+                Button(role: .cancel) {
+                    password = ""
+                    onCancel()
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .keyboardShortcut(.cancelAction)
+
+                Button { submit() } label: {
+                    if isVerifying {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel(Text("Verifying…", bundle: .module))
+                    } else {
+                        Text("Verify", bundle: .module)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .disabled(password.isEmpty || isVerifying)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420, height: 210)
+        .background(VaultTokens.Colors.groupedBackground)
+    }
+    #endif
+
+    private var iosBody: some View {
         NavigationStack {
             Form {
                 if let errorMessage {
@@ -97,14 +200,7 @@ public struct RepromptPasswordSheet: View {
                     .disabled(password.isEmpty || isVerifying)
                 }
             }
-            .sensoryFeedback(.error, trigger: failCount)
-            .onAppear { isPasswordFocused = true }
-            .onDisappear { password = "" }
-            .onChange(of: scenePhase) { _, phase in if phase != .active { password = "" } }
         }
-        #if os(macOS)
-        .frame(minWidth: 380, idealWidth: 420, minHeight: 200)
-        #endif
     }
 
     private func submit() {

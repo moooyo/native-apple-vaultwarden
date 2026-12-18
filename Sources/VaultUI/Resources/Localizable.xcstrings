@@ -6142,7 +6142,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建登录信息"
+            "value": "新建登录项"
           }
         }
       }
@@ -9604,7 +9604,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "需要两步验证。"
+            "value": "需要完成两步验证。"
           }
         }
       }
@@ -10875,6 +10875,150 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten."
+          }
+        }
+      }
+    },
+    "Never synced": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从未"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never synced"
+          }
+        }
+      }
+    },
+    "No account is signed in.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未登录任何账户。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No account is signed in."
+          }
+        }
+      }
+    },
+    "Vault is locked. Unlock it to continue.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库已锁定，请先解锁后再继续。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault is locked. Unlock it to continue."
+          }
+        }
+      }
+    },
+    "Incorrect email or master password.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮箱地址或主密码不正确。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incorrect email or master password."
+          }
+        }
+      }
+    },
+    "Your session expired. Sign in again to reconnect.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录会话已过期，请重新登录。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your session expired. Sign in again to reconnect."
+          }
+        }
+      }
+    },
+    "Master password confirmation is required for this item.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看或操作此条目需要重新验证主密码。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Master password confirmation is required for this item."
+          }
+        }
+      }
+    },
+    "The requested vault item could not be found.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到请求的保险库条目。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The requested vault item could not be found."
+          }
+        }
+      }
+    },
+    "You appear to be offline. Connect to your server to make changes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前似乎处于离线状态，请连接服务器后再进行更改。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You appear to be offline. Connect to your server to make changes."
+          }
+        }
+      }
+    },
+    "The operation was cancelled.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作已取消。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The operation was cancelled."
           }
         }
       }

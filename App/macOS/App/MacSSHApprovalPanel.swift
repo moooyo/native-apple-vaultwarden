@@ -214,11 +214,13 @@ private struct MacSSHApprovalPanelView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(
-                        request.isVaultLocked
-                            ? String(localized: "Unlock OpenVault to sign SSH request", bundle: .vaultUI)
-                            : String(localized: "\(callingAppName) wants to use your SSH key", bundle: .vaultUI)
-                    )
+                    Group {
+                        if request.isVaultLocked {
+                            Text("Unlock OpenVault to sign SSH request", bundle: .vaultUI)
+                        } else {
+                            Text("\(callingAppName) wants to use your SSH key", bundle: .vaultUI)
+                        }
+                    }
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -276,17 +278,27 @@ private struct MacSSHApprovalPanelView: View {
         VStack(spacing: 8) {
             if request.isVaultLocked && showPasswordField {
                 HStack(spacing: 6) {
-                    SecureField(String(localized: "Master Password", bundle: .vaultUI), text: $password)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 14))
-                        .focused($isPasswordFocused)
-                        .onSubmit { unlockAndApproveWithPassword() }
-                        .onExitCommand {
-                            if store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable && password.isEmpty {
-                                showPasswordField = false
-                                isKeyCaptureFocused = true
-                            }
+                    ZStack(alignment: .leading) {
+                        if password.isEmpty {
+                            Text("Master Password", bundle: .vaultUI)
+                                .font(.system(size: 14))
+                                .foregroundStyle(VaultTokens.Colors.placeholderText)
+                                .allowsHitTesting(false)
                         }
+                        SecureField("", text: $password)
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14))
+                            .accessibilityLabel(Text("Master Password", bundle: .vaultUI))
+                            .focused($isPasswordFocused)
+                            .onSubmit { unlockAndApproveWithPassword() }
+                            .onExitCommand {
+                                if store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable && password.isEmpty {
+                                    showPasswordField = false
+                                    isKeyCaptureFocused = true
+                                }
+                            }
+                    }
 
                     Button { unlockAndApproveWithPassword() } label: {
                         Group {

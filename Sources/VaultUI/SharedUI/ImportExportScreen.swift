@@ -555,8 +555,13 @@ public struct MacExportSheet: View {
                         Text("File Password", bundle: .module).font(VaultTokens.Typography.macBody)
                         Spacer()
                         SecureField("", text: $filePassword)
+                            .labelsHidden()
                             .textFieldStyle(.plain)
                             .multilineTextAlignment(.trailing)
+                            .macPlaceholder(when: filePassword.isEmpty, alignment: .trailing) {
+                                Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
+                            }
+                            .accessibilityLabel(Text("File Password", bundle: .module))
                             .frame(width: 240)
                     }
                     .padding(.horizontal, 12)
@@ -567,8 +572,13 @@ public struct MacExportSheet: View {
                         Text("Confirm File Password", bundle: .module).font(VaultTokens.Typography.macBody)
                         Spacer()
                         SecureField("", text: $confirmFilePassword)
+                            .labelsHidden()
                             .textFieldStyle(.plain)
                             .multilineTextAlignment(.trailing)
+                            .macPlaceholder(when: confirmFilePassword.isEmpty, alignment: .trailing) {
+                                Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                            }
+                            .accessibilityLabel(Text("Confirm File Password", bundle: .module))
                             .frame(width: 240)
                     }
                     .padding(.horizontal, 12)
