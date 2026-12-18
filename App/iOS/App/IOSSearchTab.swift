@@ -103,7 +103,7 @@ struct IOSSearchScreen: View {
             } header: {
                 Text("Browse by Type", bundle: .vaultUI)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
                     .textCase(nil)
             }
 
@@ -232,7 +232,7 @@ struct IOSSearchScreen: View {
             }
         }
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color(uiColor: .secondaryLabel))
         .textCase(nil)
     }
 

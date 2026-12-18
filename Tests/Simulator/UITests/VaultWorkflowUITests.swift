@@ -110,8 +110,14 @@ final class VaultWorkflowUITests: XCTestCase {
         continueAfterFailure = true
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         let landscape = environment["OPENVAULT_SIM_LANDSCAPE"] == "1"
-        let prefix = isPad ? "iPad" : "iPhone"
+        let isZh = environment["OPENVAULT_SIM_LOCALE"] == "zh-Hans"
+        let langArgs = isZh
+            ? ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+            : ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        let prefix = (isPad ? "iPad" : "iPhone") + (isZh ? "-zh" : "")
         let timeout: TimeInterval = 10
+
+        func L(_ en: String, _ zh: String) -> String { isZh ? zh : en }
 
         func capture(_ app: XCUIApplication, _ name: String) {
             let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -120,20 +126,26 @@ final class VaultWorkflowUITests: XCTestCase {
             add(screenshot)
         }
 
-        // 1. Login Screen
+        // 1. Login Screen + Server Menu
         let loginApp = XCUIApplication()
-        loginApp.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "--walkthrough-signed-out"]
+        loginApp.launchArguments = langArgs + ["--walkthrough-signed-out"]
         loginApp.launch()
         if isPad && landscape { XCUIDevice.shared.orientation = .landscapeLeft }
         let emailField = loginApp.textFields.firstMatch
         if emailField.waitForExistence(timeout: timeout) {
             capture(loginApp, "01-Login")
+            let serverMenu = loginApp.descendants(matching: .any)["login-server-menu"].firstMatch
+            if serverMenu.exists && serverMenu.isHittable {
+                serverMenu.tap()
+                usleep(400_000)
+                capture(loginApp, "01b-Login-ServerMenu")
+            }
         }
         loginApp.terminate()
 
         // 2. Rich Vault: Unlock Screen -> Unlocked Workspace
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "--walkthrough-rich-vault"]
+        app.launchArguments = langArgs + ["--walkthrough-rich-vault"]
         app.launch()
         if isPad && landscape { XCUIDevice.shared.orientation = .landscapeLeft }
 
@@ -143,31 +155,31 @@ final class VaultWorkflowUITests: XCTestCase {
 
         password.tap()
         password.typeText("SimulatorFixture123!")
-        app.buttons["Unlock"].firstMatch.tap()
+        app.buttons[L("Unlock", "解锁")].firstMatch.tap()
 
         let githubVisible = app.staticTexts["GitHub"].firstMatch
         XCTAssertTrue(githubVisible.waitForExistence(timeout: timeout), "Expected rich seeded vault.")
         capture(app, "03-Vault-Main")
 
         // 3. Filter chip interaction (verify pure-white count + collapsed overview on iPhone)
-        let loginChip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Login")).firstMatch
+        let loginChip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", L("Login", "登录"))).firstMatch
         if loginChip.exists && loginChip.isHittable {
             loginChip.tap()
             usleep(400_000)
             capture(app, "04-Vault-Filter-Login")
-            let allChip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "All")).firstMatch
+            let allChip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", L("All", "全部"))).firstMatch
             if allChip.exists && allChip.isHittable { allChip.tap() }
             usleep(300_000)
         }
 
         // 4. Vault Search
-        let searchBtn = app.buttons["Search"].firstMatch
+        let searchBtn = app.buttons[L("Search", "搜索")].firstMatch
         if searchBtn.exists && searchBtn.isHittable {
             searchBtn.tap()
             usleep(450_000)
             capture(app, "05-Vault-Search")
             if isPad {
-                let closeBtn = app.buttons["Close"].firstMatch
+                let closeBtn = app.buttons[L("Close", "关闭")].firstMatch
                 if closeBtn.exists && closeBtn.isHittable { closeBtn.tap() }
             } else {
                 let backBtn = app.navigationBars.buttons.element(boundBy: 0)
@@ -176,7 +188,7 @@ final class VaultWorkflowUITests: XCTestCase {
             usleep(350_000)
         }
 
-        // 5. Login Detail & In-Place Edit (tap GitHub in Pinned on iPhone or list on iPad)
+        // 5. Login Detail & In-Place Edit
         let githubTarget = app.descendants(matching: .any)["vault-item-walkthrough-github"].firstMatch
         let openGitHub = githubTarget.exists && githubTarget.isHittable ? githubTarget : githubVisible
         if openGitHub.waitForExistence(timeout: 5) {
@@ -184,12 +196,12 @@ final class VaultWorkflowUITests: XCTestCase {
             usleep(550_000)
             capture(app, "06-Detail-Login")
 
-            let editBtn = app.buttons["Edit"].firstMatch
+            let editBtn = app.buttons[L("Edit", "编辑")].firstMatch
             if editBtn.waitForExistence(timeout: 4) && editBtn.isHittable {
                 editBtn.tap()
                 usleep(450_000)
                 capture(app, "07-Detail-Login-Edit")
-                let cancelBtn = app.buttons["Cancel"].firstMatch
+                let cancelBtn = app.buttons[L("Cancel", "取消")].firstMatch
                 if cancelBtn.exists && cancelBtn.isHittable { cancelBtn.tap() }
                 usleep(350_000)
             }
@@ -214,7 +226,21 @@ final class VaultWorkflowUITests: XCTestCase {
             }
         }
 
-        // 7. SSH Key Detail
+        // 7. Card Detail
+        let cardRow = app.descendants(matching: .any)["vault-item-walkthrough-card"].firstMatch
+        for _ in 0..<2 where !cardRow.isHittable { app.swipeUp() }
+        if cardRow.waitForExistence(timeout: 3) && cardRow.isHittable {
+            cardRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            usleep(450_000)
+            capture(app, "08b-Detail-Card")
+            if !isPad {
+                let backBtn = app.navigationBars.buttons.element(boundBy: 0)
+                if backBtn.exists && backBtn.isHittable { backBtn.tap() }
+                usleep(350_000)
+            }
+        }
+
+        // 8. SSH Key Detail
         let sshRow = app.descendants(matching: .any)["vault-item-walkthrough-ssh"].firstMatch
         for _ in 0..<3 where !sshRow.isHittable { app.swipeUp() }
         if sshRow.waitForExistence(timeout: 3) && sshRow.isHittable {
@@ -228,11 +254,11 @@ final class VaultWorkflowUITests: XCTestCase {
             }
         }
 
-        // 8. Combined Trash & Archive (on iPhone)
+        // 9. Combined Trash & Archive (on iPhone)
         if !isPad {
             app.swipeUp()
             app.swipeUp()
-            let trashCell = app.staticTexts["Trash"].firstMatch
+            let trashCell = app.staticTexts[L("Trash", "回收站")].firstMatch
             if trashCell.exists && trashCell.isHittable {
                 trashCell.tap()
                 usleep(450_000)
@@ -245,13 +271,15 @@ final class VaultWorkflowUITests: XCTestCase {
             app.swipeDown()
         }
 
-        // 9. New Item Sheet
+        // 10. New Item Sheet
         let newItemBtn = app.descendants(matching: .any)["new-item-menu-button"].firstMatch
         if newItemBtn.exists && newItemBtn.isHittable {
             newItemBtn.tap()
             usleep(500_000)
             capture(app, "11-New-Item-Sheet")
-            let closeBtn = app.buttons["Cancel"].firstMatch.exists ? app.buttons["Cancel"].firstMatch : app.buttons["Close"].firstMatch
+            let closeBtn = app.buttons[L("Cancel", "取消")].firstMatch.exists
+                ? app.buttons[L("Cancel", "取消")].firstMatch
+                : app.buttons[L("Close", "关闭")].firstMatch
             if closeBtn.exists && closeBtn.isHittable {
                 closeBtn.tap()
             } else {
@@ -260,27 +288,40 @@ final class VaultWorkflowUITests: XCTestCase {
             usleep(450_000)
         }
 
-        // 10. Codes Tab
-        let codesTab = app.buttons["Codes"].firstMatch
+        // 11. Codes Tab
+        let codesTab = app.buttons[L("Codes", "验证码")].firstMatch
         if codesTab.exists && codesTab.isHittable {
             codesTab.tap()
             usleep(600_000)
             capture(app, "12-Codes")
         }
 
-        // 11. Send Tab + New Send Sheet
+        // 12. Send Tab + iPhone Send Detail Sheet + New Send Sheet
         let sendTab = app.buttons["Send"].firstMatch
         if sendTab.exists && sendTab.isHittable {
             sendTab.tap()
             usleep(500_000)
             capture(app, "13-Send")
 
-            let newSendBtn = app.buttons["New Send"].firstMatch
+            if !isPad {
+                let firstSend = app.staticTexts["Staging API Token"].firstMatch
+                if firstSend.exists && firstSend.isHittable {
+                    firstSend.tap()
+                    usleep(450_000)
+                    capture(app, "13b-Send-Detail")
+                    app.swipeDown(velocity: .fast)
+                    usleep(400_000)
+                }
+            }
+
+            let newSendBtn = app.buttons[L("New Send", "新建 Send")].firstMatch
             if newSendBtn.exists && newSendBtn.isHittable {
                 newSendBtn.tap()
                 usleep(500_000)
                 capture(app, "14-Send-New-Sheet")
-                let closeBtn = app.buttons["Close"].firstMatch.exists ? app.buttons["Close"].firstMatch : app.buttons["Cancel"].firstMatch
+                let closeBtn = app.buttons[L("Close", "关闭")].firstMatch.exists
+                    ? app.buttons[L("Close", "关闭")].firstMatch
+                    : app.buttons[L("Cancel", "取消")].firstMatch
                 if closeBtn.exists && closeBtn.isHittable {
                     closeBtn.tap()
                 } else {
@@ -290,41 +331,86 @@ final class VaultWorkflowUITests: XCTestCase {
             }
         }
 
-        // 12. Generator Tab (Password, Passphrase, Email Alias)
-        let genTab = app.buttons["Generator"].firstMatch
+        // 13. Generator Tab (Password, Passphrase, Email Alias, History)
+        let genTab = app.buttons[L("Generator", "生成器")].firstMatch
         if genTab.exists && genTab.isHittable {
             genTab.tap()
             usleep(500_000)
             capture(app, "15-Generator-Password")
 
-            let passphraseSeg = app.buttons["Passphrase"].firstMatch
+            let passphraseSeg = app.buttons[L("Passphrase", "口令")].firstMatch
             if passphraseSeg.exists && passphraseSeg.isHittable {
                 passphraseSeg.tap()
                 usleep(350_000)
                 capture(app, "16-Generator-Passphrase")
             }
 
-            let aliasSeg = app.buttons["Email Alias"].firstMatch
+            let aliasSeg = app.buttons[L("Username", "用户名")].firstMatch
             if aliasSeg.exists && aliasSeg.isHittable {
                 aliasSeg.tap()
                 usleep(350_000)
                 capture(app, "17-Generator-Alias")
             }
+
+            let historyBtn = app.buttons[L("Generation History", "生成历史")].firstMatch
+            if historyBtn.exists && historyBtn.isHittable {
+                historyBtn.tap()
+                usleep(450_000)
+                capture(app, "17b-Generator-History")
+                let doneBtn = app.buttons[L("Done", "完成")].firstMatch.exists
+                    ? app.buttons[L("Done", "完成")].firstMatch
+                    : app.buttons[L("Close", "关闭")].firstMatch
+                if doneBtn.exists && doneBtn.isHittable {
+                    doneBtn.tap()
+                } else if isPad {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
+                } else {
+                    app.swipeDown(velocity: .fast)
+                }
+                usleep(400_000)
+            }
         }
 
-        // 13. Account / Settings Tab + Import & Export
-        let accountTab = app.buttons["Account & Settings"].firstMatch
+        // 14. Account / Settings Tab + Sub-screens (Manage Folders, Security, Import & Export, About)
+        let accountTab = app.buttons[L("Account & Settings", "账户与设置")].firstMatch
         if accountTab.exists && accountTab.isHittable {
             accountTab.tap()
             usleep(500_000)
             capture(app, "18-Settings")
 
-            let importExportRow = app.staticTexts["Import & Export"].firstMatch
+            let importExportRow = app.staticTexts[L("Import & Export", "导入与导出")].firstMatch
             if !importExportRow.isHittable { app.swipeUp() }
             if importExportRow.exists && importExportRow.isHittable {
                 importExportRow.tap()
                 usleep(450_000)
                 capture(app, "19-Import-Export")
+                if !isPad {
+                    let backBtn = app.navigationBars.buttons.element(boundBy: 0)
+                    if backBtn.exists && backBtn.isHittable { backBtn.tap() }
+                    usleep(350_000)
+                }
+            }
+
+            let foldersRow = app.staticTexts[L("Manage Folders", "管理文件夹")].firstMatch.exists
+                ? app.staticTexts[L("Manage Folders", "管理文件夹")].firstMatch
+                : app.staticTexts[L("Folders", "文件夹")].firstMatch
+            if foldersRow.exists && foldersRow.isHittable {
+                foldersRow.tap()
+                usleep(450_000)
+                capture(app, "20-Settings-Folders")
+                if !isPad {
+                    let backBtn = app.navigationBars.buttons.element(boundBy: 0)
+                    if backBtn.exists && backBtn.isHittable { backBtn.tap() }
+                    usleep(350_000)
+                }
+            }
+
+            let aboutRow = app.staticTexts[L("About", "关于")].firstMatch
+            if !aboutRow.isHittable { app.swipeUp() }
+            if aboutRow.exists && aboutRow.isHittable {
+                aboutRow.tap()
+                usleep(450_000)
+                capture(app, "21-Settings-About")
             }
         }
     }

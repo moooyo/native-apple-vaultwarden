@@ -233,6 +233,7 @@ struct MacVaultDetailColumnView: View {
                     store: store,
                     cipherID: selectedID,
                     infoCommandTrigger: appState.infoCommandTrigger,
+                    editCommandTrigger: appState.editCommandTrigger,
                     onEdit: { cipher, repromptPassword in
                         appState.beginEditing(cipher: cipher, repromptPassword: repromptPassword)
                     },

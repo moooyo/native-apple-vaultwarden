@@ -162,7 +162,7 @@ private struct OpenVaultCommands: Commands {
             Button {
                 revealMainWindow()
                 appState.sidebarSelection = .send
-            } label: { Text("Send", bundle: .vaultUI) }
+            } label: { Text("New Send", bundle: .vaultUI) }
             .disabled(!isUnlocked)
 
             Divider()
@@ -275,6 +275,7 @@ private struct OpenVaultCommands: Commands {
                     store.softDelete(item: item)
                 }
             } label: { Text("Move to Trash", bundle: .vaultUI) }
+            .keyboardShortcut(.delete, modifiers: .command)
             .disabled(!hasActiveSelection)
 
             Divider()
@@ -302,6 +303,7 @@ private struct MacRootSceneView: View {
             MacMainWorkspaceView(appState: appState, store: store, account: account)
         }
         .frame(minWidth: 560, minHeight: 500)
+        .background(MacWindowModeConfigurator(isCompactLogin: store.phase == .signedOut))
         .animation(
             VaultMotion.smooth(reduceMotion: reduceMotion),
             value: store.isUnlocked
@@ -353,5 +355,57 @@ private struct MacSettingsHostView: View {
             }
         }
         .macScreenCaptureProtected()
+    }
+}
+
+/// Switches the main macOS window cleanly between the fixed `560×500` Login window (`Mac-Login.dc.html`,
+/// non-resizable with disabled zoom button) and the resizable `1280×800` main Vault workspace.
+private struct MacWindowModeConfigurator: NSViewRepresentable {
+    let isCompactLogin: Bool
+
+    final class Coordinator {
+        var lastCompactState: Bool?
+        var savedWorkspaceFrame: NSRect?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            guard context.coordinator.lastCompactState != isCompactLogin else { return }
+            let previous = context.coordinator.lastCompactState
+            context.coordinator.lastCompactState = isCompactLogin
+
+            if isCompactLogin {
+                if previous == false, window.frame.width >= 760 {
+                    context.coordinator.savedWorkspaceFrame = window.frame
+                }
+                window.styleMask.remove(.resizable)
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                let size = NSSize(width: 560, height: 500)
+                window.contentMinSize = size
+                window.contentMaxSize = size
+                window.setContentSize(size)
+                window.center()
+            } else {
+                window.styleMask.insert(.resizable)
+                window.standardWindowButton(.zoomButton)?.isEnabled = true
+                window.titleVisibility = .visible
+                window.titlebarAppearsTransparent = false
+                window.contentMinSize = NSSize(width: 820, height: 540)
+                window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                if let saved = context.coordinator.savedWorkspaceFrame {
+                    window.setFrame(saved, display: true, animate: true)
+                } else if window.frame.width < 820 || window.frame.height < 540 {
+                    window.setContentSize(NSSize(width: 1280, height: 800))
+                    window.center()
+                }
+            }
+        }
     }
 }

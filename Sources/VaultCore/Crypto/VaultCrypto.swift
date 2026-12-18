@@ -241,8 +241,8 @@ public enum VaultCrypto {
                 let brand = nonEmpty(try? decryptOptional(card.brand, using: key))
                 let holder = nonEmpty(try? decryptOptional(card.cardholderName, using: key))
                 let last4: String? = card.number.flatMap { try? decryptCardLastFourDigits($0, using: key) }
-                let parts = [brand, last4.map { "•••• \($0)" }, holder].compactMap { $0 }
-                subtitle = parts.isEmpty ? nil : parts.joined(separator: " · ")
+                let primaryParts = [brand, last4.map { "•••• \($0)" }].compactMap { $0 }
+                subtitle = primaryParts.isEmpty ? holder : primaryParts.joined(separator: " ")
                 addTerm(brand)
                 addTerm(holder)
                 addTerm(last4)
@@ -272,14 +272,23 @@ public enum VaultCrypto {
         case .sshKey:
             if let ssh = cipher.sshKey {
                 let fp = nonEmpty(try? decryptOptional(ssh.keyFingerprint, using: key))
-                subtitle = fp
                 addTerm(fp)
+                var parsedAlgorithm: String?
                 if let pub = nonEmpty(try? decryptOptional(ssh.publicKey, using: key)) {
                     let parts = pub.split(whereSeparator: \.isWhitespace)
+                    if let keyTypeToken = parts.first {
+                        let lower = keyTypeToken.lowercased()
+                        if lower.contains("ed25519") { parsedAlgorithm = "ed25519" }
+                        else if lower.contains("rsa") { parsedAlgorithm = "rsa" }
+                        else if lower.contains("ecdsa") { parsedAlgorithm = "ecdsa" }
+                        else { parsedAlgorithm = String(keyTypeToken) }
+                        addTerm(parsedAlgorithm)
+                    }
                     if parts.count >= 3 {
                         addTerm(parts.dropFirst(2).joined(separator: " "))
                     }
                 }
+                subtitle = parsedAlgorithm ?? fp
             }
         }
 

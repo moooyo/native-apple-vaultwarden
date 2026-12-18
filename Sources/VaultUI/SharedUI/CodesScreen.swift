@@ -20,6 +20,7 @@ public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
 public struct CodesScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var contrast
     #if !os(macOS)
@@ -116,6 +117,13 @@ public struct CodesScreen: View {
         .task(id: store.vaultRevision) {
             guard scenePhase == .active else { return }
             await loadCodes(at: Date())
+        }
+        .onAppear {
+            guard scenePhase == .active else { return }
+            let now = Date()
+            if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+                Task { await loadCodes(at: now) }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
@@ -214,16 +222,17 @@ public struct CodesScreen: View {
             HStack(spacing: 10) {
                 entry.item.tileBadge(size: 30, showWebsiteIcons: store.policy.showWebsiteIcons)
                 VStack(alignment: .leading, spacing: 1) {
+                    let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
                     Text(entry.item.name)
                         .font(VaultTokens.Typography.macBodySemibold)
-                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .foregroundStyle(isSelected ? onFill : Color.primary)
                         .lineLimit(1)
                     Text(codeStr)
                         .font(.system(size: 15, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(
                             isSelected
-                                ? Color.white
+                                ? onFill
                                 : (expiring ? VaultTokens.Colors.expiring : Color.primary)
                         )
                         .privacySensitive()
@@ -402,10 +411,7 @@ public struct CodesScreen: View {
 
         return ScrollView {
             VStack(spacing: 0) {
-                ForEach(Array(displayed.enumerated()), id: \.element.id) { index, entry in
-                    if index > 0 {
-                        Divider().padding(.leading, 68)
-                    }
+                ForEach(displayed) { entry in
                     phoneCodeRow(entry: entry, at: now)
                 }
             }
@@ -509,8 +515,16 @@ public struct CodesScreen: View {
         }
     }
 
+    private func liveRemaining(for entry: TOTPEntry, at now: Date) -> TimeInterval {
+        let period = Double(max(1, entry.snapshot.period))
+        let rem = entry.snapshot.expirationDate.timeIntervalSince(now)
+        if rem > 0 && rem <= period { return rem }
+        let elapsed = now.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
+        return max(0.01, period - (elapsed >= 0 ? elapsed : elapsed + period))
+    }
+
     private func padCodeCard(entry: TOTPEntry, at now: Date) -> some View {
-        let remaining = max(0, entry.snapshot.expirationDate.timeIntervalSince(now))
+        let remaining = liveRemaining(for: entry, at: now)
         let wholeSeconds = max(0, Int(ceil(remaining)))
         let codeStr = entry.snapshot.code.map(OTPRingMath.formattedCode) ?? "••• •••"
         let shape = RoundedRectangle(cornerRadius: VaultTokens.padCodeCardCornerRadius, style: .continuous)

@@ -107,6 +107,7 @@ final class MacAppState {
     var isImportSheetPresented = false
     var isExportSheetPresented = false
     var infoCommandTrigger = 0
+    var editCommandTrigger = 0
 
     var currentQuery: VaultQuery {
         let dest = sidebarSelection ?? .allItems
@@ -263,16 +264,9 @@ final class MacAppState {
     }
 
     func beginEditingItem(_ item: VaultItemIndex) {
-        guard let store, let engine, !item.isTrashed else { return }
+        guard let store, !item.isTrashed, !item.isArchived else { return }
         store.selectedCipherID = item.id
-        store.runWithRepromptIfNeeded(
-            reprompt: item.reprompt,
-            reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .vaultUI)
-        ) { [weak self] password in
-            guard let self else { return }
-            let detail = try await engine.cipherDetail(id: item.id, repromptPassword: password)
-            self.beginEditing(cipher: detail, repromptPassword: password)
-        }
+        editCommandTrigger &+= 1
     }
 
     func selectClonedItem(_ cipherID: String) {

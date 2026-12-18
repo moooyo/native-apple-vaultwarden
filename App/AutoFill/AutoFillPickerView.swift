@@ -227,9 +227,11 @@ struct AutoFillPickerView: View {
             } label: {
                 Text("Cancel", bundle: .vaultUI)
                     .font(.body)
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .glassEffect(.regular.interactive(), in: Capsule())
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
+            .buttonStyle(.plain)
         }
     }
 

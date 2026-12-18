@@ -28,6 +28,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.openvault.simulator.fixture
         SUPPORTED_PLATFORMS: iphonesimulator
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_CFBundleAllowMixedLocalizations: YES
+    info:
+      path: Info-Fixture.plist
+      properties:
+        CFBundleAllowMixedLocalizations: true
+        CFBundleLocalizations:
+          - en
+          - zh-Hans
+        UILaunchScreen: {}
   VaultWorkflowUITests:
     type: bundle.ui-testing
     platform: iOS
