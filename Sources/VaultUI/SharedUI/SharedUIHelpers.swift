@@ -723,12 +723,15 @@ extension View {
     func macPlaceholder<P: View>(
         when isEmpty: Bool,
         alignment: Alignment = .leading,
+        singleLine: Bool = true,
         @ViewBuilder _ prompt: () -> P
     ) -> some View {
         ZStack(alignment: alignment) {
             if isEmpty {
                 prompt()
                     .foregroundStyle(VaultTokens.Colors.placeholderText)
+                    .lineLimit(singleLine ? 1 : nil)
+                    .truncationMode(.tail)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }

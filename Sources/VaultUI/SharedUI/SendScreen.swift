@@ -1060,7 +1060,7 @@ public struct SendEditSheet: View {
                                     .labelsHidden()
                                     .textFieldStyle(.plain)
                                     .lineLimit(3...5)
-                                    .macPlaceholder(when: text.isEmpty, alignment: .topLeading) {
+                                    .macPlaceholder(when: text.isEmpty, alignment: .topLeading, singleLine: false) {
                                         Text("Text to share", bundle: .module).font(VaultTokens.Typography.macBody)
                                     }
                                     .accessibilityLabel(Text("Text", bundle: .module))

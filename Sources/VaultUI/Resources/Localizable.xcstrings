@@ -10846,6 +10846,38 @@
           }
         }
       }
+    },
+    "Server address, e.g.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址，例如"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server address, e.g."
+          }
+        }
+      }
+    },
+    "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址可以向管理员索取，例如 %@。主密码无法找回，忘记时可以请求密码提示。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

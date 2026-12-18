@@ -288,7 +288,8 @@ public struct ItemEditSheet: View {
                             ForEach($viewModel.uris) { $uriRow in
                                 if uriRow.id != viewModel.uris.first?.id { Divider().padding(.leading, 16) }
                                 HStack(spacing: 12) {
-                                    TextField("https://example.com", text: $uriRow.uri)
+                                    TextField("", text: $uriRow.uri, prompt: Text(verbatim: "https://example.com"))
+                                        .labelsHidden()
                                         .textFieldStyle(.plain)
                                         .textInputAutocapitalization(.never)
                                         .keyboardType(.URL)
