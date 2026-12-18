@@ -188,6 +188,19 @@ else
   BUILD_ARGS+=(CODE_SIGNING_ALLOWED=NO)
 fi
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
+mkdir -p "$REPO_ROOT/build"
+touch "$REPO_ROOT/build/.metadata_never_index"
+
+# Remove stale .app bundles from previous build configurations so Spotlight/LaunchServices never accumulate duplicates.
+if [[ -d "$DERIVED/Build/Products" ]]; then
+  while IFS= read -r stale_app; do
+    [[ -n "$stale_app" ]] || continue
+    "$LSREGISTER" -u "$stale_app" >/dev/null 2>&1 || true
+    rm -rf "$stale_app"
+  done < <(find "$DERIVED/Build/Products" -maxdepth 2 -name "*.app" 2>/dev/null)
+fi
+
 echo "==> Building $SCHEME ($CONFIGURATION, $DEST)..."
 xcodebuild "${BUILD_ARGS[@]}" build
 
@@ -213,7 +226,9 @@ if [[ "$INSTALL" -eq 1 ]]; then
     rm -rf "$DEST_APP"
     ditto "$APP_PATH" "$DEST_APP"
     codesign --verify --deep --strict "$DEST_APP"
-    /System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister -f -R "$DEST_APP" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+    rm -rf "$APP_PATH"
+    "$LSREGISTER" -f -R "$DEST_APP" >/dev/null 2>&1 || true
     pluginkit -a "$DEST_APP/Contents/PlugIns/OpenVaultAutoFill.appex" >/dev/null 2>&1 || true
     echo "==> Installed: $DEST_APP"
   else
@@ -256,6 +271,11 @@ PY
     fi
     echo "==> Installing onto iOS device $DEVICE_ID..."
     xcrun devicectl device install app --device "$DEVICE_ID" "$APP_PATH"
+    "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+    rm -rf "$APP_PATH"
     echo "==> Installed onto $DEVICE_ID."
   fi
+elif [[ "$SIMULATOR" -eq 1 ]]; then
+  "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+  rm -rf "$APP_PATH"
 fi
