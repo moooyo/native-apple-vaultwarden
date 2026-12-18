@@ -327,6 +327,35 @@ public actor VaultDatabase {
         }
     }
 
+    /// Streams ciphers of a given type one row at a time via a SQLite cursor inside per-row
+    /// `autoreleasepool` scopes, avoiding peak memory spikes from holding all raw JSON blobs
+    /// and decoded `CipherResponse` models simultaneously (critical in iOS AutoFill extensions).
+    public func mapCiphers<T: Sendable>(
+        ofType type: CipherType,
+        _ transform: @Sendable (CipherResponse) throws -> T?
+    ) throws -> [T] {
+        let queue = try openQueue()
+        return try mapError {
+            try queue.read { db in
+                let decoder = BitwardenJSON.decoder()
+                let cursor = try CipherRecord
+                    .filter(Column("type") == type.rawValue)
+                    .fetchCursor(db)
+                var results: [T] = []
+                while let record = try cursor.next() {
+                    let mapped: T? = try autoreleasepool {
+                        let cipher = try self.decodeCipher(record.enc_json, using: decoder)
+                        return try transform(cipher)
+                    }
+                    if let mapped {
+                        results.append(mapped)
+                    }
+                }
+                return results
+            }
+        }
+    }
+
     public func ciphers(ids: [String]) throws -> [CipherResponse] {
         guard !ids.isEmpty else { return [] }
         let queue = try openQueue()

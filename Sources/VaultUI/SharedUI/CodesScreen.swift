@@ -28,6 +28,7 @@ public struct CodesScreen: View {
     #endif
 
     private let store: VaultStore
+    private let isActive: Bool
     private let onAddCodeLogin: (() -> Void)?
     private let onOpenLoginItem: ((String) -> Void)?
 
@@ -42,12 +43,27 @@ public struct CodesScreen: View {
 
     public init(
         store: VaultStore,
+        isActive: Bool = true,
         onAddCodeLogin: (() -> Void)? = nil,
         onOpenLoginItem: ((String) -> Void)? = nil
     ) {
         self.store = store
+        self.isActive = isActive
         self.onAddCodeLogin = onAddCodeLogin
         self.onOpenLoginItem = onOpenLoginItem
+    }
+
+    private var isLiveTicking: Bool {
+        isActive && scenePhase == .active && !entries.isEmpty
+    }
+
+    private var nextExpirationDate: Date? {
+        entries.map(\.snapshot.expirationDate).min()
+    }
+
+    private var expirationTaskID: TimeInterval? {
+        guard isLiveTicking, let next = nextExpirationDate else { return nil }
+        return next.timeIntervalSinceReferenceDate
     }
 
     private var filteredEntries: [TOTPEntry] {
@@ -82,16 +98,8 @@ public struct CodesScreen: View {
                     }
                 }
             } else {
-                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
                     codesContent(displayed: displayed, at: context.date)
-                        .task(id: Int(context.date.timeIntervalSince1970)) {
-                            #if !os(macOS)
-                            guard scenePhase == .active else { return }
-                            #endif
-                            if entries.contains(where: { context.date >= $0.snapshot.expirationDate }) {
-                                await loadCodes(at: context.date)
-                            }
-                        }
                 }
             }
         }
@@ -119,12 +127,33 @@ public struct CodesScreen: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
+            guard isActive else { return }
             #if !os(macOS)
             guard scenePhase == .active else { return }
             #endif
             await loadCodes(at: Date())
         }
+        .task(id: expirationTaskID) {
+            guard isLiveTicking, let next = nextExpirationDate else { return }
+            let delay = next.timeIntervalSinceNow + 0.05
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, isLiveTicking else { return }
+            await loadCodes(at: Date())
+        }
         .onAppear {
+            guard isActive else { return }
+            #if !os(macOS)
+            guard scenePhase == .active else { return }
+            #endif
+            let now = Date()
+            if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+                Task { await loadCodes(at: now) }
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            guard active else { return }
             #if !os(macOS)
             guard scenePhase == .active else { return }
             #endif
@@ -138,14 +167,17 @@ public struct CodesScreen: View {
             if phase == .background {
                 entries = []
                 copiedCipherID = nil
-            } else if entries.isEmpty {
-                Task { await loadCodes(at: Date()) }
+            } else if phase == .active, isActive {
+                let now = Date()
+                if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+                    Task { await loadCodes(at: now) }
+                }
             }
             #else
             if phase != .active {
                 entries = []
                 copiedCipherID = nil
-            } else {
+            } else if isActive {
                 Task { await loadCodes(at: Date()) }
             }
             #endif
@@ -429,7 +461,7 @@ public struct CodesScreen: View {
         let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
 
         return ScrollView {
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(displayed) { entry in
                     phoneCodeRow(entry: entry, at: now)
                 }

@@ -218,6 +218,12 @@ extension VaultEngine {
 
     // MARK: - Unlock, Lock & Sign Out
 
+    private var effectiveKDFMaximumMemoryKiB: Int {
+        configuration.mode == .autoFill
+            ? KDF.extensionSafeMaximumMemoryKiB
+            : KDF.defaultMaximumMemoryKiB
+    }
+
     @discardableResult
     public func unlockWithPassword(_ password: String) async throws -> AccountInfo {
         guard !password.isEmpty else { throw VaultCoreError.invalidCredentials }
@@ -229,10 +235,16 @@ extension VaultEngine {
                 password: password,
                 kdfSalt: account.effectiveKdfSalt,
                 kdfConfig: account.kdfConfig,
-                protectedUserKey: account.protectedUserKey
+                protectedUserKey: account.protectedUserKey,
+                maximumMemoryKiB: effectiveKDFMaximumMemoryKiB,
+                computeAuthHash: false
             )
         } catch is CancellationError {
             throw VaultCoreError.cancelled
+        } catch CryptoError.excessiveKdfParameters where configuration.mode == .autoFill {
+            throw VaultCoreError.crypto(
+                "This account's Argon2id memory setting exceeds the AutoFill extension limit. Enable Face ID / Touch ID unlock in OpenVault to use AutoFill."
+            )
         } catch {
             throw VaultCoreError.invalidCredentials
         }
@@ -273,7 +285,8 @@ extension VaultEngine {
             kdfSalt: account.effectiveKdfSalt,
             kdfConfig: account.kdfConfig,
             protectedUserKey: account.protectedUserKey,
-            expectedUserKey: userKey
+            expectedUserKey: userKey,
+            maximumMemoryKiB: effectiveKDFMaximumMemoryKiB
         )
     }
 
@@ -313,8 +326,12 @@ extension VaultEngine {
         cachedFolders.removeAll()
         cachedSends.removeAll()
         cachedAutoFillLoginItems = nil
+        didLoadAutoFillLocalState = false
+        rawEquivalentDomainGroups = []
+        didBuildEquivalentMatcher = false
         equivalentMatcher = EquivalentDomainMatcher()
         recentUseCache = [:]
+        didLoadRecentUse = false
         projectionRevision &+= 1
 
         await sshAgentManager.clearApprovals()
@@ -366,11 +383,14 @@ extension VaultEngine {
         unlockedAccount = account
         pendingInitialGrant = initialGrant
         cachedAutoFillLoginItems = nil
+        didLoadAutoFillLocalState = false
+        rawEquivalentDomainGroups = []
+        didBuildEquivalentMatcher = false
+        equivalentMatcher = EquivalentDomainMatcher()
+        recentUseCache = [:]
+        didLoadRecentUse = false
 
         if configuration.mode == .autoFill {
-            let local = (try? await database.loadLocalState()) ?? AccountLocalState()
-            equivalentMatcher = EquivalentDomainMatcher(groups: local.equivalentDomains)
-            recentUseCache = local.recentUse
             return
         }
 

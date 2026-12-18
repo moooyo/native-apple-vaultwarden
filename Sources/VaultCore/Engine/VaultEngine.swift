@@ -56,10 +56,14 @@ public actor VaultEngine {
     var projectionRevision: UInt64 = 0
     var lastLoadedDBRevision: UInt64 = 0
 
-    // Lazy AutoFill state (used strictly in `.autoFill` mode or AutoFill calls)
+    // Lazy AutoFill & identity-ranking state
     var cachedAutoFillLoginItems: [VaultItemIndex]?
+    var didLoadAutoFillLocalState = false
+    var rawEquivalentDomainGroups: [[String]] = []
+    var didBuildEquivalentMatcher = false
     var equivalentMatcher = EquivalentDomainMatcher()
     var recentUseCache: [String: Date] = [:]
+    var didLoadRecentUse = false
 
     var cachedAPIClient: BitwardenAPIClient?
     var pendingInitialGrant: AccessGrant?
@@ -377,11 +381,46 @@ public actor VaultEngine {
     func publishCredentialIdentities() async {
         guard configuration.mode == .app else { return }
         let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+        recentUseCache = local.recentUse
+        didLoadRecentUse = true
         let identities = SystemCredentialIdentityPublisher.buildIdentities(
             items: Array(cachedItemsByID.values),
-            recentUse: local.recentUse
+            recentUse: recentUseCache
         )
         await identityPublisher.replaceAll(identities)
+    }
+
+    func publishCredentialIdentityDelta(
+        oldItem: VaultItemIndex?,
+        newItem: VaultItemIndex?
+    ) async {
+        guard configuration.mode == .app else { return }
+        let oldPublishable = oldItem.map { $0.isActive && $0.type == .login && $0.reprompt == 0 } ?? false
+        let newPublishable = newItem.map { $0.isActive && $0.type == .login && $0.reprompt == 0 } ?? false
+        guard oldPublishable || newPublishable else { return }
+
+        if !didLoadRecentUse {
+            recentUseCache = (try? await database.loadLocalState())?.recentUse ?? [:]
+            didLoadRecentUse = true
+        }
+
+        let oldIdentities = oldItem.map {
+            SystemCredentialIdentityPublisher.buildIdentities(items: [$0], recentUse: recentUseCache)
+        } ?? []
+        let newIdentities = newItem.map {
+            SystemCredentialIdentityPublisher.buildIdentities(items: [$0], recentUse: recentUseCache)
+        } ?? []
+
+        let oldSet = Set(oldIdentities)
+        let newSet = Set(newIdentities)
+        guard oldSet != newSet else { return }
+
+        let removed = oldIdentities.filter { !newSet.contains($0) }
+        let added = newIdentities.filter { !oldSet.contains($0) }
+        let applied = await identityPublisher.applyDelta(removing: removed, saving: added)
+        if !applied {
+            await publishCredentialIdentities()
+        }
     }
 
     func restartBackgroundSyncLoopIfEnabled(policy: CorePolicySnapshot) {

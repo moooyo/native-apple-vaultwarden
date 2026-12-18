@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import Synchronization
 import VaultBase
 import VaultCore
 
@@ -10,8 +12,8 @@ public enum AutoLockSystemEvent: Sendable, Equatable {
 
 /// Single-account monotonic idle & system-event auto-lock coordinator driven directly by `VaultStore.policy`.
 ///
-/// Deduplicates concurrent `.screenLock` / `.sleep` triggers and supports clean `stop()` on iOS
-/// background entry so the 15s watchdog never wakes up after SQLite closes.
+/// Event-driven when locked or when idle timeout is disabled (zero background timer wakeups),
+/// and deadline-scheduled when unlocked with a minute-based or system-idle timeout.
 @MainActor
 public final class SessionTimeoutCoordinator {
     private let store: VaultStore
@@ -41,9 +43,31 @@ public final class SessionTimeoutCoordinator {
         guard watchdogTask == nil else { return }
         lastActivityAt = nowProvider()
         watchdogTask = Task { [weak self] in
+            var wasUnlocked = self?.store.isUnlocked ?? false
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled, let self else { break }
+                guard let self else { break }
+                let isUnlocked = self.store.isUnlocked
+                if isUnlocked && !wasUnlocked {
+                    self.lastActivityAt = self.nowProvider()
+                }
+                wasUnlocked = isUnlocked
+
+                guard let remaining = self.nextIdleDeadlineDelay() else {
+                    await self.waitForUnlockOrPolicyChange()
+                    continue
+                }
+
+                if remaining <= .zero {
+                    await self.evaluateIdleTimeout()
+                    // Yield once before re-checking to avoid tight looping if an action is suppressed.
+                    if self.store.isUnlocked {
+                        try? await Task.sleep(for: .seconds(1))
+                    }
+                    continue
+                }
+
+                await self.sleepUntilDeadlineOrStateChange(remaining)
+                guard !Task.isCancelled else { break }
                 await self.evaluateIdleTimeout()
             }
         }
@@ -94,6 +118,102 @@ public final class SessionTimeoutCoordinator {
             }
         default:
             return
+        }
+    }
+
+    private func nextIdleDeadlineDelay() -> Duration? {
+        guard store.isUnlocked else { return nil }
+        switch store.policy.autoLockPolicy {
+        case .minutes(let minutes) where minutes > 0:
+            let elapsed = nowProvider() - lastActivityAt
+            return .seconds(minutes * 60) - elapsed
+        case .onSystemIdle(let minutes) where minutes > 0:
+            if let systemIdleSecondsProvider {
+                let remainingSeconds = TimeInterval(minutes * 60) - systemIdleSecondsProvider()
+                return remainingSeconds <= 0 ? .zero : .seconds(remainingSeconds)
+            }
+            let elapsed = nowProvider() - lastActivityAt
+            return .seconds(minutes * 60) - elapsed
+        default:
+            return nil
+        }
+    }
+
+    private func sleepUntilDeadlineOrStateChange(_ delay: Duration) async {
+        let clamped = delay < .seconds(1) ? .seconds(1) : delay
+        let pending = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let sleepTask = Task {
+            try? await Task.sleep(for: clamped)
+            pending.withLock { slot in
+                let cont = slot
+                slot = nil
+                return cont
+            }?.resume()
+        }
+        defer { sleepTask.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let shouldResumeNow = pending.withLock { slot -> Bool in
+                    if Task.isCancelled || sleepTask.isCancelled { return true }
+                    slot = continuation
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                    return
+                }
+                withObservationTracking {
+                    _ = store.isUnlocked
+                    _ = store.policy.autoLockPolicy
+                } onChange: {
+                    pending.withLock { slot in
+                        let cont = slot
+                        slot = nil
+                        return cont
+                    }?.resume()
+                }
+            }
+        } onCancel: {
+            sleepTask.cancel()
+            pending.withLock { slot in
+                let cont = slot
+                slot = nil
+                return cont
+            }?.resume()
+        }
+    }
+
+    private func waitForUnlockOrPolicyChange() async {
+        let pending = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let shouldResumeNow = pending.withLock { slot -> Bool in
+                    if Task.isCancelled { return true }
+                    slot = continuation
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                    return
+                }
+                withObservationTracking {
+                    _ = store.isUnlocked
+                    _ = store.policy.autoLockPolicy
+                } onChange: {
+                    pending.withLock { slot in
+                        let cont = slot
+                        slot = nil
+                        return cont
+                    }?.resume()
+                }
+            }
+        } onCancel: {
+            pending.withLock { slot in
+                let cont = slot
+                slot = nil
+                return cont
+            }?.resume()
         }
     }
 

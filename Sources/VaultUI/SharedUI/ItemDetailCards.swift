@@ -339,7 +339,7 @@ struct LoginDetailCards: View {
     }
 
     private func totpRow(snapshot: TOTPCodeSnapshot) -> some View {
-        TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.5)) { ctx in
+        TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
             let period = Double(max(1, snapshot.period))
             let elapsed = ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
             let remaining = max(0, period - (elapsed < 0 ? elapsed + period : elapsed))

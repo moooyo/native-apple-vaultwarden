@@ -29,7 +29,6 @@ public enum OTPRingMath: Sendable {
 /// Full-width 3pt bottom-edge linear TOTP countdown progress bar (`.tline`) turning orange at `<= 5s`.
 public struct OTPProgressBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var lastFraction: Double?
 
     public let secondsRemaining: TimeInterval
     public let period: TimeInterval
@@ -52,25 +51,20 @@ public struct OTPProgressBar: View {
         let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
-        let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
+        let isResetting = period > 1 && wholeSeconds >= Int(period)
 
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(VaultTokens.Colors.subtleFill)
-                Rectangle()
-                    .fill(expiring ? VaultTokens.Colors.expiring : Color.accentColor)
-                    .frame(width: max(0, proxy.size.width * fraction))
-                    .animation(
-                        isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion, duration: 1.0),
-                        value: fraction
-                    )
-            }
+        ZStack(alignment: .leading) {
+            Rectangle()
+                .fill(VaultTokens.Colors.subtleFill)
+            Rectangle()
+                .fill(expiring ? VaultTokens.Colors.expiring : Color.accentColor)
+                .scaleEffect(x: fraction, y: 1, anchor: .leading)
+                .animation(
+                    isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion, duration: 1.0),
+                    value: fraction
+                )
         }
         .frame(height: height)
-        .onChange(of: fraction, initial: true) { _, newValue in
-            lastFraction = newValue
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Time remaining", bundle: .module))
         .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
@@ -81,7 +75,6 @@ public struct OTPProgressBar: View {
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption) private var scaleFactor: CGFloat = 1
-    @State private var lastFraction: Double?
 
     private let secondsRemaining: TimeInterval
     private let period: TimeInterval
@@ -103,7 +96,7 @@ public struct OTPRingCountdown: View {
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
-        let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
+        let isResetting = period > 1 && wholeSeconds >= Int(period)
         let resolvedSize = max(size, size * min(scaleFactor, 1.35))
         let lineWidth = max(2.2, resolvedSize * 0.085)
 
@@ -129,9 +122,6 @@ public struct OTPRingCountdown: View {
                 .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
         }
         .frame(width: resolvedSize, height: resolvedSize)
-        .onChange(of: fraction, initial: true) { _, newValue in
-            lastFraction = newValue
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Time remaining", bundle: .module))
         .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))

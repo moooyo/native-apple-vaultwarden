@@ -80,14 +80,16 @@ struct AutoFillPickerView: View {
                             .padding(.top, 32)
                         } else {
                             let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
-                            VStack(spacing: 0) {
-                                ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, candidate in
-                                    if idx > 0 { Divider().padding(.leading, 68) }
+                            let recentID = model.isSearchingAll ? nil : mostRecentlyUsedID
+                            let firstCandidateID = model.candidates.first?.id
+                            LazyVStack(spacing: 0) {
+                                ForEach(model.candidates) { candidate in
+                                    if candidate.id != firstCandidateID { Divider().padding(.leading, 68) }
                                     Button {
                                         selectionTrigger &+= 1
                                         model.onSelect(candidate)
                                     } label: {
-                                        candidateRow(candidate, isRecentlyUsed: !model.isSearchingAll && candidate.id == mostRecentlyUsedID)
+                                        candidateRow(candidate, isRecentlyUsed: candidate.id == recentID)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -154,7 +156,6 @@ struct AutoFillPickerView: View {
         model.isSearchingAll = true
         model.searchText = ""
         isSearchFocused = true
-        model.onSearch("", true)
     }
 
     private var headerBar: some View {

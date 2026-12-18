@@ -91,6 +91,22 @@ struct IOSSearchScreen: View {
             prompt: Text("Name, username, or website", bundle: .vaultUI)
         )
         .onChange(of: searchText) { _, _ in onActivity() }
+        .navigationDestination(for: IOSSearchRoute.self) { route in
+            switch route {
+            case .item(let id):
+                ItemDetailScreen(
+                    store: store,
+                    cipherID: id,
+                    dismissOnDelete: true,
+                    onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
+                )
+                .vaultToastHost(coordinator: store.toastCoordinator)
+            }
+        }
+    }
+
+    private enum IOSSearchRoute: Hashable {
+        case item(String)
     }
 
     private func phoneSearchBody(items: [VaultItemIndex]) -> some View {
@@ -113,20 +129,13 @@ struct IOSSearchScreen: View {
                         .listRowBackground(Color.clear)
                 } else {
                     ForEach(items) { item in
-                        NavigationLink {
-                            ItemDetailScreen(
-                                store: store,
-                                cipherID: item.id,
-                                dismissOnDelete: true,
-                                onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
-                            )
-                            .vaultToastHost(coordinator: store.toastCoordinator)
-                        } label: {
+                        NavigationLink(value: IOSSearchRoute.item(item.id)) {
                             VaultItemRow(
                                 summary: item,
                                 showUsername: store.policy.showUsernamesInList,
                                 showWebsiteIcons: store.policy.showWebsiteIcons
                             )
+                            .equatable()
                         }
                     }
                 }
@@ -140,6 +149,7 @@ struct IOSSearchScreen: View {
     /// iPad centered 680pt search layout (`iPad-Search.dc.html`).
     private func padSearchBody(items: [VaultItemIndex]) -> some View {
         let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+        let firstID = items.first?.id
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -159,23 +169,16 @@ struct IOSSearchScreen: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 32)
                     } else {
-                        VStack(spacing: 0) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { Divider().padding(.leading, 68) }
-                                NavigationLink {
-                                    ItemDetailScreen(
-                                        store: store,
-                                        cipherID: item.id,
-                                        dismissOnDelete: true,
-                                        onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
-                                    )
-                                    .vaultToastHost(coordinator: store.toastCoordinator)
-                                } label: {
+                        LazyVStack(spacing: 0) {
+                            ForEach(items) { item in
+                                if item.id != firstID { Divider().padding(.leading, 68) }
+                                NavigationLink(value: IOSSearchRoute.item(item.id)) {
                                     VaultItemRow(
                                         summary: item,
                                         showUsername: store.policy.showUsernamesInList,
                                         showWebsiteIcons: store.policy.showWebsiteIcons
                                     )
+                                    .equatable()
                                     .padding(.horizontal, 16)
                                 }
                                 .buttonStyle(.plain)

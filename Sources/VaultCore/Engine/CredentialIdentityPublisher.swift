@@ -38,12 +38,33 @@ public struct PublishedCredentialIdentity: Sendable, Equatable, Hashable {
 public protocol CredentialIdentityPublishing: Sendable {
     func replaceAll(_ identities: [PublishedCredentialIdentity]) async
     func removeAll() async
+    /// Incrementally removes stale identities and saves new/updated identities.
+    /// Returns `true` if applied incrementally, or `false` if the caller should fall back to `replaceAll`.
+    func applyDelta(
+        removing removed: [PublishedCredentialIdentity],
+        saving added: [PublishedCredentialIdentity]
+    ) async -> Bool
+}
+
+public extension CredentialIdentityPublishing {
+    func applyDelta(
+        removing removed: [PublishedCredentialIdentity],
+        saving added: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        false
+    }
 }
 
 public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
     public init() {}
     public func replaceAll(_ identities: [PublishedCredentialIdentity]) async {}
     public func removeAll() async {}
+    public func applyDelta(
+        removing removed: [PublishedCredentialIdentity],
+        saving added: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        true
+    }
 }
 
 public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishing, Sendable {
@@ -71,6 +92,36 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
             logger.notice("Cleared all AutoFill credential identities.")
         } catch {
             logger.error("Failed to clear AutoFill identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+        }
+    }
+
+    public func applyDelta(
+        removing removed: [PublishedCredentialIdentity],
+        saving added: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        guard !removed.isEmpty || !added.isEmpty else { return true }
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled else { return true }
+        guard state.supportsIncrementalUpdates else { return false }
+
+        do {
+            if !removed.isEmpty {
+                let convertedRemoved = removed.compactMap(Self.makeASIdentity)
+                if !convertedRemoved.isEmpty {
+                    try await store.removeCredentialIdentities(convertedRemoved)
+                }
+            }
+            if !added.isEmpty {
+                let convertedAdded = added.compactMap(Self.makeASIdentity)
+                if !convertedAdded.isEmpty {
+                    try await store.saveCredentialIdentities(convertedAdded)
+                }
+            }
+            return true
+        } catch {
+            logger.error("Failed incremental AutoFill identity update: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return false
         }
     }
 
