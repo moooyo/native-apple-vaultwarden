@@ -34,7 +34,7 @@ public struct SyncStatusScreen: View {
                     if let lastSync = store.syncStatus.lastSyncDate {
                         Text(lastSync, format: .dateTime).foregroundStyle(.secondary)
                     } else {
-                        Text("Never", bundle: .module).foregroundStyle(.secondary)
+                        Text("Never synced", bundle: .module).foregroundStyle(.secondary)
                     }
                 } label: { Text("Last Sync", bundle: .module) }
 

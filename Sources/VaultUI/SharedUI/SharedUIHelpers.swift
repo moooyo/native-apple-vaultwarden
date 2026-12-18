@@ -355,6 +355,7 @@ extension KdfParameters {
 
 public struct ErrorBannerView: View {
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
     public let message: String
     public var onRetry: (() -> Void)?
     private let isInline: Bool
@@ -366,13 +367,12 @@ public struct ErrorBannerView: View {
     }
 
     public var body: some View {
-        let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
         let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VaultTokens.Colors.weak)
                 .accessibilityHidden(true)
-            Text(localizedMessage)
+            Text(LocalizedStringKey(message), bundle: .module)
                 .font(VaultTokens.Typography.footnote)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: VaultTokens.Spacing.xs)
@@ -394,7 +394,7 @@ public struct ErrorBannerView: View {
                 shape.stroke(VaultTokens.Colors.weak.opacity(0.6), lineWidth: 1)
             }
         }
-        .onAppear { VaultAccessibility.announce(localizedMessage) }
+        .onAppear { VaultAccessibility.announce(String.LocalizationValue(message), bundle: .module, locale: locale) }
     }
 }
 

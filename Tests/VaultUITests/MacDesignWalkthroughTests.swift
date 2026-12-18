@@ -335,6 +335,36 @@ struct MacDesignWalkthroughTests {
         let emptyLoginVM = LoginViewModel(store: emptyStore, preferences: emptyPrefs)
         emptyLoginVM.serverURL = ""
 
+        // Unlocked 0-item account so empty-vault screens (Codes, Send, Export, SyncStatus) render true empty states
+        let emptyUnlockedDir = dir.appendingPathComponent("empty-unlocked", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyUnlockedDir, withIntermediateDirectories: true)
+        let emptyUnlockedDB = VaultDatabase(directoryURL: emptyUnlockedDir)
+        let emptyUnlockedKeychain = KeychainStore(
+            configuration: .dataProtection(accessGroup: "walkthrough-empty-unlocked", service: "walkthrough-empty-unlocked"),
+            itemStore: WalkthroughKeychainStore()
+        )
+        let emptyKdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let emptyMK = try KDF.deriveMasterKey(password: Self.masterPassword, email: "empty@example.com", parameters: emptyKdf)
+        defer { emptyMK.erase() }
+        let emptyStretched = try KeyStretch.stretchMasterKey(emptyMK)
+        defer { emptyStretched.erase() }
+        let emptyUK = try SymmetricCryptoKey.random()
+        defer { emptyUK.erase() }
+        let emptyProtectedUK = try emptyUK.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: emptyStretched) }
+        try await emptyUnlockedDB.saveAccount(StoredAccount(
+            id: "walkthrough-empty-account",
+            email: "empty@example.com",
+            name: "New User",
+            serverURL: "https://vault.example.com",
+            kdfConfig: emptyKdf,
+            protectedUserKey: emptyProtectedUK.stringValue,
+            lastSyncDate: nil
+        ))
+        let emptyUnlockedEngine = VaultEngine(database: emptyUnlockedDB, keychain: emptyUnlockedKeychain)
+        let emptyUnlockedStore = VaultStore(engine: emptyUnlockedEngine)
+        await emptyUnlockedStore.bootstrap()
+        try await emptyUnlockedStore.unlockWithPassword(Self.masterPassword)
+
         for (themeName, appearanceName, scheme) in [
             ("light", NSAppearance.Name.aqua, ColorScheme.light),
             ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark),
@@ -432,6 +462,45 @@ struct MacDesignWalkthroughTests {
             }
             try await snap("Mac-15-Export", size: CGSize(width: 560, height: 336)) {
                 MacExportSheet(store: store, onDismiss: {})
+            }
+
+            // First-launch, empty-state, and modal walkthrough coverage
+            try await snap("Mac-E02-Codes-Empty", size: CGSize(width: 920, height: 660), waitMs: 300) {
+                NavigationStack { CodesScreen(store: emptyUnlockedStore, onAddCodeLogin: {}, onOpenLoginItem: { _ in }) }
+            }
+            try await snap("Mac-E03-Send-Empty", size: CGSize(width: 920, height: 660), waitMs: 300) {
+                NavigationStack { SendScreen(store: emptyUnlockedStore) }
+            }
+            try await snap("Mac-E04-Homelab-Sheet", size: CGSize(width: 480, height: 320)) {
+                HomelabNetworkSheet(loginViewModel: emptyLoginVM, onDismiss: {})
+            }
+            try await snap("Mac-E05-Reprompt-Sheet", size: CGSize(width: 420, height: 210)) {
+                RepromptPasswordSheet(onVerify: { _ in }, onCancel: {})
+            }
+            try await snap("Mac-E06-NewItem-Card", size: CGSize(width: 600, height: 614)) {
+                ItemEditSheet(viewModel: ItemEditViewModel(store: emptyUnlockedStore, type: .card), onSaved: { _ in }, onCancel: {})
+            }
+            try await snap("Mac-E07-NewItem-Identity", size: CGSize(width: 600, height: 614)) {
+                ItemEditSheet(viewModel: ItemEditViewModel(store: emptyUnlockedStore, type: .identity), onSaved: { _ in }, onCancel: {})
+            }
+            try await snap("Mac-E08-NewItem-Note", size: CGSize(width: 600, height: 614)) {
+                ItemEditSheet(viewModel: ItemEditViewModel(store: emptyUnlockedStore, type: .secureNote), onSaved: { _ in }, onCancel: {})
+            }
+            try await snap("Mac-E09-NewItem-SSH", size: CGSize(width: 600, height: 614)) {
+                ItemEditSheet(viewModel: ItemEditViewModel(store: emptyUnlockedStore, type: .sshKey), onSaved: { _ in }, onCancel: {})
+            }
+            try await snap("Mac-E10-SyncStatus-Empty", size: CGSize(width: 560, height: 420)) {
+                NavigationStack { SyncStatusScreen(store: emptyUnlockedStore) }
+            }
+            let emptyGenVM = GeneratorViewModel(engine: emptyUnlockedEngine)
+            emptyGenVM.mode = .username
+            emptyGenVM.aliasBaseName = ""
+            emptyGenVM.aliasDomain = ""
+            try await snap("Mac-E11-Generator-Username-Empty", size: CGSize(width: 920, height: 660), waitMs: 300) {
+                NavigationStack { GeneratorScreen(viewModel: emptyGenVM, clipboardLifetime: 30) }
+            }
+            try await snap("Mac-E12-Export-EmptyVault", size: CGSize(width: 560, height: 336)) {
+                MacExportSheet(store: emptyUnlockedStore, onDismiss: {})
             }
         }
     }

@@ -540,15 +540,17 @@ public struct ItemDetailScreen: View {
                 HStack(spacing: 16) {
                     (store.item(for: cipherID)?.tileBadge(size: 56, showWebsiteIcons: store.policy.showWebsiteIcons)
                         ?? ItemTileBadge(symbolName: cipher.type.symbolName, monogram: editor.name, accentColor: cipher.type.accentColor, size: 56))
-                    TextField(text: $editor.name, prompt: Text("Required", bundle: .module)) {
-                        Text("Item name", bundle: .module)
-                    }
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 20, weight: .bold))
-                    .padding(.horizontal, 9)
-                    .frame(height: 34)
-                    .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityLabel(Text("Item name", bundle: .module))
+                    TextField("", text: $editor.name)
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 20, weight: .bold))
+                        .macPlaceholder(when: editor.name.isEmpty) {
+                            Text("Required", bundle: .module).font(.system(size: 20, weight: .bold))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 34)
+                        .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 7))
+                        .accessibilityLabel(Text("Item name", bundle: .module))
                 }
                 #else
                 if isPhoneCompact {
@@ -649,9 +651,33 @@ public struct ItemDetailScreen: View {
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Expiration", bundle: .module), labelWidth: labelWidth) {
                             HStack(spacing: 6) {
-                                TextField("MM", text: $editor.cardExpMonth).textFieldStyle(.plain).frame(width: 44)
+                                #if os(macOS)
+                                TextField("", text: $editor.cardExpMonth)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .macPlaceholder(when: editor.cardExpMonth.isEmpty) {
+                                        Text("MM", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    }
+                                    .frame(width: 44)
                                 Text("/").foregroundStyle(.secondary)
-                                TextField("YYYY", text: $editor.cardExpYear).textFieldStyle(.plain).frame(width: 64)
+                                TextField("", text: $editor.cardExpYear)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .macPlaceholder(when: editor.cardExpYear.isEmpty) {
+                                        Text("YYYY", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    }
+                                    .frame(width: 64)
+                                #else
+                                TextField("", text: $editor.cardExpMonth, prompt: Text("MM", bundle: .module))
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .frame(width: 44)
+                                Text("/").foregroundStyle(.secondary)
+                                TextField("", text: $editor.cardExpYear, prompt: Text("YYYY", bundle: .module))
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .frame(width: 64)
+                                #endif
                                 Spacer(minLength: 0)
                             }
                         }

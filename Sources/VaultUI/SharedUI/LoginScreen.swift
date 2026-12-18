@@ -164,11 +164,10 @@ public struct LoginScreen: View {
             // 3-row grouped form: Server | Email | Master Password (`CHANGES-2026-12-18.md §1`)
             let isCJK = Locale.preferredLanguages.first.map { $0.hasPrefix("zh") || $0.hasPrefix("ja") || $0.hasPrefix("ko") } ?? false
             let labelWidth: CGFloat = isCJK ? 72 : 132
-            let currentHost = viewModel.serverHostDisplay.isEmpty
-                ? String(localized: "vault.example.com", bundle: .module)
-                : viewModel.serverHostDisplay
+            let hasConfiguredServer = !viewModel.serverHostDisplay.isEmpty
+            let currentHost = hasConfiguredServer ? viewModel.serverHostDisplay : "vault.example.com"
             VStack(spacing: 0) {
-                // Row 1: Server menu (host in .primary + trailing .tertiary chevrons)
+                // Row 1: Server menu (host in .primary when configured, placeholder gray on first launch)
                 HStack(spacing: 12) {
                     Text("Server", bundle: .module)
                         .font(.body)
@@ -179,7 +178,7 @@ public struct LoginScreen: View {
                         let hasCurrentInRecents = viewModel.recentServers.contains {
                             $0.host.caseInsensitiveCompare(currentHost) == .orderedSame
                         }
-                        if !hasCurrentInRecents {
+                        if hasConfiguredServer && !hasCurrentInRecents {
                             Button {
                                 // Current server is already selected.
                             } label: {
@@ -190,14 +189,16 @@ public struct LoginScreen: View {
                             Button {
                                 viewModel.selectServer(url: record.url)
                             } label: {
-                                if record.host.caseInsensitiveCompare(currentHost) == .orderedSame {
+                                if hasConfiguredServer && record.host.caseInsensitiveCompare(currentHost) == .orderedSame {
                                     Label(record.host, systemImage: "checkmark")
                                 } else {
                                     Text(record.host)
                                 }
                             }
                         }
-                        Divider()
+                        if hasConfiguredServer || !viewModel.recentServers.isEmpty {
+                            Divider()
+                        }
                         Button {
                             draftOtherServer = ""
                             isPresentingOtherServerAlert = true
@@ -209,16 +210,16 @@ public struct LoginScreen: View {
                             isPresentingHomelabSheet = true
                         } label: {
                             if viewModel.hasHomelabOverrides {
-                                Label(String(localized: "Homelab Networking…", bundle: .module), systemImage: "checkmark")
+                                Label { Text("Homelab Networking…", bundle: .module) } icon: { Image(systemName: "checkmark") }
                             } else {
                                 Text("Homelab Networking…", bundle: .module)
                             }
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text(currentHost)
+                            Text(verbatim: currentHost)
                                 .font(.body)
-                                .foregroundStyle(Color.primary)
+                                .foregroundStyle(hasConfiguredServer ? Color.primary : VaultTokens.Colors.placeholderText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,7 +248,8 @@ public struct LoginScreen: View {
                         .foregroundStyle(.primary)
                         .frame(width: labelWidth, alignment: .leading)
 
-                    TextField("name@example.com", text: $viewModel.email)
+                    TextField("", text: $viewModel.email, prompt: Text(verbatim: "name@example.com"))
+                        .labelsHidden()
                         .font(.body)
                         .textFieldStyle(.plain)
                         .textContentType(.username)

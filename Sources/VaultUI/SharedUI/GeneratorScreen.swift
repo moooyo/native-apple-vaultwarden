@@ -305,7 +305,8 @@ public struct GeneratorScreen: View {
                     Text("Base Name", bundle: .module)
                         .font(.body)
                         .frame(width: 96, alignment: .leading)
-                    TextField("user", text: $viewModel.aliasBaseName)
+                    TextField("", text: $viewModel.aliasBaseName, prompt: Text(verbatim: "user"))
+                        .labelsHidden()
                         .textFieldStyle(.plain)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -319,7 +320,8 @@ public struct GeneratorScreen: View {
                     Text("Email Domain", bundle: .module)
                         .font(.body)
                         .frame(width: 96, alignment: .leading)
-                    TextField("example.com", text: $viewModel.aliasDomain)
+                    TextField("", text: $viewModel.aliasDomain, prompt: Text(verbatim: "example.com"))
+                        .labelsHidden()
                         .textFieldStyle(.plain)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
@@ -547,9 +549,14 @@ public struct GeneratorScreen: View {
                         HStack {
                             Text("Alias Prefix", bundle: .module).font(VaultTokens.Typography.macBody)
                             Spacer()
-                            TextField("user", text: $viewModel.aliasBaseName)
+                            TextField("", text: $viewModel.aliasBaseName)
+                                .labelsHidden()
                                 .textFieldStyle(.plain)
                                 .multilineTextAlignment(.trailing)
+                                .macPlaceholder(when: viewModel.aliasBaseName.isEmpty, alignment: .trailing) {
+                                    Text(verbatim: "user").font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Alias Prefix", bundle: .module))
                                 .frame(width: 220)
                         }
                         .padding(.horizontal, 14)
@@ -560,9 +567,14 @@ public struct GeneratorScreen: View {
                         HStack {
                             Text("Domain", bundle: .module).font(VaultTokens.Typography.macBody)
                             Spacer()
-                            TextField("example.com", text: $viewModel.aliasDomain)
+                            TextField("", text: $viewModel.aliasDomain)
+                                .labelsHidden()
                                 .textFieldStyle(.plain)
                                 .multilineTextAlignment(.trailing)
+                                .macPlaceholder(when: viewModel.aliasDomain.isEmpty, alignment: .trailing) {
+                                    Text(verbatim: "example.com").font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Domain", bundle: .module))
                                 .frame(width: 220)
                         }
                         .padding(.horizontal, 14)

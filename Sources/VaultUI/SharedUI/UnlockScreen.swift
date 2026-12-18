@@ -378,11 +378,15 @@ public struct UnlockScreen: View {
                         }
                     } else {
                         HStack(spacing: 6) {
-                            SecureField(text: $password, prompt: Text("Master Password", bundle: .module)) {
-                                Text("Master Password", bundle: .module)
-                            }
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14))
+                            SecureField("", text: $password)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 14))
+                                .macPlaceholder(when: password.isEmpty) {
+                                    Text("Master Password", bundle: .module)
+                                        .font(.system(size: 14))
+                                }
+                                .accessibilityLabel(Text("Master Password", bundle: .module))
                             .textContentType(.password)
                             .privacySensitive()
                             .focused($isPasswordFieldFocused)
