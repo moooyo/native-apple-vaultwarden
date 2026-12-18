@@ -41,7 +41,7 @@ enum IOSVaultFilterChip: Hashable, Identifiable {
     }
 }
 
-private enum IOSVaultRoute: Hashable {
+enum IOSVaultRoute: Hashable {
     case item(String)
     case folder(String)
     case unfiled
@@ -233,6 +233,7 @@ struct IOSVaultTab: View {
                                     showWebsiteIcons: store.policy.showWebsiteIcons,
                                     showTrailingPinStar: false
                                 )
+                                .equatable()
                             }
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 if item.hasPassword {
@@ -507,6 +508,7 @@ struct IOSVaultTab: View {
                                                 showTrailingPinStar: item.isActive,
                                                 subtitleOverride: item.isActive ? nil : item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
                                             )
+                                            .equatable()
                                             .padding(.horizontal, 12)
                                             .background(
                                                 isSelected ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14) : Color.clear,
@@ -567,7 +569,6 @@ struct IOSVaultTab: View {
                                 onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) },
                                 onCloned: { clonedID in padSelectedCipherID = clonedID }
                             )
-                            .id(activeID)
                         } else {
                             VStack {
                                 Text("No Item Selected", bundle: .vaultUI)

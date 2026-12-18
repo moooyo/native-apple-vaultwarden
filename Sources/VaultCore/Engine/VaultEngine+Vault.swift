@@ -155,12 +155,15 @@ extension VaultEngine {
             let dbRev = try await database.upsertCipher(updated)
             try requireEpoch(expectedEpoch)
 
+            let previousIndex = cachedItemsByID[id]
             lastLoadedDBRevision = dbRev
             cachedItemsByID[id] = nextIndex
             if recalculateFolders { recalculateFolderCounts() }
             projectionRevision &+= 1
             emit(.vaultChanged)
-            if publishIdentities { await publishCredentialIdentities() }
+            if publishIdentities {
+                await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nextIndex)
+            }
             return nextIndex
         }
     }
@@ -212,11 +215,11 @@ extension VaultEngine {
             let dbRev = try await database.deleteCipher(id: id)
             try requireEpoch(expectedEpoch)
             lastLoadedDBRevision = dbRev
-            cachedItemsByID.removeValue(forKey: id)
+            let previousIndex = cachedItemsByID.removeValue(forKey: id)
             recalculateFolderCounts()
             projectionRevision &+= 1
             emit(.vaultChanged)
-            await publishCredentialIdentities()
+            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nil)
             if wasSSH { await sshAgentManager.refreshPublicIdentities() }
         }
     }
@@ -621,6 +624,7 @@ extension VaultEngine {
         let dbRev = try await database.upsertCipher(cipher)
         try requireEpoch(expectedEpoch)
 
+        let previousIndex = cachedItemsByID[cipher.id]
         lastLoadedDBRevision = dbRev
         if let index { cachedItemsByID[cipher.id] = index }
         else { cachedItemsByID.removeValue(forKey: cipher.id) }
@@ -628,7 +632,9 @@ extension VaultEngine {
         projectionRevision &+= 1
         emit(.vaultChanged)
 
-        if publishIdentities { await publishCredentialIdentities() }
+        if publishIdentities {
+            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: index)
+        }
         if cipher.type == .sshKey { await sshAgentManager.refreshPublicIdentities() }
     }
 }

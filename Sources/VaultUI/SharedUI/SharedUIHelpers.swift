@@ -1,25 +1,41 @@
 import Foundation
 import LocalAuthentication
 import SwiftUI
+import Synchronization
 import VaultBase
 import VaultCore
 
 // MARK: - Biometry Display Helper
 
 /// Detects the active device biometry type so iPads with Touch ID and Macs never display Face ID copy.
-public struct VaultBiometryDisplay {
-    private let type: LABiometryType
+/// Caches the `LAContext.canEvaluatePolicy` result with a 30-second TTL so SwiftUI `body` passes
+/// and password keystrokes never perform synchronous `coreauthd` XPC round-trips on the MainActor.
+public struct VaultBiometryDisplay: Sendable {
+    private static let cacheTTL: Duration = .seconds(30)
+    private static let cache = Mutex<(type: LABiometryType, fetchedAt: ContinuousClock.Instant)?>(nil)
+
+    public let biometryType: LABiometryType
 
     public static var current: VaultBiometryDisplay { VaultBiometryDisplay() }
 
     public init() {
+        biometryType = Self.cachedBiometryType()
+    }
+
+    private static func cachedBiometryType() -> LABiometryType {
+        let now = ContinuousClock.now
+        if let cached = cache.withLock({ $0 }), now - cached.fetchedAt < cacheTTL {
+            return cached.type
+        }
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        type = context.biometryType
+        let resolved = context.biometryType
+        cache.withLock { $0 = (resolved, now) }
+        return resolved
     }
 
     public var symbolName: String {
-        switch type {
+        switch biometryType {
         case .faceID: "faceid"
         case .touchID: "touchid"
         default: "person.badge.key"
@@ -27,7 +43,7 @@ public struct VaultBiometryDisplay {
     }
 
     public var unlockTitle: Text {
-        switch type {
+        switch biometryType {
         case .faceID: Text("Unlock with Face ID", bundle: .module)
         case .touchID: Text("Unlock with Touch ID", bundle: .module)
         default: Text("Unlock with Biometrics", bundle: .module)

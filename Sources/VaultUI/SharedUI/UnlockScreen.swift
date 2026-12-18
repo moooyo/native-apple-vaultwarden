@@ -300,17 +300,13 @@ public struct UnlockScreen: View {
     }
 
     private var biometryFailureText: String {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        return context.biometryType == .touchID
+        VaultBiometryDisplay.current.biometryType == .touchID
             ? String(localized: "Touch ID not recognized", bundle: .module)
             : String(localized: "Face not recognized", bundle: .module)
     }
 
     private var biometryShortLabel: String {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        return context.biometryType == .touchID
+        VaultBiometryDisplay.current.biometryType == .touchID
             ? String(localized: "Use Touch ID", bundle: .module)
             : String(localized: "Use Face ID", bundle: .module)
     }

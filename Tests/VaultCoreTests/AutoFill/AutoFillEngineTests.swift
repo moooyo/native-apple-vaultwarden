@@ -3,7 +3,7 @@ import Testing
 import VaultBase
 import VaultCore
 
-@Suite("AutoFillEngine (Direct Ciphers Query, Direct-Network Writes, iosapp://, Pre-Slice Passkey Filter)")
+@Suite("AutoFillEngine (Direct Ciphers Query, Direct-Network Writes, iosapp://, Pre-Slice Passkey Filter)", .serialized)
 struct AutoFillEngineTests {
     final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         static let lock = NSLock()
@@ -220,5 +220,219 @@ struct AutoFillEngineTests {
         // Second check without new writes is a fast no-op.
         #expect(await appEngine.reloadFromDatabaseIfStale() == false)
         _ = autoFillEngine
+    }
+
+    actor RecordingIdentityPublisher: CredentialIdentityPublishing {
+        var replaceAllCalls: [[PublishedCredentialIdentity]] = []
+        var deltaCalls: [(removed: [PublishedCredentialIdentity], added: [PublishedCredentialIdentity])] = []
+        var removeAllCount = 0
+        var allowIncremental = true
+
+        func setAllowIncremental(_ allow: Bool) { allowIncremental = allow }
+
+        func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
+            replaceAllCalls.append(identities)
+        }
+
+        func removeAll() async {
+            removeAllCount += 1
+        }
+
+        func applyDelta(
+            removing removed: [PublishedCredentialIdentity],
+            saving added: [PublishedCredentialIdentity]
+        ) async -> Bool {
+            guard allowIncremental else { return false }
+            deltaCalls.append((removed, added))
+            return true
+        }
+    }
+
+    @Test("Single-cipher mutations publish incremental AutoFill deltas and skip non-login items")
+    func singleCipherMutationsUseIncrementalIdentityDelta() async throws {
+        let (dir, db, kc, _, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        let publisher = RecordingIdentityPublisher()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+
+        MockURLProtocol.lock.withLock {
+            MockURLProtocol.handler = { req, body in
+                if req.url?.path.contains("/connect/token") == true {
+                    return (200, Data(#"{"access_token":"at-delta","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+                }
+                if req.httpMethod == "POST", req.url?.path.hasSuffix("/ciphers") == true,
+                   let decoded = try? BitwardenJSON.decoder().decode(CipherRequest.self, from: body) {
+                    let id = decoded.type == .login ? "login-1" : "note-1"
+                    let resp = CipherResponse(
+                        id: id,
+                        type: decoded.type,
+                        name: decoded.name,
+                        notes: decoded.notes,
+                        favorite: decoded.favorite,
+                        reprompt: decoded.reprompt,
+                        login: decoded.login,
+                        secureNote: decoded.secureNote,
+                        key: decoded.key,
+                        revisionDate: Date()
+                    )
+                    if let out = try? BitwardenJSON.encoder().encode(resp) { return (200, out) }
+                }
+                if req.httpMethod == "PUT", let path = req.url?.path,
+                   (path.hasSuffix("/ciphers/login-1") || path.hasSuffix("/ciphers/note-1")),
+                   let decoded = try? BitwardenJSON.decoder().decode(CipherRequest.self, from: body) {
+                    let id = path.hasSuffix("/ciphers/login-1") ? "login-1" : "note-1"
+                    let resp = CipherResponse(
+                        id: id,
+                        type: decoded.type,
+                        name: decoded.name,
+                        notes: decoded.notes,
+                        favorite: decoded.favorite,
+                        reprompt: decoded.reprompt,
+                        login: decoded.login,
+                        secureNote: decoded.secureNote,
+                        key: decoded.key,
+                        revisionDate: Date()
+                    )
+                    if let out = try? BitwardenJSON.encoder().encode(resp) { return (200, out) }
+                }
+                if req.httpMethod == "DELETE", req.url?.path.hasSuffix("/ciphers/login-1") == true {
+                    return (200, Data())
+                }
+                return (404, Data())
+            }
+        }
+        defer { MockURLProtocol.lock.withLock { MockURLProtocol.handler = nil } }
+
+        let appEngine = VaultEngine(
+            database: db,
+            keychain: kc,
+            identityPublisher: publisher,
+            configuration: VaultEngine.Configuration(
+                mode: .app,
+                urlSessionConfiguration: cfg,
+                enableAutomaticBackgroundSync: false
+            )
+        )
+        _ = try await appEngine.unlockWithBiometrics()
+
+        // 1. Non-login create & favorite toggle should trigger ZERO AutoFill identity updates.
+        _ = try await appEngine.createCipher(PlaintextCipher(body: .secureNote(PlaintextSecureNote()), name: "Private Note", notes: "hello"))
+        _ = try await appEngine.toggleFavorite(id: "note-1")
+        #expect(await publisher.replaceAllCalls.isEmpty)
+        #expect(await publisher.deltaCalls.isEmpty)
+
+        // 2. Login create, favorite toggle, and permanent delete should use incremental applyDelta, never replaceAll.
+        _ = try await appEngine.createCipher(
+            PlaintextCipher(
+                body: .login(PlaintextLogin(username: "alice", password: "pw", uris: [PlaintextUri(uri: "https://delta.example")])),
+                name: "Delta Login"
+            )
+        )
+        #expect(await publisher.replaceAllCalls.isEmpty)
+        let deltas1 = await publisher.deltaCalls
+        #expect(deltas1.count == 1)
+        #expect(deltas1[0].removed.isEmpty)
+        #expect(deltas1[0].added.count == 1)
+        #expect(deltas1[0].added[0].recordIdentifier == "login-1")
+
+        _ = try await appEngine.toggleFavorite(id: "login-1")
+        #expect(await publisher.replaceAllCalls.isEmpty)
+        let deltas2 = await publisher.deltaCalls
+        #expect(deltas2.count == 2)
+        #expect(deltas2[1].removed.count == 1)
+        #expect(deltas2[1].added.count == 1)
+        #expect(deltas2[1].added[0].rank > deltas2[1].removed[0].rank)
+
+        // 3. Fallback to replaceAll when publisher rejects incremental updates.
+        await publisher.setAllowIncremental(false)
+        try await appEngine.deleteCipherPermanently(id: "login-1")
+        let replaces = await publisher.replaceAllCalls
+        #expect(replaces.count == 1)
+        #expect(replaces[0].isEmpty)
+    }
+
+    @Test("AutoFill mode enforces extensionSafeMaximumMemoryKiB cap for Argon2id password unlock")
+    func autoFillEnforcesArgon2idMemoryCap() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-af-argon2cap")
+        let db = VaultDatabase(directoryURL: dir)
+        let kc = KeychainStore.unavailable()
+        defer { TempTestDirectory.remove(dir) }
+
+        let account = StoredAccount(
+            id: "u-argon2",
+            email: "alice@example.com",
+            serverURL: "https://vault.test.example",
+            kdfConfig: .argon2id(iterations: 3, memoryMiB: 128, parallelism: 4),
+            protectedUserKey: "2.aXY=|Y3Q=|bWFj",
+            biometricUnlockEnabled: false
+        )
+        try await db.saveAccount(account)
+
+        let autoFillEngine = VaultEngine(
+            database: db,
+            keychain: kc,
+            configuration: VaultEngine.Configuration(mode: .autoFill)
+        )
+
+        do {
+            _ = try await autoFillEngine.unlockWithPassword("any-password")
+            Issue.record("Expected AutoFill unlockWithPassword to reject 128 MiB Argon2id parameters.")
+        } catch VaultCoreError.crypto(let msg) {
+            #expect(msg.contains("AutoFill"))
+        }
+    }
+
+    @Test("AutoFill fillPassword lazily resolves equivalent domains and registerPasskey streams excluded credentials")
+    func autoFillLazyEquivalentDomainsAndStreamingPasskeyExclusion() async throws {
+        let (dir, db, _, engine, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        let ck = try CredentialKey.generate(algorithm: .es256)
+        let excludedID = try SecureRandom.bytes(16)
+        let plain = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "secret-password",
+                uris: [PlaintextUri(uri: "https://google.com")],
+                passkeys: [PlaintextPasskey(
+                    credentialID: Base64URL.encode(excludedID),
+                    keyValue: ck.pkcs8Representation.base64EncodedString(),
+                    rpID: "google.com",
+                    userName: "alice"
+                )]
+            )),
+            name: "Google"
+        )
+        let req = try VaultCrypto.encryptCipher(plain, using: userKey)
+        let resp = CipherResponse(id: "g-1", type: .login, name: req.name, login: req.login, revisionDate: Date())
+        try await db.saveVaultSync(
+            ciphers: [resp],
+            folders: [],
+            equivalentDomains: [["google.com", "youtube.com"]]
+        )
+
+        _ = try await engine.unlockWithBiometrics()
+
+        // Equivalent domain fallback works lazily during direct fill.
+        let filled = try await engine.fillPassword(cipherID: "g-1", expectedDomains: ["https://youtube.com"])
+        #expect(filled.password == "secret-password")
+
+        // Streaming passkey exclusion check rejects duplicate credential without full login load.
+        do {
+            _ = try await engine.registerPasskey(
+                rpID: "google.com",
+                rpName: "Google",
+                userHandle: Data("uid".utf8),
+                userName: "alice",
+                userDisplayName: "Alice",
+                clientDataHash: Data(repeating: 0x11, count: 32),
+                excludedCredentialIDs: [excludedID]
+            )
+            Issue.record("Expected excludedCredentialMatch when credentialID is already stored.")
+        } catch AutoFillError.excludedCredentialMatch {
+            // Expected
+        }
     }
 }

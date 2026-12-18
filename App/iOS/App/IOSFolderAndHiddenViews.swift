@@ -30,20 +30,13 @@ struct IOSFolderDetailView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(items) { item in
-                    NavigationLink {
-                        ItemDetailScreen(
-                            store: store,
-                            cipherID: item.id,
-                            dismissOnDelete: true,
-                            onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
-                        )
-                        .vaultToastHost(coordinator: store.toastCoordinator)
-                    } label: {
+                    NavigationLink(value: IOSVaultRoute.item(item.id)) {
                         VaultItemRow(
                             summary: item,
                             showUsername: store.policy.showUsernamesInList,
                             showWebsiteIcons: store.policy.showWebsiteIcons
                         )
+                        .equatable()
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         if item.hasPassword {
@@ -136,6 +129,7 @@ struct IOSCombinedTrashAndArchiveView: View {
                                 showWebsiteIcons: store.policy.showWebsiteIcons,
                                 subtitleOverride: item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
                             )
+                            .equatable()
                         }
                         .buttonStyle(.plain)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {

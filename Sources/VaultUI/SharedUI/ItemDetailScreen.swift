@@ -153,18 +153,23 @@ public struct ItemDetailScreen: View {
         .task(id: "\(cipherID):\(store.vaultRevision)") {
             inlineEditor = nil
             clearTransientState()
+            if cipher?.id != cipherID {
+                verifiedRepromptPassword = nil
+            }
             await load(repromptPassword: verifiedRepromptPassword)
+        }
+        .task(id: totpRefreshLoopKey) {
+            guard totpRefreshLoopKey != nil else { return }
             while !Task.isCancelled {
-                guard let snap = currentTOTP else {
-                    try? await Task.sleep(for: .seconds(2))
-                    continue
-                }
+                guard scenePhase == .active, let snap = currentTOTP else { break }
                 let period = Double(max(1, snap.period))
                 let rem = period - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: period)
                 try? await Task.sleep(for: .seconds(max(0.1, rem + 0.05)))
-                guard !Task.isCancelled else { break }
-                if let c = cipher, c.type == .login, c.login?.totp?.isEmpty == false {
+                guard !Task.isCancelled, scenePhase == .active else { break }
+                if let c = cipher, c.id == cipherID, c.type == .login, c.login?.totp?.isEmpty == false {
                     currentTOTP = try? await store.engine.totpCode(cipherID: cipherID, at: Date(), repromptPassword: verifiedRepromptPassword)
+                } else {
+                    break
                 }
             }
         }
@@ -229,6 +234,11 @@ public struct ItemDetailScreen: View {
     }
 
     // MARK: - Loading & Lifecycle
+
+    private var totpRefreshLoopKey: String? {
+        guard scenePhase == .active, currentTOTP != nil else { return nil }
+        return cipherID
+    }
 
     private func load(repromptPassword: String? = nil) async {
         let shouldShowInitialSpinner = (cipher == nil)

@@ -48,7 +48,8 @@ public enum VaultCrypto {
         kdfSalt: String,
         kdfConfig: KdfParameters,
         protectedUserKey: String,
-        maximumMemoryKiB: Int = KDF.defaultMaximumMemoryKiB
+        maximumMemoryKiB: Int = KDF.defaultMaximumMemoryKiB,
+        computeAuthHash: Bool = true
     ) async throws -> (userKey: SymmetricCryptoKey, masterPasswordHash: String) {
         let encUserKey = try EncString(parsing: protectedUserKey)
 
@@ -66,7 +67,9 @@ public enum VaultCrypto {
 
             let userKeyBox = try SymmetricCrypto.decryptToSecretBox(encUserKey, using: stretched)
             let userKey = try SymmetricCryptoKey(combined: userKeyBox)
-            let authHash = try KDF.masterPasswordHash(masterKey: masterKey, password: password)
+            let authHash = computeAuthHash
+                ? try KDF.masterPasswordHash(masterKey: masterKey, password: password)
+                : ""
             return (userKey, authHash)
         }
     }
@@ -85,7 +88,8 @@ public enum VaultCrypto {
                 kdfSalt: kdfSalt,
                 kdfConfig: kdfConfig,
                 protectedUserKey: protectedUserKey,
-                maximumMemoryKiB: maximumMemoryKiB
+                maximumMemoryKiB: maximumMemoryKiB,
+                computeAuthHash: false
             )
             defer { derived.erase() }
             return derived == expectedUserKey

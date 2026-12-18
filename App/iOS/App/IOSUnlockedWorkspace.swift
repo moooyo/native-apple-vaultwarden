@@ -95,6 +95,7 @@ struct IOSUnlockedWorkspace: View {
                 NavigationStack {
                     CodesScreen(
                         store: store,
+                        isActive: selectedTab == .codes,
                         onAddCodeLogin: { presentEdit(.create(type: .login, folderID: nil)) },
                         onOpenLoginItem: { cipherID in
                             store.selectedCipherID = cipherID

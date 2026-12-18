@@ -59,7 +59,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill your credential.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
-                let policy = await engine.policy()
 
                 switch credentialRequest {
                 case let req as ASPasswordCredentialRequest:
@@ -67,6 +66,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                           let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
                         throw AutoFillError.itemNotFound
                     }
+                    let policy = await engine.policy()
                     try await self.completePasswordFill(
                         engine: engine,
                         cipherID: cipherID,
@@ -288,9 +288,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill this credential.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
-                let policy = await engine.policy()
                 switch candidate.kind {
                 case .password:
+                    let policy = await engine.policy()
                     try await self.completePasswordFill(engine: engine, cipherID: candidate.cipherID, expectedDomains: [], policy: policy)
                 case .oneTimeCode:
                     try await self.completeTOTPFill(engine: engine, cipherID: candidate.cipherID)
