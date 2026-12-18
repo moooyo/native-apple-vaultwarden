@@ -73,6 +73,7 @@ struct DetailRowActions {
         value: String,
         field: DetailSecretFieldKind,
         maskedDisplayOverride: String? = nil,
+        maskedDisplayText: Text? = nil,
         disableMacHoverReveal: Bool = false
     ) -> some View {
         CopyableFieldRow(
@@ -82,6 +83,7 @@ struct DetailRowActions {
             isRevealed: isRevealed(field),
             monospaced: true,
             maskedDisplayOverride: maskedDisplayOverride,
+            maskedDisplayText: maskedDisplayText,
             disableMacHoverReveal: disableMacHoverReveal,
             onCopy: { copy(value, copyLabel, true, false) },
             onToggleReveal: { toggleReveal(field) },
@@ -164,8 +166,8 @@ struct LoginDetailCards: View {
                         .font(VaultTokens.Typography.macBody)
                         .foregroundStyle(.secondary)
                         .frame(width: 88, alignment: .leading)
-                    Text(Self.passkeyCreatedLabel(pk.creationDate))
-                        .font(.system(size: 14))
+                    Self.passkeyCreatedText(pk.creationDate)
+                        .font(VaultTokens.Typography.macBody)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -289,7 +291,7 @@ struct LoginDetailCards: View {
                         Text("Passkey", bundle: .module)
                             .font(.body)
                             .foregroundStyle(.primary)
-                        Text(Self.passkeyCreatedLabel(pk.creationDate))
+                        Self.passkeyCreatedText(pk.creationDate)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -441,15 +443,15 @@ struct LoginDetailCards: View {
         return url
     }
 
-    static func passkeyCreatedLabel(_ date: Date?) -> String {
-        guard let date else { return String(localized: "Passkey", bundle: .module) }
+    static func passkeyCreatedText(_ date: Date?) -> Text {
+        guard let date else { return Text("Passkey", bundle: .module) }
         let cal = Calendar.current
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let formatted = String(
             format: "%d/%d/%d %02d:%02d",
             comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1, comps.hour ?? 0, comps.minute ?? 0
         )
-        return String(localized: "Created \(formatted)", bundle: .module)
+        return Text("Created \(formatted)", bundle: .module)
     }
 }
 
@@ -593,7 +595,7 @@ struct SSHKeyDetailCard: View {
                     copyLabel: String(localized: "Private Key", bundle: .module),
                     value: priv,
                     field: .sshPrivateKey,
-                    maskedDisplayOverride: String(localized: "Hidden; decrypted only when copied", bundle: .module),
+                    maskedDisplayText: Text("Hidden; decrypted only when copied", bundle: .module),
                     disableMacHoverReveal: true
                 )
                 #else

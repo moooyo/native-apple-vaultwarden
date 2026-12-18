@@ -1,40 +1,6 @@
-import Observation
 import SwiftUI
 import UIKit
 import VaultUI
-
-/// Observes `UIScreen.capturedDidChangeNotification` across all connected scenes so the
-/// privacy shield activates immediately whenever screen recording, AirPlay, or mirroring begins.
-@MainActor
-@Observable
-final class IOSScreenCaptureMonitor {
-    private(set) var isScreenCaptured: Bool = IOSScreenCaptureMonitor.anyScreenCaptured()
-    @ObservationIgnored private var captureObserver: (any NSObjectProtocol)?
-
-    init() {
-        captureObserver = NotificationCenter.default.addObserver(
-            forName: UIScreen.capturedDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
-    }
-
-    isolated deinit {
-        if let captureObserver { NotificationCenter.default.removeObserver(captureObserver) }
-    }
-
-    func refresh(changedScreen: UIScreen? = nil) {
-        isScreenCaptured = changedScreen?.isCaptured == true || Self.anyScreenCaptured()
-    }
-
-    private static func anyScreenCaptured() -> Bool {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.screen }
-            .contains(where: \.isCaptured)
-    }
-}
 
 private struct IOSPrivacyShieldContent: View {
     var body: some View {

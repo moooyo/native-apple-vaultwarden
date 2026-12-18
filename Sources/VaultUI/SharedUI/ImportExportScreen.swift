@@ -107,15 +107,15 @@ public struct ImportExportScreen: View {
                         ForEach(VaultImportSource.allCases) { src in
                             Button { importSource = src } label: {
                                 if importSource == src {
-                                    Label(src.localizedTitle, systemImage: "checkmark")
+                                    Label { Text(src.titleKey, bundle: .module) } icon: { Image(systemName: "checkmark") }
                                 } else {
-                                    Text(src.localizedTitle)
+                                    Text(src.titleKey, bundle: .module)
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Text(importSource.localizedTitle)
+                            Text(importSource.titleKey, bundle: .module)
                                 .font(.body)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -190,7 +190,7 @@ public struct ImportExportScreen: View {
             }
             .background(VaultTokens.Colors.cardBackground, in: shape)
 
-            Text(importSource.localizedDescription)
+            Text(importSource.descriptionKey, bundle: .module)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)
@@ -222,10 +222,12 @@ public struct ImportExportScreen: View {
                 HStack {
                     Text("Format", bundle: .module).font(.body)
                     Spacer()
-                    Picker(String(localized: "Format", bundle: .module), selection: $exportFormat) {
+                    Picker(selection: $exportFormat) {
                         ForEach(VaultExportFormat.allCases) { fmt in
-                            Text(fmt.localizedTitle).tag(fmt)
+                            Text(fmt.titleKey, bundle: .module).tag(fmt)
                         }
+                    } label: {
+                        Text("Format", bundle: .module)
                     }
                     .labelsHidden()
                 }
@@ -238,7 +240,8 @@ public struct ImportExportScreen: View {
                         Text("File Password", bundle: .module)
                             .font(.body)
                             .frame(width: 96, alignment: .leading)
-                        SecureField(String(localized: "Required", bundle: .module), text: $filePassword)
+                        SecureField("", text: $filePassword, prompt: Text("Required", bundle: .module))
+                            .labelsHidden()
                             .textFieldStyle(.plain)
                     }
                     .padding(.horizontal, 16)
@@ -250,7 +253,8 @@ public struct ImportExportScreen: View {
                     Text("Master Password", bundle: .module)
                         .font(.body)
                         .frame(width: 96, alignment: .leading)
-                    SecureField(String(localized: "Re-enter to confirm", bundle: .module), text: $masterPassword)
+                    SecureField("", text: $masterPassword, prompt: Text("Re-enter to confirm", bundle: .module))
+                        .labelsHidden()
                         .textFieldStyle(.plain)
                 }
                 .padding(.horizontal, 16)
@@ -258,7 +262,7 @@ public struct ImportExportScreen: View {
             }
             .background(VaultTokens.Colors.cardBackground, in: shape)
 
-            Text(exportFooterText)
+            exportFooterText
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)
@@ -281,13 +285,11 @@ public struct ImportExportScreen: View {
         }
     }
 
-    private var exportFooterText: String {
-        let base = exportFormat.localizedDescription
-        let unencryptedNote = exportFormat == .encryptedJSON
-            ? ""
-            : " " + String(localized: "This file is unencrypted. Delete it immediately after importing elsewhere.", bundle: .module)
-        let excludedNote = " " + String(localized: "Attachments, Sends, and items in Trash are not exported.", bundle: .module)
-        return base + unencryptedNote + excludedNote
+    private var exportFooterText: Text {
+        if exportFormat == .encryptedJSON {
+            return Text("\(Text(exportFormat.descriptionKey, bundle: .module)) \(Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module))")
+        }
+        return Text("\(Text(exportFormat.descriptionKey, bundle: .module)) \(Text("This file is unencrypted. Delete it immediately after importing elsewhere.", bundle: .module)) \(Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module))")
     }
 
     private func resolvedTargetFolder() -> ImportTargetFolder {
@@ -366,13 +368,15 @@ public struct MacImportSheet: View {
                 HStack {
                     Text("Source", bundle: .module).font(VaultTokens.Typography.macBody)
                     Spacer()
-                    Picker(String(localized: "Source", bundle: .module), selection: $source) {
+                    Picker(selection: $source) {
                         ForEach(VaultImportSource.allCases) { s in
-                            Text(s.localizedTitle).tag(s)
+                            Text(s.titleKey, bundle: .module).tag(s)
                         }
+                    } label: {
+                        Text("Source", bundle: .module)
                     }
                     .labelsHidden()
-                    .frame(width: 240)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
@@ -403,15 +407,17 @@ public struct MacImportSheet: View {
                 HStack {
                     Text("Destination Folder", bundle: .module).font(VaultTokens.Typography.macBody)
                     Spacer()
-                    Picker(String(localized: "Destination Folder", bundle: .module), selection: $targetSelection) {
+                    Picker(selection: $targetSelection) {
                         Text("Keep Original Folders", bundle: .module).tag("__preserve__")
                         ForEach(store.folders) { f in
                             Text(f.name).tag(f.id)
                         }
                         Text("New \"Imported Items\"", bundle: .module).tag("__new__")
+                    } label: {
+                        Text("Destination Folder", bundle: .module)
                     }
                     .labelsHidden()
-                    .frame(width: 240)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
@@ -420,7 +426,7 @@ public struct MacImportSheet: View {
             .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
             // Single concise sentence for the selected source only (`CHANGES-2026-12-18.md §4`)
-            Text(source.localizedDescription)
+            Text(source.descriptionKey, bundle: .module)
                 .font(VaultTokens.Typography.macFootnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
@@ -449,7 +455,6 @@ public struct MacImportSheet: View {
         .padding(20)
         .frame(width: 560, height: 264)
         .background(VaultTokens.Colors.groupedBackground)
-        .macScreenCaptureProtected()
         .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
             if case .success(let url) = result { selectedFileURL = url }
         }
@@ -531,13 +536,15 @@ public struct MacExportSheet: View {
                 HStack {
                     Text("Format", bundle: .module).font(VaultTokens.Typography.macBody)
                     Spacer()
-                    Picker(String(localized: "Export Format", bundle: .module), selection: $format) {
+                    Picker(selection: $format) {
                         ForEach(VaultExportFormat.allCases) { f in
-                            Text(f.macLocalizedTitle).tag(f)
+                            Text(f.macTitleKey, bundle: .module).tag(f)
                         }
+                    } label: {
+                        Text("Export Format", bundle: .module)
                     }
                     .labelsHidden()
-                    .frame(width: 240)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
@@ -571,7 +578,7 @@ public struct MacExportSheet: View {
             .background(VaultTokens.Colors.cardBackground, in: cardShape)
             .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
-            Text(format.localizedDescription)
+            Text(format.descriptionKey, bundle: .module)
                 .font(VaultTokens.Typography.macFootnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
@@ -582,9 +589,7 @@ public struct MacExportSheet: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 13))
                         .foregroundStyle(.orange)
-                    (Text("File is unencrypted", bundle: .module).fontWeight(.semibold).foregroundStyle(.primary)
-                        + Text(" — ", bundle: .module).foregroundStyle(.secondary)
-                        + Text("delete it immediately after importing elsewhere.", bundle: .module).foregroundStyle(.secondary))
+                    Text("\(Text("File is unencrypted", bundle: .module).fontWeight(.semibold).foregroundStyle(.primary))\(Text(" — ", bundle: .module).foregroundStyle(.secondary))\(Text("delete it immediately after importing elsewhere.", bundle: .module).foregroundStyle(.secondary))")
                         .font(VaultTokens.Typography.macFootnote)
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -600,9 +605,14 @@ public struct MacExportSheet: View {
                 HStack {
                     Text("Master Password", bundle: .module).font(VaultTokens.Typography.macBody)
                     Spacer()
-                    SecureField(String(localized: "Re-enter to confirm", bundle: .module), text: $masterPassword)
+                    SecureField("", text: $masterPassword)
+                        .labelsHidden()
                         .textFieldStyle(.plain)
                         .multilineTextAlignment(.trailing)
+                        .macPlaceholder(when: masterPassword.isEmpty, alignment: .trailing) {
+                            Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                        }
+                        .accessibilityLabel(Text("Master Password", bundle: .module))
                         .frame(width: 240)
                 }
                 .padding(.horizontal, 12)
@@ -640,7 +650,6 @@ public struct MacExportSheet: View {
         .padding(20)
         .frame(width: 560, height: format == .encryptedJSON ? 412 : 336)
         .background(VaultTokens.Colors.groupedBackground)
-        .macScreenCaptureProtected()
         .fileExporter(
             isPresented: $showExporter,
             document: exportDocument,
@@ -678,57 +687,57 @@ public struct MacExportSheet: View {
 // MARK: - Localized Labels (`CHANGES-2026-12-18.md §3 & §4`)
 
 extension VaultImportSource {
-    var localizedTitle: String {
+    var titleKey: LocalizedStringKey {
         switch self {
-        case .bitwardenJSON: String(localized: "Bitwarden (JSON)", bundle: .module)
-        case .bitwardenCSV: String(localized: "Bitwarden (CSV)", bundle: .module)
-        case .applePasswordsCSV: String(localized: "Apple Passwords (CSV)", bundle: .module)
-        case .chromeEdgeCSV: String(localized: "Chrome or Edge (CSV)", bundle: .module)
-        case .onePassword1PUX: String(localized: "1Password (1PUX)", bundle: .module)
+        case .bitwardenJSON: "Bitwarden (JSON)"
+        case .bitwardenCSV: "Bitwarden (CSV)"
+        case .applePasswordsCSV: "Apple Passwords (CSV)"
+        case .chromeEdgeCSV: "Chrome or Edge (CSV)"
+        case .onePassword1PUX: "1Password (1PUX)"
         }
     }
 
-    var localizedDescription: String {
+    var descriptionKey: LocalizedStringKey {
         switch self {
         case .bitwardenJSON:
-            String(localized: "Includes all items and folders.", bundle: .module)
+            "Includes all items and folders."
         case .bitwardenCSV:
-            String(localized: "Includes only logins and secure notes.", bundle: .module)
+            "Includes only logins and secure notes."
         case .applePasswordsCSV:
-            String(localized: "Includes websites, usernames, passwords, notes, and verification keys.", bundle: .module)
+            "Includes websites, usernames, passwords, notes, and verification keys."
         case .chromeEdgeCSV:
-            String(localized: "Includes only websites, usernames, and passwords.", bundle: .module)
+            "Includes only websites, usernames, and passwords."
         case .onePassword1PUX:
-            String(localized: "Other types are converted to secure notes.", bundle: .module)
+            "Other types are converted to secure notes."
         }
     }
 }
 
 extension VaultExportFormat {
-    var localizedTitle: String {
+    var titleKey: LocalizedStringKey {
         switch self {
         case .json: "JSON"
-        case .encryptedJSON: String(localized: "Encrypted JSON", bundle: .module)
+        case .encryptedJSON: "Encrypted JSON"
         case .csv: "CSV"
         }
     }
 
-    var macLocalizedTitle: String {
+    var macTitleKey: LocalizedStringKey {
         switch self {
         case .json: "JSON"
-        case .encryptedJSON: String(localized: "Encrypted JSON (File Password)", bundle: .module)
+        case .encryptedJSON: "Encrypted JSON (File Password)"
         case .csv: "CSV"
         }
     }
 
-    var localizedDescription: String {
+    var descriptionKey: LocalizedStringKey {
         switch self {
         case .json:
-            String(localized: "Includes all items and folders.", bundle: .module)
+            "Includes all items and folders."
         case .encryptedJSON:
-            String(localized: "Requires the file password when importing; can be imported into any account.", bundle: .module)
+            "Requires the file password when importing; can be imported into any account."
         case .csv:
-            String(localized: "Includes only logins and secure notes.", bundle: .module)
+            "Includes only logins and secure notes."
         }
     }
 }

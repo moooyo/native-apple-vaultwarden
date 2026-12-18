@@ -35,7 +35,13 @@ public struct OTPProgressBar: View {
     public let period: TimeInterval
     public let height: CGFloat
 
-    public init(secondsRemaining: TimeInterval, period: TimeInterval = 30, height: CGFloat = 3) {
+    #if os(macOS)
+    public static let defaultHeight: CGFloat = 2
+    #else
+    public static let defaultHeight: CGFloat = 3
+    #endif
+
+    public init(secondsRemaining: TimeInterval, period: TimeInterval = 30, height: CGFloat = OTPProgressBar.defaultHeight) {
         self.secondsRemaining = secondsRemaining
         self.period = period
         self.height = height

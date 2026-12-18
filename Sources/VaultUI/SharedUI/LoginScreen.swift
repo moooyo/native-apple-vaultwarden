@@ -631,16 +631,17 @@ public struct LoginScreen: View {
         VStack(spacing: 10) {
             // Server combobox: direct URL text field + recent servers dropdown
             HStack(spacing: 6) {
-                TextField(
-                    text: $viewModel.serverURL,
-                    prompt: Text("Server address, e.g. https://vault.example.com", bundle: .module)
-                ) {
-                    Text("Server Address", bundle: .module)
-                }
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .focused($focusedField, equals: .server)
-                .onSubmit { focusedField = .email }
+                TextField("", text: $viewModel.serverURL)
+                    .labelsHidden()
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .macPlaceholder(when: viewModel.serverURL.isEmpty) {
+                        Text("Server address, e.g. https://vault.example.com", bundle: .module)
+                            .font(.system(size: 15))
+                    }
+                    .accessibilityLabel(Text("Server Address", bundle: .module))
+                    .focused($focusedField, equals: .server)
+                    .onSubmit { focusedField = .email }
 
                 Menu {
                     ForEach(viewModel.recentServers) { record in
@@ -693,37 +694,43 @@ public struct LoginScreen: View {
             ))
 
             // Email input
-            TextField(text: $viewModel.email, prompt: Text("Email Address", bundle: .module)) {
-                Text("Email Address", bundle: .module)
-            }
-            .textFieldStyle(.plain)
-            .font(.system(size: 15))
-            .textContentType(.username)
-            .focused($focusedField, equals: .email)
-            .onSubmit { focusedField = .password }
-            .padding(.horizontal, 14)
-            .frame(height: 40)
-            .background(VaultTokens.Colors.cardBackground, in: fieldShape)
-            .overlay(fieldShape.strokeBorder(
-                focusedField == .email ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                lineWidth: focusedField == .email ? 2 : 0.5
-            ))
+            TextField("", text: $viewModel.email)
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .macPlaceholder(when: viewModel.email.isEmpty) {
+                    Text("Email Address", bundle: .module)
+                        .font(.system(size: 15))
+                }
+                .accessibilityLabel(Text("Email Address", bundle: .module))
+                .textContentType(.username)
+                .focused($focusedField, equals: .email)
+                .onSubmit { focusedField = .password }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+                .overlay(fieldShape.strokeBorder(
+                    focusedField == .email ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                    lineWidth: focusedField == .email ? 2 : 0.5
+                ))
 
             // Master Password input + inline reveal button
             HStack(spacing: 6) {
                 Group {
                     if showPassword {
-                        TextField(text: $viewModel.password, prompt: Text("Master Password", bundle: .module)) {
-                            Text("Master Password", bundle: .module)
-                        }
+                        TextField("", text: $viewModel.password)
                     } else {
-                        SecureField(text: $viewModel.password, prompt: Text("Master Password", bundle: .module)) {
-                            Text("Master Password", bundle: .module)
-                        }
+                        SecureField("", text: $viewModel.password)
                     }
                 }
+                .labelsHidden()
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
+                .macPlaceholder(when: viewModel.password.isEmpty) {
+                    Text("Master Password", bundle: .module)
+                        .font(.system(size: 15))
+                }
+                .accessibilityLabel(Text("Master Password", bundle: .module))
                 .textContentType(.password)
                 .privacySensitive()
                 .focused($focusedField, equals: .password)
@@ -759,7 +766,7 @@ public struct LoginScreen: View {
                     } else {
                         Text("Get Master Password Hint", bundle: .module)
                             .font(VaultTokens.Typography.macSubheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(viewModel.isEmailValid ? Color.accentColor : Color(nsColor: .secondaryLabelColor))
                             .underline(color: VaultTokens.Colors.placeholderText)
                     }
                 }

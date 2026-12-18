@@ -75,7 +75,6 @@ struct MacMenuBarPopoverView: View {
             }
         }
         .frame(width: 380)
-        .macScreenCaptureProtected()
         .onAppear { isPopoverVisible = true }
         .onDisappear {
             isPopoverVisible = false

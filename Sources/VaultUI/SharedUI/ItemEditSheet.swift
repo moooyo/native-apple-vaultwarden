@@ -251,7 +251,7 @@ public struct ItemEditSheet: View {
                                         tint: level.strengthColor,
                                         label: strengthLabel(for: level)
                                     )
-                                    .padding(.leading, 96)
+                                    .padding(.leading, 120)
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -610,106 +610,122 @@ public struct ItemEditSheet: View {
                         ErrorBannerView(message: error)
                     }
 
-                    // Name & Folder
+                    // Primary card: Name, Folder, and type-specific fields in ONE grouped card (`Mac-Edit.dc.html:39-75`)
                     VStack(spacing: 0) {
                         macFormRow("Name") {
-                            TextField(text: $viewModel.name, prompt: Text("Required", bundle: .module)) {
-                                Text("Item name", bundle: .module)
-                            }
-                            .textFieldStyle(.plain)
-                            .focused($isNameFocused)
-                            .accessibilityLabel(Text("Item name", bundle: .module))
+                            TextField("", text: $viewModel.name)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .macPlaceholder(when: viewModel.name.isEmpty) {
+                                    Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
+                                }
+                                .focused($isNameFocused)
+                                .accessibilityLabel(Text("Item name", bundle: .module))
                         }
                         Divider().padding(.leading, 12)
                         macFormRow("Folder") {
-                            Picker(String(localized: "Folder", bundle: .module), selection: $viewModel.folderID) {
+                            Spacer(minLength: 0)
+                            Picker(selection: $viewModel.folderID) {
                                 Text("No Folder", bundle: .module).tag(String?.none)
                                 ForEach(viewModel.store.folders) { folder in
                                     Text(folder.name).tag(Optional(folder.id))
                                 }
+                            } label: {
+                                Text("Folder", bundle: .module)
                             }
                             .labelsHidden()
-                            Spacer(minLength: 0)
+                            .fixedSize()
                         }
-                    }
-                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
-                    // Type-specific fields (omit empty container for Secure Note)
-                    if viewModel.type != .secureNote {
-                    VStack(spacing: 0) {
-                        switch viewModel.type {
-                        case .login:
-                            macFormRow("Username") {
-                                TextField(String(localized: "Username or email", bundle: .module), text: $viewModel.username)
-                                    .textFieldStyle(.plain)
-                            }
+                        if viewModel.type != .secureNote {
                             Divider().padding(.leading, 12)
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 10) {
-                                    Text("Password", bundle: .module)
-                                        .font(VaultTokens.Typography.macBody)
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 96, alignment: .leading)
-                                    Group {
-                                        if showLoginPassword { TextField("", text: $viewModel.password) }
-                                        else { SecureField("", text: $viewModel.password) }
-                                    }
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 13, design: .monospaced))
-                                    Button { showLoginPassword.toggle() } label: {
-                                        Image(systemName: showLoginPassword ? "eye.slash" : "eye")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    Button { viewModel.generateStrongPassword() } label: {
-                                        Label { Text("Generate", bundle: .module) } icon: { Image(systemName: "sparkles") }
-                                            .font(.system(size: 12))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .buttonBorderShape(.capsule)
-                                    .controlSize(.small)
-                                }
-                                if !viewModel.password.isEmpty {
-                                    let bits = PasswordGenerator.entropyBits(for: viewModel.password)
-                                    let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
-                                    PasswordStrengthBar(
-                                        segmentsFilled: level.filledSegments,
-                                        tint: level.strengthColor,
-                                        label: strengthLabel(for: level)
-                                    )
-                                    .padding(.leading, 106)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            Divider().padding(.leading, 12)
-                            macFormRow("Authenticator Key") {
-                                TextField("otpauth://...", text: $viewModel.totp)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 13, design: .monospaced))
-                            }
-                            Divider().padding(.leading, 12)
-                            ForEach($viewModel.uris) { $uriRow in
-                                let isFirst = uriRow.id == viewModel.uris.first?.id
-                                if !isFirst { Divider().padding(.leading, 12) }
-                                macFormRow(isFirst ? "Website" : "Other Website") {
-                                    TextField("https://example.com", text: $uriRow.uri)
+                            switch viewModel.type {
+                            case .login:
+                                macFormRow("Username") {
+                                    TextField("", text: $viewModel.username)
+                                        .labelsHidden()
                                         .textFieldStyle(.plain)
-                                    if isFirst {
-                                        Button { viewModel.addURI() } label: {
-                                            Image(systemName: "plus")
+                                        .macPlaceholder(when: viewModel.username.isEmpty) {
+                                            Text("Username or email", bundle: .module).font(VaultTokens.Typography.macBody)
+                                        }
+                                        .accessibilityLabel(Text("Username", bundle: .module))
+                                }
+                                Divider().padding(.leading, 12)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 10) {
+                                        Text("Password", bundle: .module)
+                                            .font(VaultTokens.Typography.macBody)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 96, alignment: .leading)
+                                        Group {
+                                            if showLoginPassword { TextField("", text: $viewModel.password).labelsHidden() }
+                                            else { SecureField("", text: $viewModel.password).labelsHidden() }
+                                        }
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 13, design: .monospaced))
+                                        Button { showLoginPassword.toggle() } label: {
+                                            Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                                                .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel(Text("Add Website", bundle: .module))
-                                    } else {
-                                        Button(role: .destructive) { viewModel.removeURI(id: uriRow.id) } label: {
-                                            Image(systemName: "minus.circle")
+                                        Button { viewModel.generateStrongPassword() } label: {
+                                            Label { Text("Generate", bundle: .module) } icon: { Image(systemName: "sparkles") }
+                                                .font(.system(size: 12))
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.bordered)
+                                        .buttonBorderShape(.capsule)
+                                        .controlSize(.small)
+                                    }
+                                    if !viewModel.password.isEmpty {
+                                        let bits = PasswordGenerator.entropyBits(for: viewModel.password)
+                                        let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                                        PasswordStrengthBar(
+                                            segmentsFilled: level.filledSegments,
+                                            tint: level.strengthColor,
+                                            label: strengthLabel(for: level)
+                                        )
+                                        .padding(.leading, 106)
                                     }
                                 }
-                            }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                Divider().padding(.leading, 12)
+                                macFormRow("Authenticator Key") {
+                                    TextField("", text: $viewModel.totp)
+                                        .labelsHidden()
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 13, design: .monospaced))
+                                        .macPlaceholder(when: viewModel.totp.isEmpty) {
+                                            Text("Base32 or otpauth://", bundle: .module).font(.system(size: 13, design: .monospaced))
+                                        }
+                                        .accessibilityLabel(Text("Authenticator Key", bundle: .module))
+                                }
+                                Divider().padding(.leading, 12)
+                                ForEach($viewModel.uris) { $uriRow in
+                                    let isFirst = uriRow.id == viewModel.uris.first?.id
+                                    if !isFirst { Divider().padding(.leading, 12) }
+                                    macFormRow(isFirst ? "Website" : "Other Website") {
+                                        TextField("", text: $uriRow.uri)
+                                            .labelsHidden()
+                                            .textFieldStyle(.plain)
+                                            .macPlaceholder(when: uriRow.uri.isEmpty) {
+                                                Text(verbatim: "https://").font(VaultTokens.Typography.macBody)
+                                            }
+                                            .accessibilityLabel(Text(isFirst ? "Website" : "Other Website", bundle: .module))
+                                        if isFirst {
+                                            Button { viewModel.addURI() } label: {
+                                                Image(systemName: "plus")
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel(Text("Add Website", bundle: .module))
+                                        } else {
+                                            Button(role: .destructive) { viewModel.removeURI(id: uriRow.id) } label: {
+                                                Image(systemName: "minus.circle")
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
 
                         case .card:
                             macFormRow("Cardholder Name") { TextField("", text: $viewModel.cardholderName).textFieldStyle(.plain) }
@@ -752,10 +768,10 @@ public struct ItemEditSheet: View {
                         case .secureNote:
                             EmptyView()
                         }
+                        }
                     }
                     .background(VaultTokens.Colors.cardBackground, in: cardShape)
                     .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
-                    }
 
                     // Pinned + Notes/Content
                     VStack(spacing: 0) {
@@ -828,7 +844,6 @@ public struct ItemEditSheet: View {
         }
         .frame(width: 600, height: 614)
         .background(VaultTokens.Colors.groupedBackground)
-        .macScreenCaptureProtected()
     }
 
     private func macFormRow<Content: View>(_ labelKey: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {

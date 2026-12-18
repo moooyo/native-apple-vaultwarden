@@ -110,7 +110,6 @@ struct HomelabNetworkSheet: View {
             .onDisappear { replacementHeadersText = "" }
         }
         #if os(macOS)
-        .macScreenCaptureProtected()
         .frame(minWidth: 440, minHeight: 320)
         #endif
     }

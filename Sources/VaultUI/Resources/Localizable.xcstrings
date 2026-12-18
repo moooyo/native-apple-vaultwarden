@@ -1326,7 +1326,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "附件、Send 和回收站中的条目不会被导出。"
+            "value": "附件、Send 和回收站中的条目不会导出。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachments, Sends, and items in Trash are not exported."
           }
         }
       }
@@ -3135,7 +3141,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "自动删除日期"
+            "value": "删除时间"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletion Date"
           }
         }
       }
@@ -3171,7 +3183,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "目标文件夹"
+            "value": "放入文件夹"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Destination Folder"
           }
         }
       }
@@ -3484,7 +3502,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "电子邮箱"
+            "value": "邮箱地址"
           }
         }
       }
@@ -4031,7 +4049,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出文件未加密"
+            "value": "文件未加密"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File is unencrypted"
           }
         }
       }
@@ -4506,7 +4530,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已隐藏，仅拷贝时解密"
+            "value": "已隐藏，拷贝时才解密"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden; decrypted only when copied"
           }
         }
       }
@@ -4878,7 +4908,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "包含全部条目和文件夹。"
+            "value": "包含所有条目和文件夹。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes all items and folders."
           }
         }
       }
@@ -4888,7 +4924,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅包含登录项和安全笔记。"
+            "value": "只包含登录和安全笔记。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes only logins and secure notes."
           }
         }
       }
@@ -4898,7 +4940,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅包含网站、用户名和密码。"
+            "value": "只包含网站、用户名和密码。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes only websites, usernames, and passwords."
           }
         }
       }
@@ -5093,7 +5141,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保留原有文件夹"
+            "value": "保持原有文件夹"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Original Folders"
           }
         }
       }
@@ -6731,7 +6785,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "其他类型将转为安全笔记。"
+            "value": "其他类型会转为安全笔记。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other types are converted to secure notes."
           }
         }
       }
@@ -7173,7 +7233,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "重新输入以确认"
+            "value": "再次输入以确认"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-enter to confirm"
           }
         }
       }
@@ -7219,7 +7285,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "接收者需轻点查看"
+            "value": "接收者打开后需点按才显示文本"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recipients must tap to reveal"
           }
         }
       }
@@ -7762,7 +7834,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存"
+            "value": "存储"
           }
         }
       }
@@ -8447,7 +8519,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在菜单栏显示 OpenVault"
+            "value": "在菜单栏中显示 OpenVault"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show OpenVault in Menu Bar"
           }
         }
       }
@@ -10636,7 +10714,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导入其他位置后请立即删除。"
+            "value": "导入到别处后请立即删除。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "delete it immediately after importing elsewhere."
           }
         }
       }
@@ -10728,6 +10812,12 @@
             "state": "translated",
             "value": "约 %lld 位熵"
           }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "~%lld bits of entropy"
+          }
         }
       }
     },
@@ -10737,6 +10827,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "· %lld 位"
+          }
+        }
+      }
+    },
+    "Base32 or otpauth://": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base32 或 otpauth://"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base32 or otpauth://"
           }
         }
       }

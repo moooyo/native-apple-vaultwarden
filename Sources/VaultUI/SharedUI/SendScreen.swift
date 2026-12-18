@@ -23,6 +23,7 @@ public enum SendFilterTab: String, CaseIterable, Identifiable {
 public struct SendScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -210,11 +211,12 @@ public struct SendScreen: View {
                             ShareLink(item: url) {
                                 Label { Text("Share…", bundle: .module) } icon: { Image(systemName: "square.and.arrow.up") }
                                     .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
                                     .frame(maxWidth: .infinity)
+                                    .frame(height: 50)
+                                    .background(VaultTokens.Colors.cardBackground, in: Capsule())
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.large)
+                            .buttonStyle(.plain)
                         }
 
                         Button(role: .destructive) {
@@ -222,13 +224,15 @@ public struct SendScreen: View {
                         } label: {
                             Label { Text("Delete", bundle: .module) } icon: { Image(systemName: "trash") }
                                 .font(.body.weight(.semibold))
+                                .foregroundStyle(.red)
                                 .frame(maxWidth: .infinity)
+                                .frame(height: 50)
+                                .background(VaultTokens.Colors.cardBackground, in: Capsule())
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.large)
+                        .buttonStyle(.plain)
                     }
                     .padding(.top, 4)
+                    .padding(.bottom, 12)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
@@ -254,7 +258,7 @@ public struct SendScreen: View {
                 }
             }
         }
-        .presentationDetents([.fraction(0.82), .large])
+        .presentationDetents([.large])
     }
 
     // MARK: - iPad 2-Column Split (`iPad-Send.dc.html`)
@@ -413,13 +417,30 @@ public struct SendScreen: View {
 
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                Picker(String(localized: "Send Type", bundle: .module), selection: $filter) {
+                // Full-width equal-segment filter bar (`Mac-Send.dc.html:69`)
+                HStack(spacing: 2) {
                     ForEach(SendFilterTab.allCases) { tab in
-                        Text(tab.titleKey, bundle: .module).tag(tab)
+                        let selected = filter == tab
+                        Button {
+                            filter = tab
+                        } label: {
+                            Text(tab.titleKey, bundle: .module)
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? .primary : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 24)
+                                .background(
+                                    selected ? VaultTokens.Colors.cardBackground : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .shadow(color: selected ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08) : .clear, radius: 1.5, y: 0.5)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                .padding(2)
+                .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
                 .padding(.bottom, 4)
@@ -472,6 +493,7 @@ public struct SendScreen: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(VaultTokens.Colors.groupedBackground)
         .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search Send", bundle: .module))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -521,14 +543,20 @@ public struct SendScreen: View {
             #else
             let tileSize: CGFloat = 38
             #endif
+            let tileShape = RoundedRectangle(cornerRadius: tileSize * VaultTokens.tileCornerFraction, style: .continuous)
             Image(systemName: send.type == .file ? "doc.fill" : "text.alignleft")
                 .font(.system(size: tileSize * 0.44, weight: .semibold))
                 .foregroundStyle(macSelected ? onFill : Color.secondary)
                 .frame(width: tileSize, height: tileSize)
                 .background(
                     macSelected ? onFill.opacity(0.18) : VaultTokens.Colors.subtleFill,
-                    in: RoundedRectangle(cornerRadius: tileSize * VaultTokens.tileCornerFraction, style: .continuous)
+                    in: tileShape
                 )
+                .overlay {
+                    if !macSelected && colorScheme == .dark {
+                        tileShape.strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                    }
+                }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(send.name)
@@ -539,7 +567,7 @@ public struct SendScreen: View {
                     #endif
                     .foregroundStyle(primaryColor)
                     .lineLimit(1)
-                Text(sendSubtitle(send))
+                sendSubtitleText(send)
                     #if os(macOS)
                     .font(VaultTokens.Typography.macSubheadline)
                     #else
@@ -599,15 +627,22 @@ public struct SendScreen: View {
 
         VStack(alignment: .leading, spacing: 16) {
             if showHeader {
+                let headerTileShape = RoundedRectangle(cornerRadius: 56 * VaultTokens.tileCornerFraction, style: .continuous)
                 HStack(spacing: 14) {
                     Image(systemName: send.type == .file ? "doc.fill" : "text.alignleft")
                         .font(.system(size: 24, weight: .semibold))
+                        #if os(macOS)
+                        .foregroundStyle(Color.secondary)
+                        #else
                         .foregroundStyle(Color.accentColor)
+                        #endif
                         .frame(width: 56, height: 56)
-                        .background(
-                            VaultTokens.Colors.subtleFill,
-                            in: RoundedRectangle(cornerRadius: 56 * VaultTokens.tileCornerFraction, style: .continuous)
-                        )
+                        .background(VaultTokens.Colors.subtleFill, in: headerTileShape)
+                        .overlay {
+                            if colorScheme == .dark {
+                                headerTileShape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                            }
+                        }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(send.name)
                             #if os(macOS)
@@ -720,34 +755,58 @@ public struct SendScreen: View {
             }
             #endif
 
-            // Metadata card
+            // Metadata card (`Mac-Send.dc.html:45-56`: on macOS, Text/File sits as the first row inside the metadata card)
             VStack(spacing: 0) {
-                sendMetaRow("Deletion Date", value: send.deletionDate.formatted(date: .abbreviated, time: .shortened))
+                #if os(macOS)
+                if send.type == .file, let fileName = send.fileName, !fileName.isEmpty {
+                    let fileLine = send.fileSizeName.map { "\(fileName) · \($0)" } ?? fileName
+                    sendMetaRow("File", value: Text(fileLine))
+                    Divider().padding(.leading, 16)
+                } else if let text = send.text, !text.isEmpty {
+                    HStack(alignment: .top, spacing: 12) {
+                        Text("Text", bundle: .module)
+                            .font(VaultTokens.Typography.macBody)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 16)
+                        Text(text)
+                            .font(VaultTokens.Typography.macBody)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.trailing)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    Divider().padding(.leading, 16)
+                }
+                #endif
+
+                sendMetaRow("Deletion Date", value: Text(send.deletionDate.formatted(date: .abbreviated, time: .shortened)))
                 Divider().padding(.leading, 16)
                 sendMetaRow(
                     "Expiration Date",
-                    value: send.expirationDate.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? String(localized: "Never", bundle: .module)
+                    value: send.expirationDate.map { Text($0.formatted(date: .abbreviated, time: .shortened)) }
+                        ?? Text("Never", bundle: .module)
                 )
                 Divider().padding(.leading, 16)
                 sendMetaRow(
                     "Access Count",
-                    value: send.maxAccessCount.map { "\(send.accessCount)/\($0)" } ?? "\(send.accessCount)"
+                    value: Text(send.maxAccessCount.map { "\(send.accessCount)/\($0)" } ?? "\(send.accessCount)")
                 )
                 Divider().padding(.leading, 16)
                 sendMetaRow(
                     "Access Password",
-                    value: send.hasPassword ? String(localized: "Set", bundle: .module) : String(localized: "Not Set", bundle: .module)
+                    value: Text(send.hasPassword ? "Set" : "Not Set", bundle: .module)
                 )
                 Divider().padding(.leading, 16)
                 sendMetaRow(
                     "My Email",
-                    value: send.hideEmail ? String(localized: "Hidden from recipients", bundle: .module) : String(localized: "Shown to recipients", bundle: .module)
+                    value: Text(send.hideEmail ? "Hidden from recipients" : "Shown to recipients", bundle: .module)
                 )
                 if send.type == .text {
                     Divider().padding(.leading, 16)
                     sendMetaRow(
                         "Display",
-                        value: send.textHidden ? String(localized: "Recipients must tap to reveal", bundle: .module) : String(localized: "Shown directly", bundle: .module)
+                        value: Text(send.textHidden ? "Recipients must tap to reveal" : "Shown directly", bundle: .module)
                     )
                 }
             }
@@ -762,29 +821,6 @@ public struct SendScreen: View {
             }
             #endif
 
-            #if os(macOS)
-            if send.type == .file, let fileName = send.fileName, !fileName.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("File", bundle: .module).font(.footnote).foregroundStyle(.secondary)
-                    let fileLine = send.fileSizeName.map { "\(fileName) · \($0)" } ?? fileName
-                    Text(fileLine).font(.body).textSelection(.enabled)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
-            } else if let text = send.text, !text.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Text", bundle: .module).font(.footnote).foregroundStyle(.secondary)
-                    Text(text).font(.body).textSelection(.enabled)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
-            }
-            #endif
-
             if let notes = send.notes, !notes.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Private Notes", bundle: .module).font(.footnote).foregroundStyle(.secondary)
@@ -793,11 +829,14 @@ public struct SendScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
                 .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                #if os(macOS)
+                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+                #endif
             }
         }
     }
 
-    private func sendMetaRow(_ key: LocalizedStringKey, value: String) -> some View {
+    private func sendMetaRow(_ key: LocalizedStringKey, value: Text) -> some View {
         HStack {
             Text(key, bundle: .module)
                 #if os(macOS)
@@ -808,7 +847,7 @@ public struct SendScreen: View {
                 .foregroundStyle(.primary)
                 #endif
             Spacer()
-            Text(value)
+            value
                 #if os(macOS)
                 .font(VaultTokens.Typography.macBody)
                 .foregroundStyle(.primary)
@@ -819,7 +858,11 @@ public struct SendScreen: View {
                 .monospacedDigit()
         }
         .padding(.horizontal, 16)
+        #if os(macOS)
+        .frame(minHeight: 40)
+        #else
         .frame(minHeight: 48)
+        #endif
     }
 
     @ViewBuilder
@@ -852,19 +895,20 @@ public struct SendScreen: View {
         }
     }
 
-    private func sendSubtitle(_ send: SendSummary) -> String {
-        let relative = send.deletionDate.formatted(.relative(presentation: .named))
-        let delPart = String(localized: "Deletes \(relative)", bundle: .module)
+    private func sendSubtitleText(_ send: SendSummary) -> Text {
+        let relative = send.deletionDate.formatted(.relative(presentation: .named).locale(locale))
+        let delText = Text("Deletes \(relative)", bundle: .module)
+        let statusText: Text
         if send.isExpired {
-            return "\(delPart) · " + String(localized: "Link expired", bundle: .module)
+            statusText = Text("Link expired", bundle: .module)
+        } else if send.disabled {
+            statusText = Text("Link disabled", bundle: .module)
+        } else if let max = send.maxAccessCount {
+            statusText = Text("Accessed \(send.accessCount)/\(max)", bundle: .module)
+        } else {
+            statusText = Text("Accessed \(send.accessCount)", bundle: .module)
         }
-        if send.disabled {
-            return "\(delPart) · " + String(localized: "Link disabled", bundle: .module)
-        }
-        if let max = send.maxAccessCount {
-            return "\(delPart) · " + String(localized: "Accessed \(send.accessCount)/\(max)", bundle: .module)
-        }
-        return "\(delPart) · " + String(localized: "Accessed \(send.accessCount)", bundle: .module)
+        return Text("\(delText) · \(statusText)")
     }
 
     private func copySendLink(_ send: SendSummary) {
@@ -937,6 +981,280 @@ public struct SendEditSheet: View {
     }
 
     public var body: some View {
+        Group {
+            #if os(macOS)
+            macSendEditBody
+            #else
+            iosSendEditBody
+            #endif
+        }
+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item]) { result in
+            if case .success(let url) = result {
+                selectedFileURL = url
+                fileName = url.lastPathComponent
+                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    name = url.lastPathComponent
+                }
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var macSendEditBody: some View {
+        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+
+        return VStack(spacing: 0) {
+            // Header: "New Send" + right-aligned segmented picker (`Mac-SendNew.dc.html:17-22`)
+            HStack {
+                Text(existing == nil ? "New Send" : "Edit Send", bundle: .module)
+                    .font(.system(size: 16, weight: .bold))
+                Spacer()
+                if existing == nil {
+                    Picker("", selection: $type) {
+                        Text("Text", bundle: .module).tag(SendType.text)
+                        Text("File", bundle: .module).tag(SendType.file)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 160)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let errorMessage {
+                        ErrorBannerView(message: errorMessage, isInline: true)
+                    }
+
+                    // Card 1: Name + Text / File
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            Text("Name", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 96, alignment: .leading)
+                            TextField("", text: $name)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .macPlaceholder(when: name.isEmpty) {
+                                    Text("Only visible to you", bundle: .module).font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Name", bundle: .module))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+
+                        Divider().padding(.leading, 12)
+
+                        if type == .text {
+                            HStack(alignment: .top, spacing: 12) {
+                                Text("Text", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 96, alignment: .leading)
+                                    .padding(.top, 2)
+                                TextField("", text: $text, axis: .vertical)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .lineLimit(3...5)
+                                    .macPlaceholder(when: text.isEmpty, alignment: .topLeading) {
+                                        Text("Text to share", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    }
+                                    .accessibilityLabel(Text("Text", bundle: .module))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+
+                            Divider().padding(.leading, 12)
+
+                            HStack {
+                                Toggle(isOn: $textHidden) {
+                                    Text("Hide text by default", bundle: .module)
+                                        .font(VaultTokens.Typography.macBody)
+                                }
+                                .toggleStyle(.checkbox)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                        } else {
+                            HStack {
+                                Text("File", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 96, alignment: .leading)
+                                Text(fileName.isEmpty ? String(localized: "No file selected", bundle: .module) : fileName)
+                                    .foregroundStyle(fileName.isEmpty ? .secondary : .primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if existing == nil {
+                                    Button { isPickingFile = true } label: {
+                                        Text(fileName.isEmpty ? "Choose File…" : "Choose Another File", bundle: .module)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    // Card 2: Validity (`Mac-SendNew.dc.html` compact card without external section header)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Deletion Date", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Picker("", selection: $deletionPresetDays) {
+                                Text("1 hour", bundle: .module).tag(0)
+                                Text("1 day", bundle: .module).tag(1)
+                                Text("2 days", bundle: .module).tag(2)
+                                Text("3 days", bundle: .module).tag(3)
+                                Text("7 days", bundle: .module).tag(7)
+                                Text("30 days", bundle: .module).tag(30)
+                                Text("Custom…", bundle: .module).tag(-1)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+
+                        if deletionPresetDays == -1 {
+                            Divider().padding(.leading, 12)
+                            DatePicker(String(localized: "Deletion Date", bundle: .module), selection: $customDeletionDate, in: Date()...)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                        }
+
+                        Divider().padding(.leading, 12)
+
+                        HStack {
+                            Text("Expiration Date", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Toggle("", isOn: $hasExpiration).labelsHidden()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+
+                        if hasExpiration {
+                            Divider().padding(.leading, 12)
+                            DatePicker(String(localized: "Expiration Date", bundle: .module), selection: $expirationDate, in: Date()...)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    // Card 3: Access
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            Text("Max Views", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            TextField("", text: $maxAccessCountText)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .macPlaceholder(when: maxAccessCountText.isEmpty, alignment: .trailing) {
+                                    Text("Unlimited", bundle: .module).font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Max Views", bundle: .module))
+                                .frame(width: 200)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+
+                        Divider().padding(.leading, 12)
+
+                        HStack(spacing: 12) {
+                            Text("Access Password", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            SecureField("", text: $password)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .macPlaceholder(when: password.isEmpty, alignment: .trailing) {
+                                    Text("Optional", bundle: .module).font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Access Password", bundle: .module))
+                                .frame(width: 200)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+
+                        Divider().padding(.leading, 12)
+
+                        HStack {
+                            Toggle(isOn: $hideEmail) {
+                                Text("Hide my email", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                            }
+                            .toggleStyle(.checkbox)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    // Card 4: Private Notes (label inside card, fits cleanly in 600×616 without clipping)
+                    HStack(alignment: .top, spacing: 12) {
+                        Text("Private Notes", bundle: .module)
+                            .font(VaultTokens.Typography.macBody)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 96, alignment: .leading)
+                            .padding(.top, 2)
+                        TextEditor(text: $notes)
+                            .scrollContentBackground(.hidden)
+                            .font(VaultTokens.Typography.macBody)
+                            .frame(minHeight: 38, maxHeight: 54)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+            }
+
+            Divider()
+
+            // Footer: [Cancel] [Create and Copy Link] (`Mac-SendNew.dc.html:71-75`)
+            HStack {
+                Spacer()
+                Button(role: .cancel, action: onCancel) {
+                    Text("Cancel", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .keyboardShortcut(.cancelAction)
+
+                Button { Task { await save() } } label: {
+                    if isSaving { ProgressView().controlSize(.small) }
+                    else { Text(existing == nil ? "Create and Copy Link" : "Save", bundle: .module) }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .disabled(!canSave)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 600, height: 616)
+        .background(VaultTokens.Colors.groupedBackground)
+    }
+    #endif
+
+    private var iosSendEditBody: some View {
         NavigationStack {
             Form {
                 if let errorMessage {
@@ -961,7 +1279,8 @@ public struct SendEditSheet: View {
                         Text("Name", bundle: .module)
                             .foregroundStyle(.primary)
                             .frame(width: 88, alignment: .leading)
-                        TextField(String(localized: "Only visible to you", bundle: .module), text: $name)
+                        TextField("", text: $name, prompt: Text("Only visible to you", bundle: .module))
+                            .labelsHidden()
                     }
                     if type == .text {
                         HStack(alignment: .top, spacing: 12) {
@@ -969,7 +1288,8 @@ public struct SendEditSheet: View {
                                 .foregroundStyle(.primary)
                                 .frame(width: 88, alignment: .leading)
                                 .padding(.top, 2)
-                            TextField(String(localized: "Text to share", bundle: .module), text: $text, axis: .vertical)
+                            TextField("", text: $text, prompt: Text("Text to share", bundle: .module), axis: .vertical)
+                                .labelsHidden()
                                 .lineLimit(3...8)
                         }
                         Toggle(isOn: $textHidden) {
@@ -1018,7 +1338,8 @@ public struct SendEditSheet: View {
                         Text("Max Views", bundle: .module)
                             .foregroundStyle(.primary)
                         Spacer()
-                        TextField(String(localized: "Unlimited", bundle: .module), text: $maxAccessCountText)
+                        TextField("", text: $maxAccessCountText, prompt: Text("Unlimited", bundle: .module))
+                            .labelsHidden()
                             .multilineTextAlignment(.trailing)
                             #if os(iOS)
                             .keyboardType(.numberPad)
@@ -1028,7 +1349,8 @@ public struct SendEditSheet: View {
                         Text("Access Password", bundle: .module)
                             .foregroundStyle(.primary)
                         Spacer()
-                        SecureField(String(localized: "Optional", bundle: .module), text: $password)
+                        SecureField("", text: $password, prompt: Text("Optional", bundle: .module))
+                            .labelsHidden()
                             .multilineTextAlignment(.trailing)
                     }
                     Toggle(isOn: $hideEmail) {
@@ -1053,50 +1375,21 @@ public struct SendEditSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(role: .cancel, action: onCancel) {
-                        #if os(macOS)
-                        Text("Cancel", bundle: .module)
-                        #else
                         Image(systemName: "xmark")
-                        #endif
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { Task { await save() } } label: {
-                        if isSaving {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            #if os(macOS)
-                            Text(existing == nil ? "Create and Copy Link" : "Save", bundle: .module)
-                            #else
-                            Image(systemName: "checkmark")
-                            #endif
-                        }
+                        if isSaving { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "checkmark") }
                     }
-                    #if os(macOS)
-                    .buttonStyle(.borderedProminent)
-                    #else
                     .buttonStyle(.glassProminent)
-                    #endif
                     .disabled(!canSave)
                     .accessibilityLabel(Text(existing == nil ? "Create and Copy Link" : "Save", bundle: .module))
                 }
             }
         }
-        #if os(macOS)
-        .frame(width: 600, height: 616)
-        .macScreenCaptureProtected()
-        #else
         .presentationSizing(.form)
-        #endif
-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result {
-                selectedFileURL = url
-                fileName = url.lastPathComponent
-                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    name = url.lastPathComponent
-                }
-            }
-        }
     }
 
     private func resolvedDeletionDate() -> Date {

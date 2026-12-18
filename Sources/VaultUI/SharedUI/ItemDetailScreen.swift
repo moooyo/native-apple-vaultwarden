@@ -103,8 +103,8 @@ public struct ItemDetailScreen: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        #if os(iOS)
         .background(VaultTokens.Colors.groupedBackground)
+        #if os(iOS)
         .navigationBarBackButtonHidden(isEditing)
         #endif
         .environment(\.vaultDetailResetToken, "\(cipherID):\(store.contentGeneration)")
@@ -283,6 +283,28 @@ public struct ItemDetailScreen: View {
                 } else if cipher.archivedDate != nil {
                     macHiddenActionBanner(isTrash: false)
                 }
+
+                // Original folder row in Trash / Archive detail (`Mac-Trash.dc.html:223`)
+                if (cipher.deletedDate != nil || cipher.archivedDate != nil),
+                   let folderID = cipher.folderID,
+                   let folderName = store.folders.first(where: { $0.id == folderID })?.name {
+                    DividedDetailCard(rows: [
+                        DetailCardRow(id: "origin-folder") {
+                            HStack(spacing: 12) {
+                                Text("Folder", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 88, alignment: .leading)
+                                Text(folderName)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                        }
+                    ])
+                }
                 #endif
 
                 switch cipher.body {
@@ -360,25 +382,25 @@ public struct ItemDetailScreen: View {
                     }
                 }
                 if cipher.deletedDate != nil || cipher.archivedDate != nil {
-                    let typeName: String = switch cipher.type {
-                    case .login: String(localized: "Login", bundle: .module)
-                    case .card: String(localized: "Card", bundle: .module)
-                    case .identity: String(localized: "Identity", bundle: .module)
-                    case .secureNote: String(localized: "Secure Note", bundle: .module)
-                    case .sshKey: String(localized: "SSH Key", bundle: .module)
+                    let typeKey: LocalizedStringKey = switch cipher.type {
+                    case .login: "Login"
+                    case .card: "Card"
+                    case .identity: "Identity"
+                    case .secureNote: "Secure Note"
+                    case .sshKey: "SSH Key"
                     }
-                    let datePart: String = {
+                    HStack(spacing: 4) {
+                        Text(typeKey, bundle: .module)
                         if let del = cipher.deletedDate {
-                            return String(localized: "\(del.formatted(.dateTime.month().day())) moved to Trash", bundle: .module)
+                            Text("·")
+                            Text("\(del.formatted(.dateTime.month().day())) moved to Trash", bundle: .module)
+                        } else if let arch = cipher.archivedDate {
+                            Text("·")
+                            Text("\(arch.formatted(.dateTime.month().day())) archived", bundle: .module)
                         }
-                        if let arch = cipher.archivedDate {
-                            return String(localized: "\(arch.formatted(.dateTime.month().day())) archived", bundle: .module)
-                        }
-                        return ""
-                    }()
-                    Text(datePart.isEmpty ? typeName : "\(typeName) · \(datePart)")
-                        .font(VaultTokens.Typography.macSubheadline)
-                        .foregroundStyle(.secondary)
+                    }
+                    .font(VaultTokens.Typography.macSubheadline)
+                    .foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 0)

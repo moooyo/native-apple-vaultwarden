@@ -292,9 +292,18 @@ public struct ItemTileBadge: View {
         if lower.contains("netflix") { return Color(red: 0.08, green: 0.08, blue: 0.08) }
         if lower.contains("alipay") || lower.contains("支付宝") { return Color(red: 0.086, green: 0.408, blue: 0.890) }
         if lower.contains("wechat") || lower.contains("微信") { return .green }
-        if lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi") { return .cyan }
+        if lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi") { return Color(red: 0.0, green: 0.54, blue: 0.72) }
         if lower.isEmpty { return fallback }
-        let palette: [Color] = [.blue, .indigo, .teal, .cyan, .orange, .pink, .purple, .green]
+        let palette: [Color] = [
+            .blue,
+            .indigo,
+            Color(red: 0.05, green: 0.52, blue: 0.52),
+            Color(red: 0.0, green: 0.50, blue: 0.68),
+            .orange,
+            .pink,
+            .purple,
+            Color(red: 0.14, green: 0.58, blue: 0.28),
+        ]
         var hash: UInt64 = 2_166_136_261
         for byte in lower.utf8 {
             hash ^= UInt64(byte)
@@ -349,12 +358,18 @@ public struct ItemTileBadge: View {
 public struct PasswordStrengthBar: View {
     public let segmentsFilled: Int
     public let tint: Color
-    public let label: String
+    private let labelText: Text
 
     public init(segmentsFilled: Int, tint: Color, label: String) {
         self.segmentsFilled = max(0, min(4, segmentsFilled))
         self.tint = tint
-        self.label = label
+        self.labelText = Text(label)
+    }
+
+    public init(segmentsFilled: Int, tint: Color, labelText: Text) {
+        self.segmentsFilled = max(0, min(4, segmentsFilled))
+        self.tint = tint
+        self.labelText = labelText
     }
 
     public var body: some View {
@@ -368,7 +383,7 @@ public struct PasswordStrengthBar: View {
             }
             .accessibilityHidden(true)
 
-            Text(label)
+            labelText
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .fixedSize()
@@ -376,41 +391,3 @@ public struct PasswordStrengthBar: View {
     }
 }
 
-#if os(macOS)
-/// Attaches `window.sharingType = .none` to the hosting macOS `NSWindow` (including
-/// sheets, Settings windows, and `MenuBarExtra` popovers) so secrets and live TOTP codes
-/// are excluded from screen capture and screen sharing.
-public extension View {
-    func macScreenCaptureProtected() -> some View {
-        background(
-            MacWindowPrivacyConfigurator()
-                .allowsHitTesting(false)
-        )
-    }
-}
-
-private struct MacWindowPrivacyConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> PrivacyObserverNSView {
-        PrivacyObserverNSView()
-    }
-
-    func updateNSView(_ nsView: PrivacyObserverNSView, context: Context) {
-        nsView.applyWindowPrivacy()
-    }
-
-    final class PrivacyObserverNSView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            applyWindowPrivacy()
-        }
-
-        @MainActor
-        func applyWindowPrivacy() {
-            guard let window else { return }
-            if window.sharingType != .none {
-                window.sharingType = .none
-            }
-        }
-    }
-}
-#endif
