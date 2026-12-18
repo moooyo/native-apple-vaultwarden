@@ -10,7 +10,21 @@ struct MacMainWorkspaceView: View {
     @Bindable var appState: MacAppState
     let store: VaultStore
     let account: AccountInfo
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isSidebarCollapsed = false
+
+    private var twoColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { isSidebarCollapsed ? .detailOnly : .all },
+            set: { isSidebarCollapsed = ($0 == .detailOnly) }
+        )
+    }
+
+    private var threeColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { isSidebarCollapsed ? .doubleColumn : .all },
+            set: { isSidebarCollapsed = ($0 == .doubleColumn || $0 == .detailOnly) }
+        )
+    }
 
     private var searchPrompt: Text {
         let dest = appState.sidebarSelection ?? .allItems
@@ -20,7 +34,7 @@ struct MacMainWorkspaceView: View {
     var body: some View {
         Group {
             if appState.sidebarSelection?.isWorkspaceOnly == true {
-                NavigationSplitView(columnVisibility: $columnVisibility) {
+                NavigationSplitView(columnVisibility: twoColumnVisibility) {
                     MacSidebarColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
                 } detail: {
@@ -28,17 +42,17 @@ struct MacMainWorkspaceView: View {
                         .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                 }
             } else {
-                NavigationSplitView(columnVisibility: $columnVisibility) {
+                NavigationSplitView(columnVisibility: threeColumnVisibility) {
                     MacSidebarColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
                 } content: {
-                    let isSidebarCollapsed = (columnVisibility == .doubleColumn)
-                    MacVaultListColumnView(appState: appState, store: store, account: account)
-                        .navigationSplitViewColumnWidth(
-                            min: isSidebarCollapsed ? 396 : 270,
-                            ideal: isSidebarCollapsed ? 396 : 300,
-                            max: isSidebarCollapsed ? 440 : 420
-                        )
+                    MacVaultListColumnView(
+                        appState: appState,
+                        store: store,
+                        account: account,
+                        isSidebarCollapsed: isSidebarCollapsed
+                    )
+                    .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
                 } detail: {
                     MacVaultDetailColumnView(
                         appState: appState,
