@@ -32,8 +32,13 @@ struct MacMainWorkspaceView: View {
                     MacSidebarColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
                 } content: {
+                    let isSidebarCollapsed = (columnVisibility == .doubleColumn)
                     MacVaultListColumnView(appState: appState, store: store, account: account)
-                        .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
+                        .navigationSplitViewColumnWidth(
+                            min: isSidebarCollapsed ? 396 : 270,
+                            ideal: isSidebarCollapsed ? 396 : 300,
+                            max: isSidebarCollapsed ? 440 : 420
+                        )
                 } detail: {
                     MacVaultDetailColumnView(
                         appState: appState,

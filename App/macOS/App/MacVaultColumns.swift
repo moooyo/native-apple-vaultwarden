@@ -54,6 +54,7 @@ struct MacVaultListColumnView: View {
                     } label: {
                         Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
                     }
+                    .menuIndicator(.hidden)
                     .help(Text("Sort Items", bundle: .vaultUI))
 
                     Button { appState.beginCreatingNewItem() } label: {
