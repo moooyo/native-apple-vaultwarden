@@ -58,7 +58,7 @@ public struct LoginScreen: View {
             hintSentForEmail = nil
         }
         .alert(Text("Other Server", bundle: .module), isPresented: $isPresentingOtherServerAlert) {
-            TextField("https://vault.example.com", text: $draftOtherServer)
+            TextField("", text: $draftOtherServer, prompt: Text(verbatim: "https://vault.example.com"))
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -554,12 +554,13 @@ public struct LoginScreen: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(is2FA ? "Two-Step Verification" : "Sign In", bundle: .module)
                             .font(VaultTokens.Typography.macBodySemibold)
-                        Text(
-                            is2FA
-                                ? "Check your authenticator app for this account's 6-digit code. If unavailable, switch to an email verification code."
-                                : "Ask your administrator for the server address, for example https://vault.example.com. Your master password cannot be recovered; you can request a password hint if forgotten.",
-                            bundle: .module
-                        )
+                        Group {
+                            if is2FA {
+                                Text("Check your authenticator app for this account's 6-digit code. If unavailable, switch to an email verification code.", bundle: .module)
+                            } else {
+                                Text("Ask your administrator for the server address, for example \(Text(verbatim: "https://vault.example.com")). Your master password cannot be recovered; you can request a password hint if forgotten.", bundle: .module)
+                            }
+                        }
                         .font(VaultTokens.Typography.macSubheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -636,8 +637,9 @@ public struct LoginScreen: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .macPlaceholder(when: viewModel.serverURL.isEmpty) {
-                        Text("Server address, e.g. https://vault.example.com", bundle: .module)
-                            .font(.system(size: 15))
+                        Text("\(Text("Server address, e.g.", bundle: .module)) \(Text(verbatim: "https://vault.example.com"))")
+                            .font(.system(size: 14))
+                            .minimumScaleFactor(0.84)
                     }
                     .accessibilityLabel(Text("Server Address", bundle: .module))
                     .focused($focusedField, equals: .server)

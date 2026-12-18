@@ -320,6 +320,21 @@ struct MacDesignWalkthroughTests {
         let loginVM = LoginViewModel(store: store)
         await loginVM.loadRecentServers()
 
+        let emptyDir = dir.appendingPathComponent("empty-first-launch", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        let emptyDB = VaultDatabase(directoryURL: emptyDir)
+        let emptyKeychain = KeychainStore(
+            configuration: .dataProtection(accessGroup: "walkthrough-empty", service: "walkthrough-empty"),
+            itemStore: WalkthroughKeychainStore()
+        )
+        let emptyEngine = VaultEngine(database: emptyDB, keychain: emptyKeychain)
+        let emptyStore = VaultStore(engine: emptyEngine)
+        let emptySuiteName = "openvault-walkthrough-empty-\(UUID().uuidString)"
+        let emptyPrefs = UserDefaults(suiteName: emptySuiteName) ?? .standard
+        defer { emptyPrefs.removePersistentDomain(forName: emptySuiteName) }
+        let emptyLoginVM = LoginViewModel(store: emptyStore, preferences: emptyPrefs)
+        emptyLoginVM.serverURL = ""
+
         for (themeName, appearanceName, scheme) in [
             ("light", NSAppearance.Name.aqua, ColorScheme.light),
             ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark),
@@ -372,6 +387,9 @@ struct MacDesignWalkthroughTests {
 
             try await snap("Mac-01-Login", size: CGSize(width: 560, height: 500)) {
                 LoginScreen(viewModel: loginVM, onAuthenticated: {})
+            }
+            try await snap("Mac-01b-Login-Empty", size: CGSize(width: 560, height: 500)) {
+                LoginScreen(viewModel: emptyLoginVM, onAuthenticated: {})
             }
             try await snap("Mac-02-Unlock", size: CGSize(width: 1280, height: 800)) {
                 UnlockScreen(store: store, account: account, isBiometricAutoTriggerPaused: true, onSignOut: {})

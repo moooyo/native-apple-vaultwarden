@@ -714,7 +714,7 @@ public struct ItemDetailScreen: View {
                 VStack(spacing: 0) {
                     if editor.type == .login {
                         inlineFieldRow(label: Text("Website", bundle: .module), labelWidth: labelWidth) {
-                            TextField("https://example.com", text: Binding(
+                            TextField("", text: Binding(
                                 get: { editor.uris.first?.uri ?? "" },
                                 set: { newVal in
                                     if editor.uris.isEmpty {
@@ -723,7 +723,8 @@ public struct ItemDetailScreen: View {
                                         editor.uris[0].uri = newVal
                                     }
                                 }
-                            ))
+                            ), prompt: Text(verbatim: "https://example.com"))
+                            .labelsHidden()
                             .textFieldStyle(.plain)
                             .autocorrectionDisabled()
                             #if os(iOS)
