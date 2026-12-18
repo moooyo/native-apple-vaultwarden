@@ -252,7 +252,6 @@ public struct LoginScreen: View {
                         .labelsHidden()
                         .font(.body)
                         .textFieldStyle(.plain)
-                        .textContentType(.username)
                         .keyboardType(.emailAddress)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -289,7 +288,7 @@ public struct LoginScreen: View {
                     }
                     .font(.body)
                     .textFieldStyle(.plain)
-                    .textContentType(.password)
+                    .disablePasswordAutoFill()
                     .privacySensitive()
                     .submitLabel(.go)
                     .focused($focusedField, equals: .password)
@@ -707,7 +706,7 @@ public struct LoginScreen: View {
                         .font(.system(size: 15))
                 }
                 .accessibilityLabel(Text("Email Address", bundle: .module))
-                .textContentType(.username)
+                .autocorrectionDisabled(true)
                 .focused($focusedField, equals: .email)
                 .onSubmit { focusedField = .password }
                 .padding(.horizontal, 14)
@@ -735,7 +734,7 @@ public struct LoginScreen: View {
                         .font(.system(size: 15))
                 }
                 .accessibilityLabel(Text("Master Password", bundle: .module))
-                .textContentType(.password)
+                .disablePasswordAutoFill()
                 .privacySensitive()
                 .focused($focusedField, equals: .password)
                 .onSubmit { submit() }

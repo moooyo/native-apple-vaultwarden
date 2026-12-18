@@ -208,7 +208,6 @@ public struct ItemEditSheet: View {
                                 TextField("", text: $viewModel.username, prompt: Text(verbatim: "name@example.com"))
                                     .labelsHidden()
                                     .textFieldStyle(.plain)
-                                    .textContentType(.username)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                             }

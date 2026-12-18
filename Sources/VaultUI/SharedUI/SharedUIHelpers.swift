@@ -716,6 +716,24 @@ struct CopyableFieldRow: View {
     }
 }
 
+public extension View {
+    /// Prevents macOS/iOS system Password AutoFill ("Passwords…" / Keychain bar) from popping up
+    /// on OpenVault's own master-password and vault-secret inputs.
+    func disablePasswordAutoFill() -> some View {
+        #if os(macOS)
+        self
+            .textContentType(NSTextContentType(rawValue: "none"))
+            .autocorrectionDisabled(true)
+        #elseif canImport(UIKit)
+        self
+            .textContentType(UITextContentType(rawValue: "none"))
+            .autocorrectionDisabled(true)
+        #else
+        self.autocorrectionDisabled(true)
+        #endif
+    }
+}
+
 #if os(macOS)
 extension View {
     /// Renders a consistent muted placeholder behind macOS `.plain` text/secure fields,

@@ -266,6 +266,7 @@ struct AutoFillPickerView: View {
                             SecureField("", text: $model.passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
+                                .disablePasswordAutoFill()
                                 .frame(maxWidth: 280)
                                 .onSubmit { submitPasswordFallback() }
                             Button(action: submitPasswordFallback) {

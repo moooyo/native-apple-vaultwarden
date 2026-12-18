@@ -72,9 +72,8 @@ public struct RepromptPasswordSheet: View {
                         .font(.system(size: 14))
                 }
                 .accessibilityLabel(Text("Master Password", bundle: .module))
-                .textContentType(.password)
+                .disablePasswordAutoFill()
                 .privacySensitive()
-                .autocorrectionDisabled()
                 .focused($isPasswordFocused)
                 .onSubmit { submit() }
 
@@ -152,9 +151,8 @@ public struct RepromptPasswordSheet: View {
                                 }
                             }
                         }
-                        .textContentType(.password)
+                        .disablePasswordAutoFill()
                         .privacySensitive()
-                        .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif

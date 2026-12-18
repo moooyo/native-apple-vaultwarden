@@ -243,6 +243,7 @@ public struct ImportExportScreen: View {
                         SecureField("", text: $filePassword, prompt: Text("Required", bundle: .module))
                             .labelsHidden()
                             .textFieldStyle(.plain)
+                            .disablePasswordAutoFill()
                     }
                     .padding(.horizontal, 16)
                     .frame(minHeight: 52)
@@ -256,6 +257,7 @@ public struct ImportExportScreen: View {
                     SecureField("", text: $masterPassword, prompt: Text("Re-enter to confirm", bundle: .module))
                         .labelsHidden()
                         .textFieldStyle(.plain)
+                        .disablePasswordAutoFill()
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 52)
@@ -557,6 +559,7 @@ public struct MacExportSheet: View {
                         SecureField("", text: $filePassword)
                             .labelsHidden()
                             .textFieldStyle(.plain)
+                            .disablePasswordAutoFill()
                             .multilineTextAlignment(.trailing)
                             .macPlaceholder(when: filePassword.isEmpty, alignment: .trailing) {
                                 Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
@@ -574,6 +577,7 @@ public struct MacExportSheet: View {
                         SecureField("", text: $confirmFilePassword)
                             .labelsHidden()
                             .textFieldStyle(.plain)
+                            .disablePasswordAutoFill()
                             .multilineTextAlignment(.trailing)
                             .macPlaceholder(when: confirmFilePassword.isEmpty, alignment: .trailing) {
                                 Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
@@ -618,6 +622,7 @@ public struct MacExportSheet: View {
                     SecureField("", text: $masterPassword)
                         .labelsHidden()
                         .textFieldStyle(.plain)
+                        .disablePasswordAutoFill()
                         .multilineTextAlignment(.trailing)
                         .macPlaceholder(when: masterPassword.isEmpty, alignment: .trailing) {
                             Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
