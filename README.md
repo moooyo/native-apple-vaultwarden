@@ -96,7 +96,7 @@ Install Apple Development provisioning profiles for the test device. Set `OPENVA
 | `OPENVAULT_LAB_EXTENSION_PROFILE` | `dev.moooyo.openvault.autofill-lab.autofill` |
 | `OPENVAULT_LAB_RUNNER_PROFILE` | `dev.moooyo.openvault.autofill-lab.uitests.xctrunner` |
 
-The app and extension profiles must allow `group.dev.moooyo.openvault.autofill-lab` and the team-prefixed keychain group `dev.moooyo.openvault.autofill-lab.shared`. Enable AutoFill Credential Provider on the extension's App ID. The runner needs neither shared group. The script checks the signed bundles before deploying. It does not create App IDs or profiles.
+The app and extension profiles must allow `group.dev.moooyo.openvault.autofill-lab` and the team-prefixed keychain group `dev.moooyo.openvault.autofill-lab.shared`. Enable AutoFill Credential Provider on both the app and extension App IDs. The runner needs neither shared group. The script checks the signed bundles before deploying. It does not create App IDs or profiles.
 
 1. Run `./Scripts/test-system-autofill.sh prepare "$DEVICE_UDID"`. Sign in to the lab app with a disposable Vaultwarden account, enable biometric unlock there, and enable **OpenVault AutoFill Lab** in **Settings → General → AutoFill & Passwords**. Leave the production provider and app as they are.
 2. Serve [the test form](Tests/SystemAutoFill/form.html) on the trusted LAN-only host `openvault-lab.bf16.dev`. Seed a synthetic login named `OpenVault Lab Login` with an exact URI match for that form and the fixture username and password defined in the HTML. Do not use real credentials; the expected fixture values are part of the static form.

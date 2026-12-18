@@ -80,7 +80,14 @@ if extra_mac:
 if missing_mac:
     fail(f"{mac_ent_rel}: missing required entitlement(s): {', '.join(missing_mac)}")
 
-# 3. AutoFill extension entitlements.
+# 3. AutoFill entitlements.
+ios_host_rel = "Config/Entitlements/OpenVault-iOS.entitlements"
+ios_af_rel = "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements"
+provider_entitlement = "com.apple.developer.authentication-services.autofill-credential-provider"
+ios_af = load_plist(repo / ios_af_rel)
+for rel, entitlements in ((ios_host_rel, load_plist(repo / ios_host_rel)), (ios_af_rel, ios_af)):
+    if entitlements.get(provider_entitlement) is not True:
+        fail(f"{rel}: iOS AutoFill requires the provider entitlement on both the app and its extension")
 mac_af_rel = "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements"
 mac_af = load_plist(repo / mac_af_rel)
 if mac_af.get("com.apple.security.app-sandbox") is not True:
@@ -90,8 +97,6 @@ if mac_af.get("com.apple.security.network.client") is not True:
 if "com.apple.security.network.server" in mac_af:
     fail(f"{mac_af_rel}: AutoFill extension must not hold com.apple.security.network.server")
 
-ios_af_rel = "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements"
-ios_af = load_plist(repo / ios_af_rel)
 if "com.apple.security.network.server" in ios_af:
     fail(f"{ios_af_rel}: AutoFill extension must not hold com.apple.security.network.server")
 

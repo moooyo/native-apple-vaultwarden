@@ -35,8 +35,7 @@ def verify(info, entitlements, expected_bundle, lab_bundle, role):
     require(info.get('OpenVaultAppGroupID') == shared_group and info.get('OpenVaultKeychainAccessGroup') == shared_keychain
             and info.get('OpenVaultKeychainService') == lab_bundle, 'The bundle does not select the isolated storage settings.')
     require(info.get('CFBundleDisplayName') == 'OpenVault AutoFill Lab', 'The lab display name must be distinct from production.')
-    if role == 'extension':
-        require(provider is True, 'The lab extension is missing the system AutoFill entitlement.')
+    require(provider is True, f'The lab {role} is missing the system AutoFill entitlement.')
 
 
 if __name__ == '__main__':
