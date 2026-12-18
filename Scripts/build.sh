@@ -192,13 +192,14 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/F
 mkdir -p "$REPO_ROOT/build"
 touch "$REPO_ROOT/build/.metadata_never_index"
 
-# Remove stale .app bundles from previous build configurations so Spotlight/LaunchServices never accumulate duplicates.
+# Remove stale .app/.appex bundles from previous build configurations so Spotlight/LaunchServices
+# never accumulate duplicates and Xcode always freshly signs embedded extensions.
 if [[ -d "$DERIVED/Build/Products" ]]; then
-  while IFS= read -r stale_app; do
-    [[ -n "$stale_app" ]] || continue
-    "$LSREGISTER" -u "$stale_app" >/dev/null 2>&1 || true
-    rm -rf "$stale_app"
-  done < <(find "$DERIVED/Build/Products" -maxdepth 2 -name "*.app" 2>/dev/null)
+  while IFS= read -r stale_bundle; do
+    [[ -n "$stale_bundle" ]] || continue
+    "$LSREGISTER" -u "$stale_bundle" >/dev/null 2>&1 || true
+    rm -rf "$stale_bundle"
+  done < <(find "$DERIVED/Build/Products" -maxdepth 2 \( -name "*.app" -o -name "*.appex" \) 2>/dev/null)
 fi
 
 echo "==> Building $SCHEME ($CONFIGURATION, $DEST)..."
