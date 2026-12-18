@@ -52,6 +52,7 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable, Hashable {
     public let reprompt: Int
     public let isExactMatch: Bool
     public let favorite: Bool
+    public let lastUsedDate: Date?
 
     public init(
         cipherID: String,
@@ -66,7 +67,8 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable, Hashable {
         passkeyRPID: String? = nil,
         reprompt: Int = 0,
         isExactMatch: Bool = false,
-        favorite: Bool = false
+        favorite: Bool = false,
+        lastUsedDate: Date? = nil
     ) {
         self.id = passkeyCredentialID.map { "\(cipherID):\(Base64URL.encode($0))" } ?? "\(cipherID):\(kind.rawValue)"
         self.cipherID = cipherID
@@ -82,6 +84,7 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable, Hashable {
         self.reprompt = reprompt
         self.isExactMatch = isExactMatch
         self.favorite = favorite
+        self.lastUsedDate = lastUsedDate
     }
 }
 

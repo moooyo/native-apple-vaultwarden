@@ -2,27 +2,36 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Unified Password, Passphrase, and Username generator workspace.
+/// Unified Password, Passphrase, and Username generator workspace aligned with
+/// `iPhone-Generator`, `iPad-Generator` (`CHANGES-2026-12-18.md §6`), and `Mac-Generator`.
 public struct GeneratorScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    #if !os(macOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     @State private var viewModel: GeneratorViewModel
     private let clipboardLifetime: TimeInterval?
+    private let accountEmail: String?
 
-    @State private var showCopiedBadge = false
+    @State private var showCopied = false
     @State private var copiedHistoryID: String?
     @State private var copyBadgeTask: Task<Void, Never>?
     @State private var historyBadgeTask: Task<Void, Never>?
     @State private var showClearHistoryConfirmation = false
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
+    @State private var showHistoryPopover = false
     @State private var copyTrigger = 0
     @State private var regenerateTrigger = 0
     @State private var modeSwitchTrigger = 0
 
     public init(store: VaultStore) {
-        self._viewModel = State(initialValue: GeneratorViewModel(engine: store.engine))
+        let email = store.activeAccount?.email
+        self._viewModel = State(initialValue: GeneratorViewModel(engine: store.engine, defaultEmail: email))
         self.clipboardLifetime = store.clipboardLifetime
+        self.accountEmail = email
     }
 
     public init(
@@ -31,6 +40,15 @@ public struct GeneratorScreen: View {
     ) {
         self._viewModel = State(initialValue: viewModel)
         self.clipboardLifetime = clipboardLifetime
+        self.accountEmail = nil
+    }
+
+    private var isPadRegular: Bool {
+        #if os(macOS)
+        return false
+        #else
+        return horizontalSizeClass == .regular
+        #endif
     }
 
     public var body: some View {
@@ -38,317 +56,763 @@ public struct GeneratorScreen: View {
 
         Group {
             #if os(macOS)
-            mainForm(viewModel: viewModel)
+            macGeneratorBody(viewModel: viewModel)
                 .inspector(isPresented: $showHistoryInspector) {
-                    historyList(viewModel: viewModel)
-                        .navigationTitle(Text("History", bundle: .module))
-                        .inspectorColumnWidth(min: 240, ideal: 280, max: 400)
+                    macHistoryInspector(viewModel: viewModel)
+                        .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
                 }
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button { showHistoryInspector.toggle() } label: {
-                            Label { Text("History", bundle: .module) } icon: { Image(systemName: "clock.arrow.circlepath") }
+                            Image(systemName: "sidebar.trailing")
                         }
+                        .accessibilityLabel(
+                            showHistoryInspector
+                                ? Text("Hide Generation History", bundle: .module)
+                                : Text("Show Generation History", bundle: .module)
+                        )
                     }
                 }
             #else
-            mainForm(viewModel: viewModel)
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { showHistorySheet = true } label: {
-                            Label { Text("History", bundle: .module) } icon: { Image(systemName: "clock.arrow.circlepath") }
+            Group {
+                if isPadRegular {
+                    padGeneratorBody(viewModel: viewModel)
+                } else {
+                    phoneGeneratorBody(viewModel: viewModel)
+                }
+            }
+            .background(VaultTokens.Colors.groupedBackground)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        if isPadRegular {
+                            showHistoryPopover.toggle()
+                        } else {
+                            showHistorySheet = true
                         }
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .accessibilityLabel(Text("Generation History", bundle: .module))
+                    .popover(isPresented: $showHistoryPopover, arrowEdge: .top) {
+                        padHistoryPopover(viewModel: viewModel)
                     }
                 }
-                .sheet(isPresented: $showHistorySheet) {
-                    NavigationStack {
-                        historyList(viewModel: viewModel)
-                            .navigationTitle(Text("History", bundle: .module))
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbar {
-                                ToolbarItem(placement: .cancellationAction) {
-                                    Button(role: .close) { showHistorySheet = false } label: { Text("Close", bundle: .module) }
-                                }
-                            }
-                    }
-                    .presentationDetents([.medium, .large])
-                }
+            }
+            .sheet(isPresented: $showHistorySheet) {
+                phoneHistorySheet(viewModel: viewModel)
+            }
             #endif
         }
         .navigationTitle(Text("Generator", bundle: .module))
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
-        .sensoryFeedback(.impact(weight: .light), trigger: regenerateTrigger)
         .sensoryFeedback(.selection, trigger: modeSwitchTrigger)
+        .sensoryFeedback(.selection, trigger: regenerateTrigger)
         .task {
-            if viewModel.generatedValue.isEmpty { viewModel.generate() }
+            viewModel.configureDefaultAlias(fromEmail: accountEmail)
+            if viewModel.generatedValue.isEmpty { _ = viewModel.generate() }
             await viewModel.loadHistory()
         }
-        .onDisappear { viewModel.clear() }
-        .onChange(of: viewModel.mode) { _, _ in modeSwitchTrigger &+= 1 }
+        .onChange(of: viewModel.mode) { _, _ in
+            modeSwitchTrigger &+= 1
+        }
+        .onDisappear {
+            copyBadgeTask?.cancel()
+            historyBadgeTask?.cancel()
+        }
     }
 
-    private func mainForm(viewModel: GeneratorViewModel) -> some View {
+    // MARK: - iPhone Single-Column Layout (`iPhone-Generator.dc.html`)
+
+    #if !os(macOS)
+    private func phoneGeneratorBody(viewModel: GeneratorViewModel) -> some View {
         @Bindable var viewModel = viewModel
-        return Form {
-            Section {
-                Picker(selection: $viewModel.mode) {
-                    ForEach(GeneratorMode.allCases, id: \.self) { mode in
-                        mode.labelText.tag(mode)
-                    }
-                } label: {
-                    Text("Mode", bundle: .module)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                modePicker(viewModel: viewModel)
+                outputCard(viewModel: viewModel, fontSize: 22, minHeight: 60, centered: false)
+                iosActionButtons(viewModel: viewModel)
 
-                outputCard(viewModel: viewModel)
+                Text("Options", bundle: .module)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+
+                iosOptionsCard(viewModel: viewModel)
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 96)
+        }
+    }
 
-            Section {
-                switch viewModel.mode {
-                case .password: passwordControls(viewModel: viewModel)
-                case .passphrase: passphraseControls(viewModel: viewModel)
-                case .username: usernameControls(viewModel: viewModel)
+    // MARK: - iPad Full-Width 2-Column Layout (`iPad-Generator.dc.html` & `CHANGES-2026-12-18.md §6`)
+    // NO max-width cap; fills available width with 1.1 : 1 columns, 28pt spacing & side margins, 76pt output min-height.
+
+    private func padGeneratorBody(viewModel: GeneratorViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        return ScrollView {
+            GeometryReader { proxy in
+                let available = max(0, proxy.size.width - 56 - 28)
+                let leftWidth = available * (1.1 / 2.1)
+                let rightWidth = available * (1.0 / 2.1)
+
+                HStack(alignment: .top, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        modePicker(viewModel: viewModel)
+                        outputCard(viewModel: viewModel, fontSize: 28, minHeight: 76, centered: false)
+                        iosActionButtons(viewModel: viewModel)
+                    }
+                    .frame(width: leftWidth)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Options", bundle: .module)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                        iosOptionsCard(viewModel: viewModel)
+                    }
+                    .frame(width: rightWidth)
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+                .padding(.bottom, 40)
+            }
+            .frame(minHeight: 560)
+        }
+    }
+
+    private func iosActionButtons(viewModel: GeneratorViewModel) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                regenerate(viewModel)
+            } label: {
+                Label {
+                    Text("Regenerate", bundle: .module)
+                } icon: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.extraLarge)
+
+            Button {
+                copyCurrent(viewModel)
+            } label: {
+                Label {
+                    if showCopied {
+                        Text("Copied", bundle: .module)
+                    } else {
+                        Text("Copy", bundle: .module)
+                    }
+                } icon: {
+                    Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
+                }
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.extraLarge)
+            .disabled(viewModel.generatedValue.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private func iosOptionsCard(viewModel: GeneratorViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+
+        VStack(spacing: 0) {
+            switch viewModel.mode {
+            case .password:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Length", bundle: .module).font(.body)
+                        Spacer()
+                        Text("\(viewModel.passwordOptions.length)")
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(viewModel.passwordOptions.length) },
+                            set: { viewModel.passwordOptions.length = Int($0.rounded()) }
+                        ),
+                        in: 8...64,
+                        step: 1
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Uppercase", hint: "A–Z", isOn: $viewModel.passwordOptions.includeUppercase)
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Lowercase", hint: "a–z", isOn: $viewModel.passwordOptions.includeLowercase)
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Numbers", hint: "0–9", isOn: $viewModel.passwordOptions.includeDigits)
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Symbols", hint: "!@#$%", isOn: $viewModel.passwordOptions.includeSymbols)
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Avoid Ambiguous Characters", hint: "l 1 O 0", isOn: $viewModel.passwordOptions.avoidAmbiguous)
+
+            case .passphrase:
+                HStack {
+                    Text("Word Count", bundle: .module).font(.body)
+                    Spacer()
+                    Stepper(
+                        value: $viewModel.passphraseOptions.wordCount,
+                        in: GeneratorViewModel.passphraseWordCountRange
+                    ) {
+                        Text("\(viewModel.passphraseOptions.wordCount)")
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    .fixedSize()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Separator", bundle: .module).font(.body)
+                    separatorSegmentedPicker(viewModel: viewModel)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Capitalize", hint: nil, isOn: $viewModel.passphraseOptions.capitalize)
+                Divider().padding(.leading, 16)
+                iosOptionToggle(title: "Include Number", hint: nil, isOn: $viewModel.passphraseOptions.includeNumber)
+
+            case .username:
+                HStack(spacing: 12) {
+                    Text("Base Name", bundle: .module)
+                        .font(.body)
+                        .frame(width: 96, alignment: .leading)
+                    TextField("user", text: $viewModel.aliasBaseName)
+                        .textFieldStyle(.plain)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                HStack(spacing: 12) {
+                    Text("Email Domain", bundle: .module)
+                        .font(.body)
+                        .frame(width: 96, alignment: .leading)
+                    TextField("example.com", text: $viewModel.aliasDomain)
+                        .textFieldStyle(.plain)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+
+                Divider().padding(.leading, 16)
+
+                HStack {
+                    Text("Random Suffix", bundle: .module).font(.body)
+                    Spacer()
+                    Stepper(value: $viewModel.aliasSuffixLength, in: 2...12) {
+                        Text("\(viewModel.aliasSuffixLength) chars", bundle: .module)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    .fixedSize()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+            }
+        }
+        .background(VaultTokens.Colors.cardBackground, in: groupShape)
+        .overlay {
+            if contrast == .increased {
+                groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+            }
+        }
+    }
+
+    private func iosOptionToggle(title: LocalizedStringKey, hint: String?, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 6) {
+                Text(title, bundle: .module)
+                    .font(.body)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if let hint {
+                    Text(hint)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }
-        .formStyle(.grouped)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 46)
     }
 
-    private func outputCard(viewModel: GeneratorViewModel) -> some View {
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-            Group {
-                if viewModel.generatedValue.isEmpty {
-                    Text("Enter a valid email or domain below", bundle: .module)
-                        .font(VaultTokens.Typography.subheadline)
-                        .foregroundStyle(.secondary)
-                } else if viewModel.mode == .username {
-                    Text(viewModel.generatedValue)
-                        .font(VaultTokens.Typography.monospacedSecret)
-                        .textSelection(.enabled)
-                        .privacySensitive()
-                } else {
-                    ColoredSecretText(viewModel.generatedValue, font: VaultTokens.Typography.monospacedSecret)
-                        .textSelection(.enabled)
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
-
-            if viewModel.mode != .username && !viewModel.generatedValue.isEmpty {
-                let level = viewModel.strengthLevel
-                HStack(spacing: 8) {
-                    HStack(spacing: 4) {
-                        ForEach(0..<4, id: \.self) { idx in
-                            Capsule()
-                                .fill(idx < level.filledSegments ? level.strengthColor : VaultTokens.Colors.separator.opacity(0.4))
-                                .frame(height: 4)
+    private func phoneHistorySheet(viewModel: GeneratorViewModel) -> some View {
+        NavigationStack {
+            historyRowsBody(viewModel: viewModel, showModePrefix: false)
+                .navigationTitle(Text("Generation History", bundle: .module))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        if !viewModel.history.isEmpty {
+                            Button(role: .destructive) {
+                                Task { await viewModel.clearHistory() }
+                            } label: {
+                                Text("Clear", bundle: .module)
+                            }
                         }
                     }
-                    .accessibilityHidden(true)
-                    Text(level.strengthLabelKey, bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(level.strengthColor)
-                    Text("· \(Int(viewModel.entropyBits.rounded())) bits", bundle: .module)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                .accessibilityElement(children: .combine)
-            }
-
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                Button {
-                    copyGenerated(viewModel.generatedValue)
-                } label: {
-                    Label {
-                        Text(showCopiedBadge ? "Copied" : "Copy", bundle: .module)
-                    } icon: {
-                        Image(systemName: showCopiedBadge ? "checkmark" : "doc.on.doc")
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button { showHistorySheet = false } label: {
+                            Image(systemName: "checkmark")
+                        }
+                        .buttonStyle(.glassProminent)
+                        .accessibilityLabel(Text("Done", bundle: .module))
                     }
-                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.generatedValue.isEmpty)
-                .animation(VaultMotion.snappy(reduceMotion: reduceMotion), value: showCopiedBadge)
+        }
+        .presentationDetents([.medium, .large])
+    }
 
-                Button {
-                    regenerateTrigger &+= 1
-                    viewModel.generate()
-                } label: {
-                    Label { Text("Regenerate", bundle: .module) } icon: { Image(systemName: "arrow.clockwise") }
+    private func padHistoryPopover(viewModel: GeneratorViewModel) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Generation History", bundle: .module)
+                    .font(.headline)
+                Spacer()
+                if !viewModel.history.isEmpty {
+                    Button(role: .destructive) {
+                        Task { await viewModel.clearHistory() }
+                    } label: {
+                        Text("Clear", bundle: .module)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
             }
-            #if os(iOS)
-            .controlSize(.large)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            historyRowsBody(viewModel: viewModel, showModePrefix: false)
+        }
+        .frame(width: 400, height: 360)
+    }
+    #endif
+
+    // MARK: - macOS Centered 560pt Layout (`Mac-Generator.dc.html`)
+
+    #if os(macOS)
+    private func macGeneratorBody(viewModel: GeneratorViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+
+        return ScrollView {
+            VStack(spacing: 18) {
+                modePicker(viewModel: viewModel)
+                    .frame(width: 320)
+
+                outputCard(viewModel: viewModel, fontSize: 24, minHeight: 72, centered: true)
+
+                // Centered action buttons below card: left = Regenerate, right = Copy (default)
+                HStack(spacing: 10) {
+                    Button {
+                        regenerate(viewModel)
+                    } label: {
+                        Label {
+                            Text("Regenerate", bundle: .module)
+                        } icon: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+
+                    Button {
+                        copyCurrent(viewModel)
+                    } label: {
+                        Label {
+                            if showCopied {
+                                Text("Copied", bundle: .module)
+                            } else {
+                                Text("Copy", bundle: .module)
+                            }
+                        } icon: {
+                            Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .disabled(viewModel.generatedValue.isEmpty)
+                }
+
+                // Options card
+                VStack(spacing: 0) {
+                    switch viewModel.mode {
+                    case .password:
+                        HStack(spacing: 12) {
+                            Text("Length", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .frame(width: 72, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(viewModel.passwordOptions.length) },
+                                    set: { viewModel.passwordOptions.length = Int($0.rounded()) }
+                                ),
+                                in: 8...64,
+                                step: 1
+                            )
+                            Text("\(viewModel.passwordOptions.length)")
+                                .font(.system(size: 13, design: .monospaced))
+                                .frame(width: 44, height: 24)
+                                .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Uppercase", hint: "A–Z", isOn: $viewModel.passwordOptions.includeUppercase)
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Lowercase", hint: "a–z", isOn: $viewModel.passwordOptions.includeLowercase)
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Numbers", hint: "0–9", isOn: $viewModel.passwordOptions.includeDigits)
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Symbols", hint: "!@#$%", isOn: $viewModel.passwordOptions.includeSymbols)
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Avoid Ambiguous Characters", hint: "l 1 O 0", isOn: $viewModel.passwordOptions.avoidAmbiguous)
+
+                    case .passphrase:
+                        HStack {
+                            Text("Word Count", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Stepper(
+                                value: $viewModel.passphraseOptions.wordCount,
+                                in: GeneratorViewModel.passphraseWordCountRange
+                            ) {
+                                Text("\(viewModel.passphraseOptions.wordCount)")
+                                    .font(.system(size: 13, design: .monospaced))
+                            }
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+
+                        Divider().padding(.leading, 14)
+
+                        HStack {
+                            Text("Separator", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            separatorSegmentedPicker(viewModel: viewModel)
+                                .frame(width: 220)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Capitalize", hint: nil, isOn: $viewModel.passphraseOptions.capitalize)
+                        Divider().padding(.leading, 14)
+                        macOptionCheckbox(title: "Include Number", hint: nil, isOn: $viewModel.passphraseOptions.includeNumber)
+
+                    case .username:
+                        HStack {
+                            Text("Alias Prefix", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            TextField("user", text: $viewModel.aliasBaseName)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 220)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+
+                        Divider().padding(.leading, 14)
+
+                        HStack {
+                            Text("Domain", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            TextField("example.com", text: $viewModel.aliasDomain)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 220)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+
+                        Divider().padding(.leading, 14)
+
+                        HStack {
+                            Text("Random Suffix", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Stepper(value: $viewModel.aliasSuffixLength, in: 2...12) {
+                                Text("\(viewModel.aliasSuffixLength) chars", bundle: .module)
+                                    .font(.system(size: 13, design: .monospaced))
+                            }
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                    }
+                }
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+            }
+            .frame(maxWidth: 560)
+            .padding(.horizontal, 36)
+            .padding(.vertical, 28)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func macOptionCheckbox(title: LocalizedStringKey, hint: String?, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Toggle(isOn: isOn) {
+                Text(title, bundle: .module).font(VaultTokens.Typography.macBody)
+            }
+            .toggleStyle(.checkbox)
+            Spacer()
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 38)
+    }
+
+    private func macHistoryInspector(viewModel: GeneratorViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Generation History", bundle: .module)
+                    .font(VaultTokens.Typography.macSectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !viewModel.history.isEmpty {
+                    Button {
+                        Task { await viewModel.clearHistory() }
+                    } label: {
+                        Text("Clear", bundle: .module)
+                            .font(VaultTokens.Typography.macFootnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
+
+            historyRowsBody(viewModel: viewModel, showModePrefix: true)
+        }
+    }
+    #endif
+
+    // MARK: - Shared Subviews
+
+    private func modePicker(viewModel: GeneratorViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+        return Picker(String(localized: "Generation Type", bundle: .module), selection: $viewModel.mode) {
+            ForEach(GeneratorMode.allCases, id: \.self) { mode in
+                mode.labelText.tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private func outputCard(
+        viewModel: GeneratorViewModel,
+        fontSize: CGFloat,
+        minHeight: CGFloat,
+        centered: Bool
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+
+        return VStack(alignment: centered ? .center : .leading, spacing: 14) {
+            ColoredSecretText(
+                viewModel.generatedValue,
+                font: .system(size: fontSize, weight: .semibold, design: .monospaced),
+                isRevealed: true
+            )
+            .multilineTextAlignment(centered ? .center : .leading)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: centered ? .center : .topLeading)
+
+            if viewModel.mode == .username {
+                Text("Hides your real email when signing up", bundle: .module)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                let bits = Int(viewModel.entropyBits.rounded())
+                let strengthText = Bundle.module.localizedString(
+                    forKey: strengthLocalizationKeyString(viewModel.strengthLevel),
+                    value: strengthLocalizationKeyString(viewModel.strengthLevel),
+                    table: nil
+                )
+                let label = String(localized: "\(strengthText) · ~\(bits) bits of entropy", bundle: .module)
+                PasswordStrengthBar(
+                    segmentsFilled: viewModel.strengthLevel.filledSegments,
+                    tint: viewModel.strengthLevel.strengthColor,
+                    label: label
+                )
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 16)
+        .background(VaultTokens.Colors.cardBackground, in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+            }
+            #if os(macOS)
+            if contrast != .increased {
+                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+            }
             #endif
         }
     }
 
-    private func passwordControls(viewModel: GeneratorViewModel) -> some View {
+    private func separatorSegmentedPicker(viewModel: GeneratorViewModel) -> some View {
         @Bindable var viewModel = viewModel
-        return Group {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Length", bundle: .module)
-                    Spacer()
-                    Text("\(viewModel.passwordOptions.length)").monospacedDigit().foregroundStyle(.secondary)
-                }
-                Slider(
-                    value: Binding(
-                        get: { Double(viewModel.passwordOptions.length) },
-                        set: { viewModel.passwordOptions.length = Int($0.rounded()) }
-                    ),
-                    in: Double(GeneratorViewModel.passwordLengthRange.lowerBound)...Double(GeneratorViewModel.passwordLengthRange.upperBound),
-                    step: 1
-                ) {
-                    Text("Length", bundle: .module)
-                }
-                .labelsHidden()
-            }
-            Toggle(isOn: $viewModel.passwordOptions.includeUppercase) { Text("A–Z (Uppercase)", bundle: .module) }
-            Toggle(isOn: $viewModel.passwordOptions.includeLowercase) { Text("a–z (Lowercase)", bundle: .module) }
-            Toggle(isOn: $viewModel.passwordOptions.includeDigits) { Text("0–9 (Numbers)", bundle: .module) }
-            Toggle(isOn: $viewModel.passwordOptions.includeSymbols) { Text("!@#$ (Symbols)", bundle: .module) }
-            Toggle(isOn: $viewModel.passwordOptions.avoidAmbiguous) { Text("Avoid Ambiguous Characters", bundle: .module) }
-            if viewModel.passwordOptions.includeDigits {
-                Stepper(value: $viewModel.passwordOptions.minDigits, in: 0...viewModel.passwordOptions.length) {
-                    Text("Minimum Numbers: \(viewModel.passwordOptions.minDigits)", bundle: .module)
-                }
-            }
-            if viewModel.passwordOptions.includeSymbols {
-                Stepper(value: $viewModel.passwordOptions.minSymbols, in: 0...viewModel.passwordOptions.length) {
-                    Text("Minimum Symbols: \(viewModel.passwordOptions.minSymbols)", bundle: .module)
-                }
-            }
+        return Picker(String(localized: "Separator", bundle: .module), selection: $viewModel.passphraseOptions.separator) {
+            Text("-").tag("-")
+            Text("Space", bundle: .module).tag(" ")
+            Text(".").tag(".")
+            Text("_").tag("_")
         }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 
-    private func passphraseControls(viewModel: GeneratorViewModel) -> some View {
-        @Bindable var viewModel = viewModel
-        return Group {
-            Stepper(value: $viewModel.passphraseOptions.wordCount, in: GeneratorViewModel.passphraseWordCountRange) {
-                Text("Words: \(viewModel.passphraseOptions.wordCount)", bundle: .module)
+    @ViewBuilder
+    private func historyRowsBody(viewModel: GeneratorViewModel, showModePrefix: Bool) -> some View {
+        if viewModel.history.isEmpty {
+            VStack(spacing: 6) {
+                Text("No Generation History", bundle: .module)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text("Generated or copied passwords appear here.", bundle: .module)
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
             }
-            TextField(text: $viewModel.passphraseOptions.separator, prompt: Text(verbatim: "-")) {
-                Text("Word Separator", bundle: .module)
-            }
-            Toggle(isOn: $viewModel.passphraseOptions.capitalize) { Text("Capitalize Words", bundle: .module) }
-            Toggle(isOn: $viewModel.passphraseOptions.includeNumber) { Text("Include Number", bundle: .module) }
-        }
-    }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(viewModel.history) { entry in
+                        Button {
+                            copyHistory(entry)
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.value)
+                                        .font(.system(size: 14, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .privacySensitive()
 
-    private func usernameControls(viewModel: GeneratorViewModel) -> some View {
-        @Bindable var viewModel = viewModel
-        return Group {
-            Picker(selection: $viewModel.usernameStrategy) {
-                ForEach(UsernameStrategy.allCases, id: \.self) { s in s.labelText.tag(s) }
-            } label: { Text("Strategy", bundle: .module) }
-
-            switch viewModel.usernameStrategy {
-            case .plusAddressedEmail:
-                TextField(text: $viewModel.usernameBaseEmail, prompt: Text("you@example.com", bundle: .module)) {
-                    Text("Base Email", bundle: .module)
-                }
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.emailAddress)
-                #endif
-                Stepper(value: $viewModel.usernameRandomLength, in: GeneratorViewModel.usernameRandomLengthRange) {
-                    Text("Random Tag Length: \(viewModel.usernameRandomLength)", bundle: .module)
-                }
-            case .catchAllEmail:
-                TextField(text: $viewModel.usernameCatchAllDomain, prompt: Text("example.com", bundle: .module)) {
-                    Text("Domain", bundle: .module)
-                }
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
-                #endif
-                Toggle(isOn: $viewModel.usernameCapitalize) { Text("Capitalize Word", bundle: .module) }
-                Toggle(isOn: $viewModel.usernameIncludeNumber) { Text("Include Number", bundle: .module) }
-            case .randomWord:
-                Toggle(isOn: $viewModel.usernameCapitalize) { Text("Capitalize Word", bundle: .module) }
-                Toggle(isOn: $viewModel.usernameIncludeNumber) { Text("Include Number", bundle: .module) }
-                if viewModel.usernameIncludeNumber {
-                    Stepper(value: $viewModel.usernameDigitCount, in: GeneratorViewModel.usernameDigitCountRange) {
-                        Text("Digits: \(viewModel.usernameDigitCount)", bundle: .module)
+                                    Text(historyMetadata(entry, showModePrefix: showModePrefix))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                InlineCopyBadge(
+                                    isPresented: Binding(
+                                        get: { copiedHistoryID == entry.id },
+                                        set: { if !$0 && copiedHistoryID == entry.id { copiedHistoryID = nil } }
+                                    ),
+                                    trigger: copyTrigger
+                                )
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(.vertical, 6)
             }
         }
     }
 
-    private func historyList(viewModel: GeneratorViewModel) -> some View {
-        List(viewModel.history) { item in
-            Button {
-                VaultClipboard.shared.copySecret(item.value, lifetime: clipboardLifetime)
-                copiedHistoryID = item.id
-                copyTrigger &+= 1
-                let id = item.id
-                historyBadgeTask?.cancel()
-                historyBadgeTask = Task {
-                    try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-                    guard !Task.isCancelled else { return }
-                    if copiedHistoryID == id { copiedHistoryID = nil }
-                }
-            } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.value)
-                            .font(VaultTokens.Typography.monospacedSecret)
-                            .lineLimit(1)
-                            .privacySensitive()
-                        Text(item.createdAt, style: .relative)
-                            .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if copiedHistoryID == item.id {
-                        Image(systemName: "checkmark").foregroundStyle(VaultTokens.Colors.strong)
-                    }
-                }
-            }
-            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+    private func historyMetadata(_ entry: GeneratorHistoryItem, showModePrefix: Bool) -> String {
+        let timeStr = entry.createdAt.formatted(.relative(presentation: .named))
+        guard showModePrefix, let rawMode = entry.mode, let mode = GeneratorMode(rawValue: rawMode) else {
+            return timeStr
         }
-        .overlay {
-            if viewModel.history.isEmpty {
-                ContentUnavailableView {
-                    Label { Text("No History", bundle: .module) } icon: { Image(systemName: "clock") }
-                } description: {
-                    Text("Copied passwords appear here encrypted.", bundle: .module)
-                }
-            }
+        let modeStr: String = switch mode {
+        case .password: String(localized: "Password", bundle: .module)
+        case .passphrase: String(localized: "Passphrase", bundle: .module)
+        case .username: String(localized: "Username", bundle: .module)
         }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(role: .destructive) { showClearHistoryConfirmation = true } label: {
-                    Label { Text("Clear History", bundle: .module) } icon: { Image(systemName: "trash") }
-                }
-                .disabled(viewModel.history.isEmpty)
-                .alert(Text("Clear Generator History?", bundle: .module), isPresented: $showClearHistoryConfirmation) {
-                    Button(role: .destructive) {
-                        Task { await viewModel.clearHistory() }
-                    } label: { Text("Clear History", bundle: .module) }
-                    Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
-                }
-            }
+        return "\(modeStr) · \(timeStr)"
+    }
+
+    private func strengthLocalizationKeyString(_ level: PasswordStrengthLevel) -> String {
+        switch level {
+        case .veryWeak, .weak: return "Weak"
+        case .fair: return "Fair"
+        case .strong: return "Good"
+        case .veryStrong: return "Strong"
         }
     }
 
-    private func copyGenerated(_ value: String) {
+    // MARK: - Actions
+
+    private func regenerate(_ viewModel: GeneratorViewModel) {
+        _ = viewModel.generate()
+        regenerateTrigger &+= 1
+    }
+
+    private func copyCurrent(_ viewModel: GeneratorViewModel) {
+        let value = viewModel.generatedValue
         guard !value.isEmpty else { return }
         VaultClipboard.shared.copySecret(value, lifetime: clipboardLifetime)
-        Task { await viewModel.recordCurrentSecret() }
-        showCopiedBadge = true
         copyTrigger &+= 1
+        showCopied = true
         copyBadgeTask?.cancel()
         copyBadgeTask = Task {
             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
             guard !Task.isCancelled else { return }
-            showCopiedBadge = false
+            showCopied = false
+        }
+        Task { await viewModel.recordCurrentSecret() }
+    }
+
+    private func copyHistory(_ entry: GeneratorHistoryItem) {
+        VaultClipboard.shared.copySecret(entry.value, lifetime: clipboardLifetime)
+        copyTrigger &+= 1
+        copiedHistoryID = entry.id
+        historyBadgeTask?.cancel()
+        historyBadgeTask = Task {
+            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            guard !Task.isCancelled else { return }
+            if copiedHistoryID == entry.id { copiedHistoryID = nil }
         }
     }
 }

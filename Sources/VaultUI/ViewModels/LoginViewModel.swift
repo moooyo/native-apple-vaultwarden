@@ -33,6 +33,52 @@ public final class LoginViewModel {
     }
     @ObservationIgnored private var pendingCustomHeaders: [String: String] = [:]
 
+    public var isEmailValid: Bool {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let at = trimmed.firstIndex(of: "@"), at > trimmed.startIndex else { return false }
+        let domain = trimmed[trimmed.index(after: at)...]
+        return domain.contains(".") && !domain.hasPrefix(".") && !domain.hasSuffix(".") && !trimmed.contains(where: \.isWhitespace)
+    }
+
+    public var serverHostDisplay: String {
+        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
+            if let port = comps.port { return "\(host):\(port)" }
+            return host
+        }
+        return trimmed.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+    }
+
+    public var recentServers: [RecentServerRecord] {
+        var items = store.recentServers
+        let currentURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentHost = serverHostDisplay
+        if !currentHost.isEmpty && !items.contains(where: { $0.host.caseInsensitiveCompare(currentHost) == .orderedSame }) {
+            let normalized = currentURL.contains("://") ? currentURL : "https://\(currentURL)"
+            items.insert(RecentServerRecord(url: normalized, host: currentHost), at: 0)
+        }
+        return items
+    }
+
+    public func loadRecentServers() async {
+        await store.loadRecentServers()
+        if serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let first = store.recentServers.first {
+            serverURL = first.url
+        }
+    }
+
+    public func selectServer(url raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return }
+        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        serverURL = normalized
+        preferences.set(normalized, forKey: Self.lastServerURLKey)
+        Task { await store.recordRecentServer(url: normalized) }
+    }
+
     public var hasHomelabOverrides: Bool {
         !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingCustomHeaders.isEmpty
     }

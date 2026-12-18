@@ -3,10 +3,13 @@ import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
 
-/// Unified cross-platform just-in-time (JIT) single-item detail screen backed directly by `VaultStore`.
+/// Cross-platform just-in-time single-item detail screen with in-place editing, aligned with
+/// `iPhone-Item`, `iPad-Vault`, `Mac-Vault`, and `Mac-Trash`.
 public struct ItemDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -20,6 +23,7 @@ public struct ItemDetailScreen: View {
 
     @State private var cipher: PlaintextCipher?
     @State private var currentTOTP: TOTPCodeSnapshot?
+    @State private var inlineEditor: ItemEditViewModel?
     @State private var pinnedRevealedFields: Set<DetailSecretFieldKind> = []
     @State private var hoveredRevealField: DetailSecretFieldKind?
     @State private var isLoading = false
@@ -48,7 +52,7 @@ public struct ItemDetailScreen: View {
         cipherID: String,
         infoCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
-        onEdit: @escaping (PlaintextCipher, String?) -> Void,
+        onEdit: @escaping (PlaintextCipher, String?) -> Void = { _, _ in },
         onCloned: (@MainActor (String) -> Void)? = nil
     ) {
         self.store = store
@@ -57,6 +61,24 @@ public struct ItemDetailScreen: View {
         self.dismissOnDelete = dismissOnDelete
         self.onEdit = onEdit
         self.onCloned = onCloned
+    }
+
+    private var isEditing: Bool { inlineEditor != nil }
+
+    private var isPhoneCompact: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var maxDetailWidth: CGFloat {
+        #if os(macOS)
+        560
+        #else
+        isPhoneCompact ? .infinity : 540
+        #endif
     }
 
     public var body: some View {
@@ -68,6 +90,8 @@ public struct ItemDetailScreen: View {
                     .frame(maxWidth: 440)
                     .padding(VaultTokens.Spacing.lg)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let editor = inlineEditor, let cipher {
+                inlineEditScroll(cipher: cipher, editor: editor)
             } else if let cipher {
                 detailScroll(cipher: cipher)
             } else if requiresReprompt {
@@ -78,10 +102,12 @@ public struct ItemDetailScreen: View {
         }
         #if os(iOS)
         .background(VaultTokens.Colors.groupedBackground)
+        .navigationBarBackButtonHidden(isEditing)
         #endif
         .environment(\.vaultDetailResetToken, "\(cipherID):\(store.contentGeneration)")
         .toolbar { detailToolbar }
         .task(id: "\(cipherID):\(store.vaultRevision)") {
+            inlineEditor = nil
             clearTransientState()
             await load(repromptPassword: verifiedRepromptPassword)
             while !Task.isCancelled {
@@ -115,6 +141,7 @@ public struct ItemDetailScreen: View {
         .onDisappear {
             foregroundReloadTask?.cancel()
             foregroundReloadTask = nil
+            inlineEditor = nil
             clearTransientState()
             cleanupExportStaging()
         }
@@ -132,25 +159,23 @@ public struct ItemDetailScreen: View {
                 store.toastCoordinator.show(message: String(localized: "Attachment saved", bundle: .module))
             }
         }
-        .confirmationDialog(
+        .alert(
             Text("Delete Attachment?", bundle: .module),
-            isPresented: Binding(get: { attachmentPendingDeletion != nil }, set: { if !$0 { attachmentPendingDeletion = nil } }),
-            titleVisibility: .visible
+            isPresented: Binding(get: { attachmentPendingDeletion != nil }, set: { if !$0 { attachmentPendingDeletion = nil } })
         ) {
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
             if let att = attachmentPendingDeletion {
                 Button(role: .destructive) { deleteAttachment(att) } label: { Text("Delete", bundle: .module) }
             }
-            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
         }
-        .confirmationDialog(
+        .alert(
             Text("Remove Passkey?", bundle: .module),
-            isPresented: Binding(get: { passkeyPendingDeletion != nil }, set: { if !$0 { passkeyPendingDeletion = nil } }),
-            titleVisibility: .visible
+            isPresented: Binding(get: { passkeyPendingDeletion != nil }, set: { if !$0 { passkeyPendingDeletion = nil } })
         ) {
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
             if let pk = passkeyPendingDeletion {
                 Button(role: .destructive) { deletePasskey(pk) } label: { Text("Remove Passkey", bundle: .module) }
             }
-            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
         }
     }
 
@@ -193,6 +218,7 @@ public struct ItemDetailScreen: View {
         pinnedRevealedFields.removeAll()
         hoveredRevealField = nil
         verifiedRepromptPassword = nil
+        inlineEditor = nil
         cipher = nil
         currentTOTP = nil
     }
@@ -211,7 +237,7 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Main Detail Content
+    // MARK: - Read-Only Detail View
 
     private var rowActions: DetailRowActions {
         DetailRowActions(
@@ -237,32 +263,19 @@ public struct ItemDetailScreen: View {
         )
     }
 
-    private var detailPadding: CGFloat {
-        #if os(iOS)
-        horizontalSizeClass == .compact ? VaultTokens.Spacing.lg : VaultTokens.Spacing.xl
-        #else
-        VaultTokens.Spacing.xl
-        #endif
-    }
-
-    private var inlineIconTarget: CGFloat {
-        #if os(macOS)
-        28
-        #else
-        VaultTokens.Spacing.minTouchTarget
-        #endif
-    }
-
     private func detailScroll(cipher: PlaintextCipher) -> some View {
         let actions = rowActions
         return ScrollView {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
+            VStack(alignment: .leading, spacing: 16) {
                 headerView(cipher: cipher)
+
+                #if os(macOS)
                 if cipher.deletedDate != nil {
-                    StatusNoticeBannerView(message: String(localized: "This item is in Trash.", bundle: .module))
+                    macHiddenActionBanner(isTrash: true)
                 } else if cipher.archivedDate != nil {
-                    StatusNoticeBannerView(message: String(localized: "This item is archived.", bundle: .module))
+                    macHiddenActionBanner(isTrash: false)
                 }
+                #endif
 
                 switch cipher.body {
                 case .login(let login):
@@ -286,41 +299,574 @@ public struct ItemDetailScreen: View {
                     SSHKeyDetailCard(ssh: ssh, actions: actions)
                 }
 
-                if let notes = cipher.notes, !notes.isEmpty { notesCard(notes: notes) }
-                if !cipher.fields.isEmpty { customFieldsCard(fields: cipher.fields, actions: actions) }
-                attachmentsCard(attachments: cipher.attachments, isTrashed: cipher.deletedDate != nil)
+                if let notes = cipher.notes, !notes.isEmpty {
+                    notesCard(notes: notes, isSecureNote: cipher.type == .secureNote)
+                }
+                if !cipher.fields.isEmpty {
+                    customFieldsCard(fields: cipher.fields, actions: actions)
+                }
+                if !cipher.attachments.isEmpty {
+                    attachmentsCard(attachments: cipher.attachments, isTrashed: cipher.deletedDate != nil)
+                }
             }
-            .frame(maxWidth: 720, alignment: .leading)
-            .padding(detailPadding)
+            .frame(maxWidth: maxDetailWidth, alignment: .leading)
+            #if os(macOS)
+            .padding(.top, 36)
+            .padding(.horizontal, 48)
+            .padding(.bottom, 32)
+            #else
+            .padding(.horizontal, isPhoneCompact ? 16 : 24)
+            .padding(.top, isPhoneCompact ? 12 : 24)
+            .padding(.bottom, 40)
+            #endif
             .frame(maxWidth: .infinity)
         }
     }
 
+    @ViewBuilder
     private func headerView(cipher: PlaintextCipher) -> some View {
-        HStack(spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(symbolName: cipher.type.symbolName, monogram: String(cipher.name.prefix(2)), accentColor: cipher.type.accentColor, size: 52)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(cipher.name).font(VaultTokens.Typography.title).lineLimit(2)
-                    if cipher.favorite {
-                        Image(systemName: "star.fill")
-                            .foregroundStyle(VaultTokens.Colors.pinned)
-                            .accessibilityLabel(Text("Pinned", bundle: .module))
-                    }
-                }
-                HStack(spacing: 6) {
-                    cipher.type.labelText.font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
-                    if let fid = cipher.folderID, let folderName = store.folderNamesByID[fid] {
-                        Text("· \(folderName)").font(VaultTokens.Typography.footnote).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    if cipher.reprompt != 0 {
-                        StatusPillBadge(text: Text("Reprompt", bundle: .module), systemImage: "lock.fill", tint: VaultTokens.Colors.expiring)
-                    }
+        let indexTile = store.item(for: cipherID)?.tileBadge(
+            size: headerTileSize,
+            showWebsiteIcons: store.policy.showWebsiteIcons
+        ) ?? ItemTileBadge(
+            symbolName: cipher.type.symbolName,
+            monogram: cipher.name,
+            accentColor: ItemTileBadge.deterministicBrandColor(for: cipher.name, fallback: cipher.type.accentColor),
+            size: headerTileSize
+        )
+
+        #if os(macOS)
+        // Mac: 56pt tile + 22pt title + optional orange star, NO subtitle (`Mac-Vault.dc.html:44-50`)
+        HStack(spacing: 16) {
+            indexTile
+            HStack(spacing: 8) {
+                Text(cipher.name)
+                    .font(VaultTokens.Typography.macDetailTitle)
+                    .lineLimit(2)
+                if cipher.favorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(VaultTokens.Colors.pinned)
+                        .accessibilityLabel(Text("Pinned", bundle: .module))
                 }
             }
+            Spacer(minLength: 0)
+        }
+        .padding(.bottom, 6)
+        #else
+        if isPhoneCompact {
+            // iPhone: Centered vertical header (`iPhone-Item.dc.html:41-45`)
+            VStack(spacing: 0) {
+                indexTile
+                Text(cipher.name)
+                    .font(.title2.weight(.bold))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 12)
+                Text(iosMetaSubtitle(for: cipher, includeFolder: false))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        } else {
+            // iPad: Horizontal header with 64pt tile + .title + type·folder·modified (`iPad-Vault.dc.html:105-112`)
+            HStack(spacing: 16) {
+                indexTile
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cipher.name)
+                        .font(.title.weight(.bold))
+                        .lineLimit(2)
+                    Text(iosMetaSubtitle(for: cipher, includeFolder: true))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
+        #endif
+    }
+
+    private var headerTileSize: CGFloat {
+        #if os(macOS)
+        56
+        #else
+        64
+        #endif
+    }
+
+    private func iosMetaSubtitle(for cipher: PlaintextCipher, includeFolder: Bool) -> String {
+        let typeText: String = switch cipher.type {
+        case .login: String(localized: "Login", bundle: .module)
+        case .secureNote: String(localized: "Secure Note", bundle: .module)
+        case .card: String(localized: "Card", bundle: .module)
+        case .identity: String(localized: "Identity", bundle: .module)
+        case .sshKey: String(localized: "SSH Key", bundle: .module)
+        }
+        var parts = [typeText]
+        if includeFolder, let fid = cipher.folderID, let folder = store.folderNamesByID[fid], !folder.isEmpty {
+            parts.append(folder)
+        }
+        if let revised = cipher.revisionDate {
+            let dateStr = revised.formatted(Date.FormatStyle().month(.abbreviated).day())
+            parts.append(String(localized: "Modified \(dateStr)", bundle: .module))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    #if os(macOS)
+    /// Mac Trash & Archive inline action card (`Mac-Trash.dc.html:29-39`).
+    private func macHiddenActionBanner(isTrash: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+        return HStack(spacing: 10) {
+            Text(isTrash ? "This item is in Trash" : "This item is archived", bundle: .module)
+                .font(VaultTokens.Typography.macBody)
+                .foregroundStyle(.secondary)
             Spacer()
+            if isTrash {
+                if let item = store.item(for: cipherID) {
+                    Button(role: .destructive) {
+                        store.activeDialog = .permanentDelete(item)
+                    } label: {
+                        Text("Delete Permanently…", bundle: .module)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                }
+                Button {
+                    Task { await store.restore(id: cipherID) }
+                } label: {
+                    Text("Restore", bundle: .module)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+            } else {
+                Button {
+                    Task { await store.unarchive(id: cipherID) }
+                } label: {
+                    Text("Unarchive", bundle: .module)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(VaultTokens.Colors.cardBackground, in: shape)
+        .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+    }
+    #endif
+
+    // MARK: - In-Place Editing (`iPhone-Item`, `iPad-Vault`, `Mac-Vault`)
+
+    @ViewBuilder
+    private func inlineEditScroll(cipher: PlaintextCipher, editor: ItemEditViewModel) -> some View {
+        @Bindable var editor = editor
+        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+        let labelWidth: CGFloat = {
+            #if os(macOS)
+            88
+            #else
+            104
+            #endif
+        }()
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let err = editor.errorMessage {
+                    ErrorBannerView(message: err)
+                }
+
+                #if os(macOS)
+                // Mac inline header with editable title (`Mac-Vault.dc.html:104-107`)
+                HStack(spacing: 16) {
+                    (store.item(for: cipherID)?.tileBadge(size: 56, showWebsiteIcons: store.policy.showWebsiteIcons)
+                        ?? ItemTileBadge(symbolName: cipher.type.symbolName, monogram: editor.name, accentColor: cipher.type.accentColor, size: 56))
+                    TextField(text: $editor.name, prompt: Text("Required", bundle: .module)) {
+                        Text("Item name", bundle: .module)
+                    }
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 20, weight: .bold))
+                    .padding(.horizontal, 9)
+                    .frame(height: 34)
+                    .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 7))
+                    .accessibilityLabel(Text("Item name", bundle: .module))
+                }
+                #else
+                if isPhoneCompact {
+                    headerView(cipher: cipher)
+                } else {
+                    HStack(spacing: 16) {
+                        (store.item(for: cipherID)?.tileBadge(size: 64, showWebsiteIcons: store.policy.showWebsiteIcons)
+                            ?? ItemTileBadge(symbolName: cipher.type.symbolName, monogram: editor.name, accentColor: cipher.type.accentColor, size: 64))
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField(text: $editor.name, prompt: Text("Required", bundle: .module)) {
+                                Text("Item name", bundle: .module)
+                            }
+                            .textFieldStyle(.plain)
+                            .font(.title.weight(.bold))
+                            .accessibilityLabel(Text("Item name", bundle: .module))
+                            Divider()
+                            Text(iosMetaSubtitle(for: cipher, includeFolder: true))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                #endif
+
+                // Primary editable fields card
+                VStack(spacing: 0) {
+                    #if !os(macOS)
+                    if isPhoneCompact {
+                        inlineFieldRow(label: Text("Name", bundle: .module), labelWidth: labelWidth) {
+                            TextField(text: $editor.name, prompt: Text("Required", bundle: .module)) {
+                                Text("Item name", bundle: .module)
+                            }
+                            .textFieldStyle(.plain)
+                            .accessibilityLabel(Text("Item name", bundle: .module))
+                        }
+                        if editor.type != .secureNote { Divider().padding(.leading, 16) }
+                    }
+                    #endif
+
+                    switch editor.type {
+                    case .login:
+                        inlineFieldRow(label: Text("Username", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.username)
+                                .textFieldStyle(.plain)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Password", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.password)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                            Button { editor.generateStrongPassword() } label: {
+                                #if os(macOS)
+                                Label { Text("Generate", bundle: .module) } icon: { Image(systemName: "sparkles") }
+                                    .font(.system(size: 12))
+                                #else
+                                Image(systemName: "arrow.clockwise")
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 36, height: 36)
+                                #endif
+                            }
+                            #if os(macOS)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                            #else
+                            .buttonStyle(.borderless)
+                            #endif
+                            .accessibilityLabel(Text("Generate new password", bundle: .module))
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Codes", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.totp)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                        }
+
+                    case .card:
+                        inlineFieldRow(label: Text("Cardholder Name", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.cardholderName).textFieldStyle(.plain)
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Number", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.cardNumber).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Expiration", bundle: .module), labelWidth: labelWidth) {
+                            HStack(spacing: 6) {
+                                TextField("MM", text: $editor.cardExpMonth).textFieldStyle(.plain).frame(width: 44)
+                                Text("/").foregroundStyle(.secondary)
+                                TextField("YYYY", text: $editor.cardExpYear).textFieldStyle(.plain).frame(width: 64)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Security Code", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.cardCode).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                        }
+
+                    case .identity:
+                        inlineFieldRow(label: Text("First Name", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.identityFirstName).textFieldStyle(.plain)
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Last Name", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.identityLastName).textFieldStyle(.plain)
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Email", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.identityEmail).textFieldStyle(.plain)
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Phone", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.identityPhone).textFieldStyle(.plain)
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Passport Number", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.identityPassportNumber).textFieldStyle(.plain)
+                        }
+
+                    case .sshKey:
+                        inlineFieldRow(label: Text("Public Key", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.sshPublicKey).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Fingerprint", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.sshKeyFingerprint).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                        }
+                        Divider().padding(.leading, 16)
+                        inlineFieldRow(label: Text("Private Key", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.sshPrivateKey).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                        }
+
+                    case .secureNote:
+                        EmptyView()
+                    }
+                }
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay {
+                    if contrast == .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                    }
+                    #if os(macOS)
+                    if contrast != .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+                    }
+                    #endif
+                }
+
+                // Secondary group: Website (for Login) & Folder
+                VStack(spacing: 0) {
+                    if editor.type == .login {
+                        inlineFieldRow(label: Text("Website", bundle: .module), labelWidth: labelWidth) {
+                            TextField("https://example.com", text: Binding(
+                                get: { editor.uris.first?.uri ?? "" },
+                                set: { newVal in
+                                    if editor.uris.isEmpty {
+                                        if !newVal.isEmpty { editor.uris.append(.init(uri: newVal)) }
+                                    } else {
+                                        editor.uris[0].uri = newVal
+                                    }
+                                }
+                            ))
+                            .textFieldStyle(.plain)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            #endif
+                        }
+                        Divider().padding(.leading, 16)
+                    }
+
+                    inlineFieldRow(label: Text("Folder", bundle: .module), labelWidth: labelWidth) {
+                        let currentFolderName = editor.folderID.flatMap { store.folderNamesByID[$0] }
+                            ?? String(localized: "No Folder", bundle: .module)
+                        Menu {
+                            Button { editor.folderID = nil } label: {
+                                if editor.folderID == nil {
+                                    Label(String(localized: "No Folder", bundle: .module), systemImage: "checkmark")
+                                } else {
+                                    Text("No Folder", bundle: .module)
+                                }
+                            }
+                            ForEach(store.folders) { folder in
+                                Button { editor.folderID = folder.id } label: {
+                                    if editor.folderID == folder.id {
+                                        Label(folder.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(folder.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(currentFolderName)
+                                    #if os(macOS)
+                                    .font(VaultTokens.Typography.macBody)
+                                    #else
+                                    .font(.body)
+                                    #endif
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .imageScale(.small)
+                                    .foregroundStyle(Color.secondary.opacity(0.6))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .tint(.primary)
+                        .menuIndicator(.hidden)
+                    }
+                }
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay {
+                    if contrast == .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                    }
+                    #if os(macOS)
+                    if contrast != .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+                    }
+                    #endif
+                }
+
+                // Notes / Content group
+                Group {
+                    #if !os(macOS)
+                    if !isPhoneCompact {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(editor.type == .secureNote ? "Content" : "Notes", bundle: .module)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            TextField("", text: $editor.notes, axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .font(.body)
+                                .lineLimit(3...12)
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text(editor.type == .secureNote ? "Content" : "Notes", bundle: .module)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .frame(width: labelWidth, alignment: .leading)
+                            TextField("", text: $editor.notes, axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .font(.body)
+                                .lineLimit(3...10)
+                        }
+                    }
+                    #else
+                    HStack(alignment: .top, spacing: 12) {
+                        Text(editor.type == .secureNote ? "Content" : "Notes", bundle: .module)
+                            .font(VaultTokens.Typography.macBody)
+                            .foregroundStyle(.secondary)
+                            .frame(width: labelWidth, alignment: .leading)
+                            .padding(.top, 4)
+
+                        TextEditor(text: $editor.notes)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 72)
+                            .font(VaultTokens.Typography.macBody)
+                    }
+                    #endif
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay {
+                    if contrast == .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                    }
+                    #if os(macOS)
+                    if contrast != .increased {
+                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+                    }
+                    #endif
+                }
+
+                #if !os(macOS)
+                if let item = store.item(for: cipherID), cipher.deletedDate == nil {
+                    Button(role: .destructive) {
+                        inlineEditor = nil
+                        store.softDelete(item: item) {
+                            if dismissOnDelete { dismiss() }
+                        }
+                    } label: {
+                        Text("Move to Trash", bundle: .module)
+                            .font(.body.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 52)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.red)
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                }
+                #endif
+            }
+            .frame(maxWidth: maxDetailWidth, alignment: .leading)
+            #if os(macOS)
+            .padding(.top, 36)
+            .padding(.horizontal, 48)
+            .padding(.bottom, 32)
+            #else
+            .padding(.horizontal, isPhoneCompact ? 16 : 24)
+            .padding(.top, isPhoneCompact ? 12 : 24)
+            .padding(.bottom, 40)
+            #endif
+            .frame(maxWidth: .infinity)
         }
     }
+
+    private func inlineFieldRow<Content: View>(
+        label: Text,
+        labelWidth: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        #if os(macOS)
+        HStack(spacing: 12) {
+            label
+                .font(VaultTokens.Typography.macBody)
+                .foregroundStyle(.secondary)
+                .frame(width: labelWidth, alignment: .leading)
+                .lineLimit(1)
+            content()
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 44)
+        #else
+        Group {
+            if !isPhoneCompact {
+                // iPad in-place edit uses stacked label-above-input rows (`iPad-Vault.dc.html:175-191`)
+                VStack(alignment: .leading, spacing: 4) {
+                    label
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        content()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(minHeight: 64, alignment: .leading)
+            } else {
+                HStack(spacing: 12) {
+                    label
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .frame(width: labelWidth, alignment: .leading)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    content()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+            }
+        }
+        #endif
+    }
+
+    // MARK: - Reprompt, Notes, Custom Fields, Attachments
 
     private var repromptLockedPlaceholder: some View {
         ContentUnavailableView {
@@ -337,101 +883,119 @@ public struct ItemDetailScreen: View {
                     if cipher == nil { throw VaultCoreError.invalidCredentials }
                 }
             } label: { Text("Unlock Item", bundle: .module) }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .controlSize(.large)
         }
     }
 
-    private func notesCard(notes: String) -> some View {
-        ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                HStack {
-                    Text("Notes", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        store.copyPlaintext(notes, label: String(localized: "Notes", bundle: .module), cipherID: cipherID, isSensitive: true, showToast: true)
-                    } label: {
-                        Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
-                            .font(VaultTokens.Typography.caption)
-                    }
-                    .buttonStyle(.borderless)
+    private func notesCard(notes: String, isSecureNote: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+        return Group {
+            #if os(macOS)
+            HStack(alignment: .top, spacing: 12) {
+                Text(isSecureNote ? "Content" : "Notes", bundle: .module)
+                    .font(VaultTokens.Typography.macBody)
                     .foregroundStyle(.secondary)
-                }
-                Text(notes).font(VaultTokens.Typography.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: 88, alignment: .leading)
+                Text(notes)
+                    .font(VaultTokens.Typography.macBody)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            #else
+            VStack(alignment: .leading, spacing: 4) {
+                Text(isSecureNote ? "Content" : "Notes", bundle: .module)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text(notes)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            #endif
+        }
+        .background(VaultTokens.Colors.cardBackground, in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+            }
+            #if os(macOS)
+            if contrast != .increased {
+                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+            }
+            #endif
         }
     }
 
     private func customFieldsCard(fields: [PlaintextField], actions: DetailRowActions) -> some View {
-        ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Custom Fields", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
-                ForEach(Array(fields.enumerated()), id: \.offset) { idx, field in
-                    if idx > 0 { Divider() }
-                    let labelString = field.name?.isEmpty == false ? field.name! : String(localized: "Field", bundle: .module)
-                    let label = Text(labelString)
-                    let val = field.value ?? ""
-                    if field.type == .hidden {
-                        actions.secretRow(label: label, copyLabel: labelString, value: val, field: .customField(index: idx))
-                    } else {
-                        actions.plainRow(label: label, copyLabel: labelString, value: val)
-                    }
+        DividedDetailCard(rows: fields.enumerated().map { idx, field in
+            let labelString = field.name?.isEmpty == false ? field.name! : String(localized: "Field", bundle: .module)
+            let label = Text(labelString)
+            let val = field.value ?? ""
+            return DetailCardRow(id: "cf-\(idx)") {
+                if field.type == .hidden {
+                    actions.secretRow(label: label, copyLabel: labelString, value: val, field: .customField(index: idx))
+                } else {
+                    actions.plainRow(label: label, copyLabel: labelString, value: val)
                 }
             }
-        }
+        })
+    }
+
+    private var inlineIconTarget: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        VaultTokens.Spacing.minTouchTarget
+        #endif
     }
 
     private func attachmentsCard(attachments: [PlaintextAttachment], isTrashed: Bool) -> some View {
-        ConcentricRectangleCard {
+        ConcentricRectangleCard(cornerRadius: VaultTokens.detailCardCornerRadius) {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                 HStack {
-                    Text("Attachments", bundle: .module).font(VaultTokens.Typography.caption).foregroundStyle(.secondary)
+                    Text("Attachments", bundle: .module).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
                     Spacer()
                     if !isTrashed {
                         Button { isImportingAttachment = true } label: {
                             Label { Text("Add", bundle: .module) } icon: { Image(systemName: "paperclip") }
-                                .font(VaultTokens.Typography.caption)
+                                .font(VaultTokens.Typography.footnote)
                         }
                         .buttonStyle(.borderless)
                         .disabled(isUploadingAttachment)
                     }
                 }
-                if attachments.isEmpty {
-                    Text("No attachments", bundle: .module).font(VaultTokens.Typography.footnote).foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(attachments.enumerated()), id: \.element.id) { idx, att in
-                        if idx > 0 { Divider() }
-                        HStack {
-                            Image(systemName: "doc.fill").foregroundStyle(.secondary).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(att.fileName.isEmpty ? att.id : att.fileName).font(VaultTokens.Typography.body).lineLimit(1)
-                                if let sizeName = att.sizeName { Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary) }
-                            }
-                            Spacer()
-                            Button { downloadAttachment(att) } label: {
-                                Image(systemName: "arrow.down.circle")
+                ForEach(Array(attachments.enumerated()), id: \.element.id) { idx, att in
+                    if idx > 0 { Divider() }
+                    HStack {
+                        Image(systemName: "doc.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(att.fileName.isEmpty ? att.id : att.fileName).font(VaultTokens.Typography.body).lineLimit(1)
+                            if let sizeName = att.sizeName { Text(sizeName).font(VaultTokens.Typography.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        Button { downloadAttachment(att) } label: {
+                            Image(systemName: "arrow.down.circle")
+                                .frame(minWidth: inlineIconTarget, minHeight: inlineIconTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(activeAttachmentID != nil)
+                        .accessibilityLabel(Text("Download attachment", bundle: .module))
+                        if !isTrashed {
+                            Button(role: .destructive) { attachmentPendingDeletion = att } label: {
+                                Image(systemName: "trash")
                                     .frame(minWidth: inlineIconTarget, minHeight: inlineIconTarget)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
                             .disabled(activeAttachmentID != nil)
-                            .accessibilityLabel(Text("Download attachment", bundle: .module))
-                            #if os(macOS)
-                            .help(Text("Download attachment", bundle: .module))
-                            #endif
-                            if !isTrashed {
-                                Button(role: .destructive) { attachmentPendingDeletion = att } label: {
-                                    Image(systemName: "trash")
-                                        .frame(minWidth: inlineIconTarget, minHeight: inlineIconTarget)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(activeAttachmentID != nil)
-                                .accessibilityLabel(Text("Delete attachment", bundle: .module))
-                                #if os(macOS)
-                                .help(Text("Delete attachment", bundle: .module))
-                                #endif
-                            }
+                            .accessibilityLabel(Text("Delete attachment", bundle: .module))
                         }
                     }
                 }
@@ -439,47 +1003,219 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Toolbar & Store-First Actions
+    // MARK: - Platform-Aligned Toolbars (`iPhone-Item`, `iPad-Vault`, `Mac-Vault`)
 
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
-        if let cipher {
-            if cipher.deletedDate == nil {
+        if let editor = inlineEditor {
+            #if os(macOS)
+            ToolbarItem(placement: .cancellationAction) {
+                Button {
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                        inlineEditor = nil
+                    }
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            ToolbarItem(placement: .confirmationAction) {
+                Button {
+                    saveInlineEdit(editor)
+                } label: {
+                    Text("Save", bundle: .module)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!editor.canSave)
+                .accessibilityLabel(Text("Save", bundle: .module))
+            }
+            #else
+            if isPhoneCompact {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                            inlineEditor = nil
+                        }
+                    } label: {
+                        Text("Cancel", bundle: .module)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        saveInlineEdit(editor)
+                    } label: {
+                        Image(systemName: "checkmark")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(!editor.canSave)
+                    .accessibilityLabel(Text("Save", bundle: .module))
+                }
+            } else {
+                // iPad: keep Cancel and Save side-by-side at topBarTrailing so Cancel is never collapsed (`iPad-Vault.dc.html:72-75`)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                            inlineEditor = nil
+                        }
+                    } label: {
+                        Text("Cancel", bundle: .module)
+                    }
+                }
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        saveInlineEdit(editor)
+                    } label: {
+                        Image(systemName: "checkmark")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(!editor.canSave)
+                    .accessibilityLabel(Text("Save", bundle: .module))
+                }
+            }
+            #endif
+        } else if let cipher {
+            #if os(macOS)
+            // Mac: [Edit] | [Archive, Move to Trash, Item Info] (`Mac-Vault.dc.html:20-30`)
+            if cipher.deletedDate == nil && cipher.archivedDate == nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { beginEditingFlow() } label: {
+                        Image(systemName: "pencil")
+                    }
+                    .accessibilityLabel(Text("Edit", bundle: .module))
+                }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button { Task { await store.toggleFavorite(id: cipherID) } } label: {
-                        Label {
-                            Text(cipher.favorite ? "Unpin" : "Pin", bundle: .module)
-                        } icon: {
-                            Image(systemName: cipher.favorite ? "star.fill" : "star")
-                                .foregroundStyle(cipher.favorite ? AnyShapeStyle(VaultTokens.Colors.pinned) : AnyShapeStyle(.primary))
+                    Button {
+                        Task { await store.archive(id: cipherID) }
+                    } label: {
+                        Image(systemName: "archivebox")
+                    }
+                    .accessibilityLabel(Text("Archive", bundle: .module))
+
+                    if let item = store.item(for: cipherID) {
+                        Button {
+                            store.softDelete(item: item) {
+                                if dismissOnDelete { dismiss() }
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .accessibilityLabel(Text("Move to Trash", bundle: .module))
+                    }
+
+                    Button {
+                        showItemInfoPopover.toggle()
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .accessibilityLabel(Text("Item Info", bundle: .module))
+                    .popover(isPresented: $showItemInfoPopover) {
+                        itemInfoPopoverContent(cipher: cipher)
+                    }
+                }
+            }
+            #else
+            // iPhone & iPad contextual toolbars (`iPhone-Item.dc.html:24-39`, `iPad-Vault.dc.html:64-101`)
+            if cipher.deletedDate != nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { Task { await store.restore(id: cipherID) } } label: {
+                        Text("Restore", bundle: .module)
+                    }
+                    if let item = store.item(for: cipherID) {
+                        Button(role: .destructive) { store.activeDialog = .permanentDelete(item) } label: {
+                            Text("Delete Permanently", bundle: .module)
                         }
                     }
+                }
+            } else if cipher.archivedDate != nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { Task { await store.unarchive(id: cipherID) } } label: {
+                        Text("Unarchive", bundle: .module)
+                    }
+                    if let item = store.item(for: cipherID) {
+                        Button {
+                            store.softDelete(item: item) {
+                                if dismissOnDelete { dismiss() }
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .accessibilityLabel(Text("Move to Trash", bundle: .module))
+                    }
+                }
+            } else {
+                // Rule 5 & 6: standalone "Edit" text button, then single [monochrome Pin, More] capsule
+                ToolbarItem(placement: .primaryAction) {
                     Button { beginEditingFlow() } label: {
-                        Label { Text("Edit", bundle: .module) } icon: { Image(systemName: "pencil") }
+                        Text("Edit", bundle: .module)
                     }
                 }
 
                 ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
 
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    if cipher.deletedDate == nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { Task { await store.toggleFavorite(id: cipherID) } } label: {
+                        Image(systemName: cipher.favorite ? "star.fill" : "star")
+                            .foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel(Text(cipher.favorite ? "Unpin" : "Pin", bundle: .module))
+
+                    Menu {
+                        if let firstURI = cipher.login?.uris.first?.uri, !firstURI.isEmpty {
+                            Button {
+                                store.copyPlaintext(
+                                    firstURI,
+                                    label: String(localized: "Website", bundle: .module),
+                                    cipherID: cipherID,
+                                    isSensitive: false,
+                                    showToast: true
+                                )
+                            } label: {
+                                Label { Text("Copy Website", bundle: .module) } icon: { Image(systemName: "link") }
+                            }
+                        }
                         if let item = store.item(for: cipherID) {
                             Button { store.clone(item: item, onCloned: onCloned) } label: {
                                 Label { Text("Clone", bundle: .module) } icon: { Image(systemName: "plus.square.on.square") }
                             }
                         }
+                        Menu {
+                            Button {
+                                Task { await store.bulkMove(ids: [cipherID], toFolderID: nil) }
+                            } label: {
+                                if cipher.folderID == nil {
+                                    Label { Text("No Folder", bundle: .module) } icon: { Image(systemName: "checkmark") }
+                                } else {
+                                    Text("No Folder", bundle: .module)
+                                }
+                            }
+                            ForEach(store.folders) { folder in
+                                Button {
+                                    Task { await store.bulkMove(ids: [cipherID], toFolderID: folder.id) }
+                                } label: {
+                                    if cipher.folderID == folder.id {
+                                        Label(folder.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(folder.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label { Text("Move to Folder", bundle: .module) } icon: { Image(systemName: "folder") }
+                        }
+                        Button { isImportingAttachment = true } label: {
+                            Label { Text("Add Attachment", bundle: .module) } icon: { Image(systemName: "paperclip") }
+                        }
                         Button { showItemInfoPopover = true } label: {
                             Label { Text("Item Info", bundle: .module) } icon: { Image(systemName: "info.circle") }
                         }
                         Button {
-                            Task {
-                                if cipher.archivedDate == nil { await store.archive(id: cipherID) }
-                                else { await store.unarchive(id: cipherID) }
-                            }
+                            Task { await store.archive(id: cipherID) }
                         } label: {
-                            Label { Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module) } icon: { Image(systemName: "archivebox") }
+                            Label { Text("Archive", bundle: .module) } icon: { Image(systemName: "archivebox") }
                         }
                         Divider()
                         if let item = store.item(for: cipherID) {
@@ -491,57 +1227,66 @@ public struct ItemDetailScreen: View {
                                 Label { Text("Move to Trash", bundle: .module) } icon: { Image(systemName: "trash") }
                             }
                         }
-                    } else {
-                        Button { Task { await store.restore(id: cipherID) } } label: {
-                            Label { Text("Restore", bundle: .module) } icon: { Image(systemName: "arrow.uturn.backward") }
-                        }
-                        if let item = store.item(for: cipherID) {
-                            Button(role: .destructive) { store.activeDialog = .permanentDelete(item) } label: {
-                                Label { Text("Delete Permanently", bundle: .module) } icon: { Image(systemName: "trash.slash") }
-                            }
-                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
-                } label: {
-                    Label { Text("More", bundle: .module) } icon: { Image(systemName: "ellipsis") }
-                }
-                .accessibilityIdentifier("item-detail-more-menu")
-                .popover(isPresented: $showItemInfoPopover) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Item Info", bundle: .module).font(VaultTokens.Typography.headline)
-                        if let created = cipher.creationDate {
-                            LabeledContent {
-                                Text(created, format: .dateTime).monospacedDigit()
-                            } label: {
-                                Text("Created", bundle: .module)
-                            }
-                            .font(VaultTokens.Typography.caption)
-                        }
-                        if let revised = cipher.revisionDate {
-                            LabeledContent {
-                                Text(revised, format: .dateTime).monospacedDigit()
-                            } label: {
-                                Text("Modified", bundle: .module)
-                            }
-                            .font(VaultTokens.Typography.caption)
-                        }
-                        if let id = cipher.id {
-                            LabeledContent("ID") {
-                                Text(id).textSelection(.enabled)
-                            }
-                            .font(VaultTokens.Typography.caption)
-                            .foregroundStyle(.secondary)
-                        }
+                    .accessibilityLabel(Text("More Actions", bundle: .module))
+                    .accessibilityIdentifier("item-detail-more-menu")
+                    .popover(isPresented: $showItemInfoPopover) {
+                        itemInfoPopoverContent(cipher: cipher)
                     }
-                    .padding(VaultTokens.Spacing.lg)
-                    .frame(minWidth: 260)
                 }
             }
+            #endif
         }
     }
 
+    /// Item Info popover: Name + Type, Folder, Modified, Created — NO raw UUID (`Mac-Vault.dc.html:474`).
+    private func itemInfoPopoverContent(cipher: PlaintextCipher) -> some View {
+        let folderName = cipher.folderID.flatMap { store.folderNamesByID[$0] } ?? String(localized: "No Folder", bundle: .module)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(cipher.name)
+                .font(VaultTokens.Typography.headline)
+            LabeledContent {
+                cipher.type.labelText
+            } label: {
+                Text("Type", bundle: .module).foregroundStyle(.secondary)
+            }
+            .font(VaultTokens.Typography.caption)
+            LabeledContent {
+                Text(folderName)
+            } label: {
+                Text("Folder", bundle: .module).foregroundStyle(.secondary)
+            }
+            .font(VaultTokens.Typography.caption)
+            if let revised = cipher.revisionDate {
+                LabeledContent {
+                    Text(revised, format: .dateTime.year().month().day()).monospacedDigit()
+                } label: {
+                    Text("Last Modified", bundle: .module).foregroundStyle(.secondary)
+                }
+                .font(VaultTokens.Typography.caption)
+            }
+            if let created = cipher.creationDate {
+                LabeledContent {
+                    Text(created, format: .dateTime.year().month().day()).monospacedDigit()
+                } label: {
+                    Text("Created", bundle: .module).foregroundStyle(.secondary)
+                }
+                .font(VaultTokens.Typography.caption)
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 240)
+    }
+
+    // MARK: - Actions
+
     private func beginEditingFlow() {
         if let cipher {
-            onEdit(cipher, verifiedRepromptPassword)
+            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                inlineEditor = ItemEditViewModel(store: store, existing: cipher, repromptPassword: verifiedRepromptPassword)
+            }
             return
         }
         store.runWithRepromptIfNeeded(
@@ -549,7 +1294,26 @@ public struct ItemDetailScreen: View {
             reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .module)
         ) { pw in
             await load(repromptPassword: pw)
-            if let loaded = cipher { onEdit(loaded, pw) }
+            if let loaded = cipher {
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                    inlineEditor = ItemEditViewModel(store: store, existing: loaded, repromptPassword: pw)
+                }
+            }
+        }
+    }
+
+    private func saveInlineEdit(_ editor: ItemEditViewModel) {
+        Task {
+            do {
+                _ = try await editor.save()
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                    inlineEditor = nil
+                }
+                await load(repromptPassword: verifiedRepromptPassword)
+                store.toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
+            } catch {
+                // Error is displayed inline inside `editor.errorMessage`.
+            }
         }
     }
 

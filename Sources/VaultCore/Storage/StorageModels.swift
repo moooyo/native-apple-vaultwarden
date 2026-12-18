@@ -55,6 +55,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var globalLockHotKeyEnabled: Bool
     public var showInMenuBar: Bool
     public var showUsernamesInList: Bool
+    public var showWebsiteIcons: Bool
 
     public init(
         autoLockPolicy: AutoLockPolicy = .minutes(15),
@@ -69,7 +70,8 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         autoCopyTOTPOnFill: Bool = true,
         globalLockHotKeyEnabled: Bool = false,
         showInMenuBar: Bool = true,
-        showUsernamesInList: Bool = true
+        showUsernamesInList: Bool = true,
+        showWebsiteIcons: Bool = true
     ) {
         self.autoLockPolicy = autoLockPolicy
         self.timeoutAction = timeoutAction
@@ -84,6 +86,40 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.globalLockHotKeyEnabled = globalLockHotKeyEnabled
         self.showInMenuBar = showInMenuBar
         self.showUsernamesInList = showUsernamesInList
+        self.showWebsiteIcons = showWebsiteIcons
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CorePolicySnapshot()
+        self.autoLockPolicy = try c.decodeIfPresent(AutoLockPolicy.self, forKey: .autoLockPolicy) ?? d.autoLockPolicy
+        self.timeoutAction = try c.decodeIfPresent(TimeoutAction.self, forKey: .timeoutAction) ?? d.timeoutAction
+        self.lockOnSleep = try c.decodeIfPresent(Bool.self, forKey: .lockOnSleep) ?? d.lockOnSleep
+        self.lockOnScreenLock = try c.decodeIfPresent(Bool.self, forKey: .lockOnScreenLock) ?? d.lockOnScreenLock
+        self.clipboardClearSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .clipboardClearSeconds) ?? d.clipboardClearSeconds)
+        self.appearanceMode = try c.decodeIfPresent(VaultAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
+        self.syncIntervalSeconds = max(30, try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds)
+        self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
+        self.sshApprovalPolicy = try c.decodeIfPresent(SSHApprovalPolicyPreference.self, forKey: .sshApprovalPolicy) ?? d.sshApprovalPolicy
+        self.autoCopyTOTPOnFill = try c.decodeIfPresent(Bool.self, forKey: .autoCopyTOTPOnFill) ?? d.autoCopyTOTPOnFill
+        self.globalLockHotKeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalLockHotKeyEnabled) ?? d.globalLockHotKeyEnabled
+        self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? d.showInMenuBar
+        self.showUsernamesInList = try c.decodeIfPresent(Bool.self, forKey: .showUsernamesInList) ?? d.showUsernamesInList
+        self.showWebsiteIcons = try c.decodeIfPresent(Bool.self, forKey: .showWebsiteIcons) ?? d.showWebsiteIcons
+    }
+}
+
+/// Non-secret record of a previously used Vaultwarden/Bitwarden server URL.
+public struct RecentServerRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { url }
+    public let url: String
+    public let host: String
+    public var lastUsedAt: Date
+
+    public init(url: String, host: String, lastUsedAt: Date = Date()) {
+        self.url = url
+        self.host = host
+        self.lastUsedAt = lastUsedAt
     }
 }
 
@@ -148,11 +184,18 @@ public struct EncryptedGeneratorHistoryItem: Identifiable, Codable, Sendable, Eq
     public let id: String
     public let encryptedValue: EncString
     public let createdAt: Date
+    public let mode: String?
 
-    public init(id: String = UUID().uuidString.lowercased(), encryptedValue: EncString, createdAt: Date = Date()) {
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        encryptedValue: EncString,
+        createdAt: Date = Date(),
+        mode: String? = nil
+    ) {
         self.id = id
         self.encryptedValue = encryptedValue
         self.createdAt = createdAt
+        self.mode = mode
     }
 }
 

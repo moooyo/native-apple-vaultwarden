@@ -56,6 +56,7 @@ extension VaultEngine {
                 let syncResult = try await database.saveVaultSync(
                     ciphers: personalCiphers,
                     folders: personalFolders,
+                    sends: response.sends,
                     equivalentDomains: equivalentDomains,
                     lastSyncDate: now,
                     lastRevisionDate: preSyncRevision,
@@ -64,7 +65,13 @@ extension VaultEngine {
                 )
                 try requireEpoch(expectedEpoch)
 
-                applyProjections(items: items, folders: personalFolders, userKey: userKey)
+                applyProjections(
+                    items: items,
+                    folders: personalFolders,
+                    sends: response.sends,
+                    serverBaseURL: account.serverURL,
+                    userKey: userKey
+                )
                 lastLoadedDBRevision = syncResult.mutationRevision
                 if let updatedAccount = syncResult.account {
                     unlockedAccount = updatedAccount

@@ -17,13 +17,13 @@ enum MacSidebarDestination: Hashable {
     case folder(String)
     case unfiled
     case generator
-    case sync
+    case send
     case archive
     case trash
 
     var isWorkspaceOnly: Bool {
         switch self {
-        case .codes, .generator, .sync: true
+        case .codes, .generator, .send: true
         default: false
         }
     }
@@ -35,11 +35,28 @@ enum MacSidebarDestination: Hashable {
         case .codes: "Codes"
         case .type(let cipherType): cipherType.pluralLocalizationKey
         case .folder: "Folder"
-        case .unfiled: "Unfiled"
+        case .unfiled: "No Folder"
         case .generator: "Generator"
-        case .sync: "Sync Status"
+        case .send: "Send"
         case .archive: "Archive"
         case .trash: "Trash"
+        }
+    }
+
+    var searchPromptKey: LocalizedStringKey {
+        switch self {
+        case .allItems: "Search All Items"
+        case .favorites: "Search Pinned"
+        case .type(.login): "Search Logins"
+        case .type(.card): "Search Cards"
+        case .type(.identity): "Search Identities"
+        case .type(.secureNote): "Search Secure Notes"
+        case .type(.sshKey): "Search SSH Keys"
+        case .folder: "Search Folder"
+        case .unfiled: "Search No Folder"
+        case .archive: "Search Archive"
+        case .trash: "Search Trash"
+        case .codes, .generator, .send: "Search"
         }
     }
 
@@ -59,7 +76,7 @@ enum MacSidebarDestination: Hashable {
             VaultQuery(scope: .archived, searchQuery: searchQuery, sortOrder: sortOrder)
         case .trash:
             VaultQuery(scope: .trashed, searchQuery: searchQuery, sortOrder: sortOrder)
-        case .codes, .generator, .sync:
+        case .codes, .generator, .send:
             VaultQuery(scope: .active, searchQuery: searchQuery, sortOrder: sortOrder)
         }
     }
@@ -87,6 +104,8 @@ final class MacAppState {
     var searchQuery: String = ""
     var isSearchPresented = false
     var editSheetToken: EditSheetToken?
+    var isImportSheetPresented = false
+    var isExportSheetPresented = false
     var infoCommandTrigger = 0
 
     var currentQuery: VaultQuery {
@@ -124,9 +143,13 @@ final class MacAppState {
                 engine: result.engine
             )
             await result.engine.setSSHAgentManager(sshServer)
-            await result.engine.restoreSSHAgentIfPersisted()
 
             let store = VaultStore(engine: result.engine)
+            await sshServer.setApprovalHandler { request in
+                await MacSSHApprovalCoordinator.shared.requestApproval(request, store: store)
+            }
+            await result.engine.restoreSSHAgentIfPersisted()
+
             let timeout = SessionTimeoutCoordinator(
                 store: store,
                 systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
@@ -193,6 +216,8 @@ final class MacAppState {
 
         editSheetToken?.viewModel.clear()
         editSheetToken = nil
+        isImportSheetPresented = false
+        isExportSheetPresented = false
         searchQuery = ""
         isSearchPresented = false
     }
@@ -290,7 +315,7 @@ final class MacAppState {
             isSensitive: true,
             showToast: showToast
         )
-        Task { _ = try? await engine.recordGeneratedPassword(generated) }
+        Task { _ = try? await engine.recordGeneratedPassword(generated, mode: "password") }
         return true
     }
 }

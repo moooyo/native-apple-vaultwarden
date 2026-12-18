@@ -3,26 +3,31 @@ import VaultBase
 import VaultCore
 import VaultUI
 
-// MARK: - Unlocked Workspace (4 Primary Tabs + iPad Adaptable Sidebar)
+// MARK: - Unlocked Workspace (4 Filled Primary Tabs + Detached Account Avatar Tab + iPad Adaptable Sidebar)
 
 enum IOSDestination: Hashable {
     case vault
     case codes
+    case send
     case generator
-    case search
+    case account
     case type(CipherType)
     case folder(String)
+    case unfiled
     case archived
     case trashed
 }
 
 struct IOSUnlockedWorkspace: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     let store: VaultStore
     let onActivity: () -> Void
 
     @State private var selectedTab: IOSDestination = .vault
-    @State private var isShowingSettings = false
     @State private var editSheetToken: EditSheetToken?
+
+    private static let sidebarCipherTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
     private func presentEdit(_ presentation: IOSEditPresentation) {
         editSheetToken?.viewModel.clear()
@@ -45,133 +50,25 @@ struct IOSUnlockedWorkspace: View {
             forcedTitleKey: forcedTitleKey,
             forcedVerbatimTitle: forcedVerbatimTitle,
             onPresentEdit: { presentEdit($0) },
-            onOpenSettings: { isShowingSettings = true },
             onActivity: onActivity
         )
     }
 
-    private func hiddenTabContent(scope: VaultScope) -> some View {
-        NavigationStack {
-            IOSHiddenItemsView(
-                store: store,
-                scope: scope,
-                onPresentEdit: { presentEdit($0) }
-            )
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    IOSSettingsGearButton { isShowingSettings = true }
-                }
-            }
-        }
+    private var isPadDevice: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            Tab(value: IOSDestination.vault) {
-                vaultTabContent()
-            } label: {
-                Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock") }
+        Group {
+            if isPadDevice {
+                tabViewContent
+                    .tabViewStyle(.sidebarAdaptable)
+                    .defaultAdaptableTabBarPlacement(.tabBar)
+            } else {
+                tabViewContent
+                    .tabBarMinimizeBehavior(.never)
             }
-
-            Tab(value: IOSDestination.codes) {
-                NavigationStack {
-                    CodesScreen(
-                        store: store,
-                        onAddCodeLogin: { presentEdit(.create(type: .login, folderID: nil)) }
-                    )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
-                    }
-                }
-            } label: {
-                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "number.square") }
-            }
-
-            Tab(value: IOSDestination.generator) {
-                NavigationStack {
-                    GeneratorScreen(store: store)
-                        .vaultToastHost(coordinator: store.toastCoordinator)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) { IOSSettingsGearButton { isShowingSettings = true } }
-                        }
-                }
-            } label: {
-                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "key") }
-            }
-
-            Tab(value: IOSDestination.search, role: .search) {
-                IOSSearchTab(
-                    store: store,
-                    onPresentEdit: { presentEdit($0) },
-                    onOpenSettings: { isShowingSettings = true },
-                    onActivity: onActivity
-                )
-            }
-
-            TabSection {
-                ForEach(CipherType.allCases, id: \.self) { cipherType in
-                    Tab(value: IOSDestination.type(cipherType)) {
-                        vaultTabContent(
-                            scopedQuery: VaultQuery(scope: .active, type: cipherType),
-                            forcedTitleKey: cipherType.pluralLocalizationKey
-                        )
-                    } label: {
-                        Label { cipherType.pluralLabelText } icon: { Image(systemName: cipherType.symbolName) }
-                    }
-                    .badge(store.activeCount(for: cipherType))
-                    .tabPlacement(.sidebarOnly)
-                }
-            } header: {
-                Text("Types", bundle: .vaultUI)
-            }
-            .defaultVisibility(.hidden, for: .tabBar)
-
-            TabSection {
-                ForEach(store.folders) { folder in
-                    Tab(folder.name, systemImage: "folder", value: IOSDestination.folder(folder.id)) {
-                        vaultTabContent(
-                            scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
-                            forcedVerbatimTitle: folder.name
-                        )
-                    }
-                    .badge(folder.itemCount)
-                    .tabPlacement(.sidebarOnly)
-                }
-            } header: {
-                Text("Folders", bundle: .vaultUI)
-            }
-            .sectionActions {
-                Button { store.beginCreateFolder() } label: {
-                    Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
-                }
-            }
-            .defaultVisibility(.hidden, for: .tabBar)
-
-            TabSection {
-                Tab(value: IOSDestination.archived) {
-                    hiddenTabContent(scope: .archived)
-                } label: {
-                    Label { Text("Archived", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
-                }
-                .badge(store.archivedCount)
-                .tabPlacement(.sidebarOnly)
-
-                Tab(value: IOSDestination.trashed) {
-                    hiddenTabContent(scope: .trashed)
-                } label: {
-                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
-                }
-                .badge(store.trashedCount)
-                .tabPlacement(.sidebarOnly)
-            } header: {
-                Text("Hidden Items", bundle: .vaultUI)
-            }
-            .defaultVisibility(.hidden, for: .tabBar)
         }
-        .tabViewStyle(.sidebarAdaptable)
-        .defaultAdaptableTabBarPlacement(.sidebar)
-        .tabBarMinimizeBehavior(.onScrollDown)
         .onChange(of: selectedTab) { _, _ in
             onActivity()
         }
@@ -181,30 +78,163 @@ struct IOSUnlockedWorkspace: View {
             }
         }
         .vaultItemEditSheet(token: $editSheetToken, store: store)
-        .workspaceAlertsAndReprompt(store: store, isActive: !isShowingSettings)
-        .sheet(isPresented: $isShowingSettings) { settingsSheet }
+        .workspaceAlertsAndReprompt(store: store, isActive: true)
     }
 
-    private var settingsSheet: some View {
-        NavigationStack {
-            SettingsScreen(
-                store: store,
-                onLockVault: {
-                    isShowingSettings = false
-                    Task { await store.lock() }
+    private var tabViewContent: some View {
+        TabView(selection: $selectedTab) {
+            // 1. Vault (no tab-bar notification badge per HANDOFF §8 & Main.dc.html)
+            Tab(value: IOSDestination.vault) {
+                vaultTabContent()
+            } label: {
+                Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield.fill") }
+            }
+
+            // 2. Verification Codes
+            Tab(value: IOSDestination.codes) {
+                NavigationStack {
+                    CodesScreen(
+                        store: store,
+                        onAddCodeLogin: { presentEdit(.create(type: .login, folderID: nil)) },
+                        onOpenLoginItem: { cipherID in
+                            store.selectedCipherID = cipherID
+                            selectedTab = .vault
+                        }
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
-            )
-            .workspaceAlertsAndReprompt(store: store, isActive: isShowingSettings)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .close) { isShowingSettings = false } label: {
-                        Text("Close", bundle: .vaultUI)
+            } label: {
+                Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "clock.fill") }
+            }
+
+            // 3. Send
+            Tab(value: IOSDestination.send) {
+                if horizontalSizeClass == .regular {
+                    SendScreen(store: store)
+                        .vaultToastHost(coordinator: store.toastCoordinator)
+                } else {
+                    NavigationStack {
+                        SendScreen(store: store)
+                            .vaultToastHost(coordinator: store.toastCoordinator)
                     }
-                    .accessibilityIdentifier("settings-done-button")
                 }
+            } label: {
+                Label { Text("Send", bundle: .vaultUI) } icon: { Image(systemName: "paperplane.fill") }
+            }
+
+            // 4. Generator
+            Tab(value: IOSDestination.generator) {
+                NavigationStack {
+                    GeneratorScreen(store: store)
+                        .vaultToastHost(coordinator: store.toastCoordinator)
+                }
+            } label: {
+                Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "sparkles") }
+            }
+
+            // Detached trailing circular glass slot: icon-only circular Account Avatar -> Settings (`HANDOFF §8`)
+            Tab(value: IOSDestination.account, role: .search) {
+                NavigationStack {
+                    SettingsScreen(
+                        store: store,
+                        onLock: { Task { await store.lock() } },
+                        onSignOut: { Task { await store.signOut() } }
+                    )
+                    .vaultToastHost(coordinator: store.toastCoordinator)
+                }
+            } label: {
+                Image(
+                    uiImage: AccountInitialsAvatar.renderTabImage(
+                        email: store.activeAccount?.email ?? "OV",
+                        name: store.activeAccount?.name,
+                        size: 30,
+                        isSelected: selectedTab == .account
+                    )
+                )
+                .renderingMode(.original)
+                .accessibilityLabel(Text("Account & Settings", bundle: .vaultUI))
+            }
+
+            // iPad Sidebar-Only Sections (strictly gated to regular horizontal size class so iPhone NEVER overflows into More,
+            // and marked `.tabPlacement(.sidebarOnly)` so Types/Folders/Hidden Items NEVER leak into the iPad top tab bar!)
+            if horizontalSizeClass == .regular {
+                TabSection {
+                    ForEach(Self.sidebarCipherTypes, id: \.self) { cipherType in
+                        Tab(value: IOSDestination.type(cipherType)) {
+                            vaultTabContent(
+                                scopedQuery: VaultQuery(scope: .active, type: cipherType),
+                                forcedTitleKey: cipherType.localizationKey
+                            )
+                        } label: {
+                            Label { cipherType.labelText } icon: { Image(systemName: cipherType.symbolName) }
+                        }
+                        .badge(store.activeCount(for: cipherType))
+                        .tabPlacement(.sidebarOnly)
+                    }
+                } header: {
+                    Text("Types", bundle: .vaultUI)
+                }
+                .tabPlacement(.sidebarOnly)
+
+                TabSection {
+                    ForEach(store.folders) { folder in
+                        Tab(folder.name, systemImage: "folder", value: IOSDestination.folder(folder.id)) {
+                            vaultTabContent(
+                                scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
+                                forcedVerbatimTitle: folder.name
+                            )
+                        }
+                        .badge(folder.itemCount)
+                        .tabPlacement(.sidebarOnly)
+                    }
+
+                    Tab(value: IOSDestination.unfiled) {
+                        vaultTabContent(
+                            scopedQuery: VaultQuery(scope: .active, folder: .unfiled),
+                            forcedTitleKey: "No Folder"
+                        )
+                    } label: {
+                        Label { Text("No Folder", bundle: .vaultUI) } icon: { Image(systemName: "tray") }
+                    }
+                    .badge(store.unfiledCount)
+                    .tabPlacement(.sidebarOnly)
+                } header: {
+                    Text("Folders", bundle: .vaultUI)
+                }
+                .sectionActions {
+                    Button { store.beginCreateFolder() } label: {
+                        Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                    }
+                }
+                .tabPlacement(.sidebarOnly)
+
+                TabSection {
+                    Tab(value: IOSDestination.archived) {
+                        vaultTabContent(
+                            scopedQuery: VaultQuery(scope: .archived),
+                            forcedTitleKey: "Archive"
+                        )
+                    } label: {
+                        Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                    }
+                    .badge(store.archivedCount)
+                    .tabPlacement(.sidebarOnly)
+
+                    Tab(value: IOSDestination.trashed) {
+                        vaultTabContent(
+                            scopedQuery: VaultQuery(scope: .trashed),
+                            forcedTitleKey: "Trash"
+                        )
+                    } label: {
+                        Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                    }
+                    .badge(store.trashedCount)
+                    .tabPlacement(.sidebarOnly)
+                } header: {
+                    Text("Hidden Items", bundle: .vaultUI)
+                }
+                .tabPlacement(.sidebarOnly)
             }
         }
-        .presentationSizing(.form)
     }
 }

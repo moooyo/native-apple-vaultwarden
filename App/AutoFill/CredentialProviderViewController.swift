@@ -200,12 +200,37 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pickerModel.canUnlock = true
         pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
         pickerModel.onUnlock = { [weak self] in self?.unlockPicker() }
-        pickerModel.onSearch = { [weak self] query in self?.handleSearch(query: query) }
+        pickerModel.onUnlockWithPassword = { [weak self] pw in self?.unlockPickerWithPassword(pw) }
+        pickerModel.onSearch = { [weak self] query, searchAll in self?.handleSearch(query: query, searchAll: searchAll) }
         pickerModel.onSelect = { [weak self] candidate in self?.handleSelection(candidate) }
         embedRootView(AutoFillPickerView(model: pickerModel))
         #if os(macOS)
         unlockPicker()
         #endif
+    }
+
+    private func unlockPickerWithPassword(_ password: String) {
+        pickerModel.statusKind = .loading
+        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
+        pickerModel.canUnlock = false
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try self.ensureEngine()
+                _ = try await engine.unlockWithPassword(password)
+                guard !Task.isCancelled else { return }
+                self.handleSearch(
+                    query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines),
+                    searchAll: self.pickerModel.isSearchingAll
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.pickerModel.candidates = []
+                self.pickerModel.statusKind = .error
+                self.pickerModel.statusMessage = error.localizedDescription
+                self.pickerModel.canUnlock = true
+            }
+        }
     }
 
     private func unlockPicker() {
@@ -217,7 +242,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 _ = try await self.unlockEngine(reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI))
                 guard !Task.isCancelled else { return }
-                self.handleSearch(query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+                self.handleSearch(
+                    query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines),
+                    searchAll: self.pickerModel.isSearchingAll
+                )
             } catch {
                 guard !Task.isCancelled else { return }
                 self.pickerModel.candidates = []
@@ -228,13 +256,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    private func handleSearch(query: String) {
+    private func handleSearch(query: String, searchAll: Bool) {
         searchTask?.cancel()
         searchTask = Task { [weak self] in
             guard let self, let engine = self.engine, await engine.isUnlocked else { return }
             do {
                 let results: [CredentialCandidate]
-                if query.isEmpty {
+                if !searchAll && query.isEmpty {
                     results = try await engine.candidates(forDomains: self.activeDomains, kind: self.pickerModel.kind)
                 } else {
                     results = try await engine.searchCandidates(
@@ -411,30 +439,30 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     // MARK: - Engine & View Embedding Helpers
 
+    private func ensureEngine() throws -> VaultEngine {
+        if let existing = engine { return existing }
+        #if os(iOS)
+        let devType = DeviceMetadata.DeviceType.iOS
+        #else
+        let devType = DeviceMetadata.DeviceType.macOSDesktop
+        #endif
+        let bootstrapped = try HostContainerBootstrap.bootstrap(
+            device: DeviceMetadata(
+                type: devType,
+                identifier: OpenVaultConstants.persistentDeviceIdentifier(),
+                name: "OpenVault AutoFill"
+            ),
+            mode: .autoFill,
+            appGroupID: OpenVaultConstants.configuredAppGroupID,
+            failWhenConfiguredAppGroupUnavailable: true
+        )
+        engine = bootstrapped.engine
+        return bootstrapped.engine
+    }
+
     private func unlockEngine(reason: String) async throws -> VaultEngine {
         if let engine, await engine.isUnlocked { return engine }
-        let activeEngine: VaultEngine
-        if let existing = engine {
-            activeEngine = existing
-        } else {
-            #if os(iOS)
-            let devType = DeviceMetadata.DeviceType.iOS
-            #else
-            let devType = DeviceMetadata.DeviceType.macOSDesktop
-            #endif
-            let bootstrapped = try HostContainerBootstrap.bootstrap(
-                device: DeviceMetadata(
-                    type: devType,
-                    identifier: OpenVaultConstants.persistentDeviceIdentifier(),
-                    name: "OpenVault AutoFill"
-                ),
-                mode: .autoFill,
-                appGroupID: OpenVaultConstants.configuredAppGroupID,
-                failWhenConfiguredAppGroupUnavailable: true
-            )
-            activeEngine = bootstrapped.engine
-            engine = activeEngine
-        }
+        let activeEngine = try ensureEngine()
         _ = try await activeEngine.unlockWithBiometrics(reason: reason, fallbackTitle: nil)
         return activeEngine
     }

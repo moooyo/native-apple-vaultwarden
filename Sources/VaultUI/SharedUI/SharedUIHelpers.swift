@@ -7,16 +7,18 @@ import VaultCore
 // MARK: - Biometry Display Helper
 
 /// Detects the active device biometry type so iPads with Touch ID and Macs never display Face ID copy.
-struct VaultBiometryDisplay {
+public struct VaultBiometryDisplay {
     private let type: LABiometryType
 
-    init() {
+    public static var current: VaultBiometryDisplay { VaultBiometryDisplay() }
+
+    public init() {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         type = context.biometryType
     }
 
-    var symbolName: String {
+    public var symbolName: String {
         switch type {
         case .faceID: "faceid"
         case .touchID: "touchid"
@@ -24,7 +26,7 @@ struct VaultBiometryDisplay {
         }
     }
 
-    var unlockTitle: Text {
+    public var unlockTitle: Text {
         switch type {
         case .faceID: Text("Unlock with Face ID", bundle: .module)
         case .touchID: Text("Unlock with Touch ID", bundle: .module)
@@ -70,19 +72,89 @@ func parseCustomHeadersText(_ text: String) throws -> [String: String] {
 
 public extension VaultItemIndex {
     func hiddenSubtitle(folderNamesByID: [String: String]) -> String {
-        var parts: [String] = []
+        let dateFormatter = Date.FormatStyle().month(.abbreviated).day()
+        let folderName = folderID.flatMap { folderNamesByID[$0] }.flatMap { $0.isEmpty ? nil : $0 }
+
+        #if os(macOS)
         if isTrashed {
-            parts.append(String(localized: "Trash", bundle: .module))
+            let dateStr = (deletedDate ?? revisionDate).formatted(dateFormatter)
+            return String(localized: "\(dateStr) moved to Trash", bundle: .module)
         } else if isArchived {
-            parts.append(String(localized: "Archive", bundle: .module))
+            let dateStr = (archivedDate ?? revisionDate).formatted(dateFormatter)
+            return String(localized: "\(dateStr) archived", bundle: .module)
         }
-        if let folderID, let folderName = folderNamesByID[folderID], !folderName.isEmpty {
-            parts.append(folderName)
+        #else
+        if isTrashed {
+            let dateStr = (deletedDate ?? revisionDate).formatted(dateFormatter)
+            let deletedPart = String(localized: "Deleted \(dateStr)", bundle: .module)
+            if let folderName {
+                return "\(deletedPart) · " + String(localized: "Was in \"\(folderName)\"", bundle: .module)
+            }
+            return deletedPart
+        } else if isArchived {
+            let dateStr = (archivedDate ?? revisionDate).formatted(dateFormatter)
+            let archivedPart = String(localized: "Archived \(dateStr)", bundle: .module)
+            if let folderName {
+                return "\(archivedPart) · " + String(localized: "Was in \"\(folderName)\"", bundle: .module)
+            }
+            return archivedPart
         }
-        if let subtitle, !subtitle.isEmpty {
-            parts.append(subtitle)
-        }
+        #endif
+
+        var parts: [String] = []
+        if let folderName { parts.append(folderName) }
+        if let subtitle, !subtitle.isEmpty { parts.append(subtitle) }
         return parts.joined(separator: " · ")
+    }
+
+    /// Resolves the brand monogram tile for an item, honoring the "Show Website Icons" preference.
+    @MainActor
+    func tileBadge(size: CGFloat, showWebsiteIcons: Bool = true) -> ItemTileBadge {
+        let lower = name.lowercased()
+        let isWifi = lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi")
+        if isWifi {
+            return ItemTileBadge(
+                symbolName: "wifi",
+                monogram: nil,
+                accentColor: .cyan,
+                size: size,
+                preferSymbol: true
+            )
+        }
+        if !showWebsiteIcons {
+            return ItemTileBadge(
+                symbolName: type.symbolName,
+                monogram: nil,
+                accentColor: type.accentColor,
+                size: size,
+                preferSymbol: true
+            )
+        }
+        let tileColor: Color = switch type {
+        case .login:
+            ItemTileBadge.deterministicBrandColor(for: name, fallback: type.accentColor)
+        case .card:
+            .green
+        case .identity:
+            .purple
+        case .secureNote:
+            .orange
+        case .sshKey:
+            .teal
+        }
+        let glyph: String? = switch type {
+        case .sshKey: nil
+        default: name
+        }
+        let fgOverride: Color? = lower.contains("netflix") ? Color(red: 1.0, green: 0.30, blue: 0.33) : nil
+        return ItemTileBadge(
+            symbolName: type.symbolName,
+            monogram: glyph,
+            accentColor: tileColor,
+            foregroundColor: fgOverride,
+            size: size,
+            preferSymbol: type == .sshKey
+        )
     }
 }
 
@@ -237,6 +309,14 @@ extension AutoLockPolicy {
         .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
     ]
 
+    static let iosPresets: [AutoLockPolicy] = [
+        .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(60), .never,
+    ]
+
+    static let macPresets: [AutoLockPolicy] = [
+        .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(60), .onSleep,
+    ]
+
     var labelText: Text {
         switch self {
         case .immediately: Text("Immediately", bundle: .module)
@@ -255,8 +335,18 @@ extension AutoLockPolicy {
 extension KdfParameters {
     var displayName: String {
         switch self {
-        case .pbkdf2: return "PBKDF2-SHA256"
+        case .pbkdf2: return "PBKDF2"
         case .argon2id: return "Argon2id"
+        }
+    }
+
+    var detailedDisplayName: String {
+        switch self {
+        case .pbkdf2(let iterations):
+            let formatted = iterations.formatted(.number)
+            return String(localized: "PBKDF2 · \(formatted) iterations", bundle: .module)
+        case .argon2id(let iterations, let memoryMiB, _):
+            return String(localized: "Argon2id · \(iterations) iterations · \(memoryMiB) MiB", bundle: .module)
         }
     }
 }
@@ -387,49 +477,190 @@ extension EnvironmentValues {
 // MARK: - Unified CopyableFieldRow
 
 /// Tap-to-copy row displaying a labeled value, optional secret reveal, and 1.6s `InlineCopyBadge`.
+/// On macOS, uses a horizontal `label (88pt) | value` layout with in-place hover reveal (no eye button)
+/// and a 0.45s Large Type popover for long secrets.
 struct CopyableFieldRow: View {
     @Environment(\.vaultDetailResetToken) private var detailResetToken
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCopied = false
     @State private var copyTrigger = 0
     @State private var isHovering = false
+    @State private var showLargeTypePopover = false
+    @State private var hoverPopoverTask: Task<Void, Never>?
 
     let label: Text
     let value: String
     var isSecret: Bool = false
     var isRevealed: Bool = true
     var monospaced: Bool = false
+    var maskedDisplayOverride: String? = nil
+    var disableMacHoverReveal: Bool = false
     var onCopy: () -> Void = {}
     var onToggleReveal: (() -> Void)? = nil
     var onBeginHoverReveal: (() -> Void)? = nil
     var onEndHoverReveal: (() -> Void)? = nil
 
-    private var revealTargetDimension: CGFloat {
-        #if os(macOS)
-        28
-        #else
-        VaultTokens.Spacing.minTouchTarget
-        #endif
+    private var singleLineSecret: String {
+        value.replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private var isLongSecret: Bool {
+        isSecret && !disableMacHoverReveal && singleLineSecret.count > 26
     }
 
     var body: some View {
-        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
+        #if os(macOS)
+        macRowBody
+        #else
+        iosRowBody
+        #endif
+    }
+
+    #if os(macOS)
+    private var macRowBody: some View {
+        let effectiveRevealed = isSecret ? (!disableMacHoverReveal && (isHovering || isRevealed)) : true
+        return Button(action: triggerCopy) {
+            HStack(alignment: .center, spacing: 12) {
+                label
+                    .font(VaultTokens.Typography.macBody)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+                    .lineLimit(1)
+
+                Group {
+                    if isSecret {
+                        if effectiveRevealed {
+                            ColoredSecretText(
+                                singleLineSecret,
+                                font: VaultTokens.Typography.macMonospacedSecret,
+                                isRevealed: true,
+                                lineLimit: 1
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .mask {
+                                if isLongSecret {
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .black, location: 0),
+                                            .init(color: .black, location: 0.82),
+                                            .init(color: .clear, location: 1.0),
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                } else {
+                                    Rectangle()
+                                }
+                            }
+                        } else if let maskedDisplayOverride {
+                            Text(maskedDisplayOverride)
+                                .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text("••••••••••••••")
+                                .font(VaultTokens.Typography.macMonospacedSecret)
+                                .tracking(1.5)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        Text(value)
+                            .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : .system(size: 14))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.16), value: effectiveRevealed)
+
+                if isCopied {
+                    InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+                } else if isHovering {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                        Text("Copy", bundle: .module)
+                            .font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(.horizontal, 16)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(isHovering ? Color.primary.opacity(0.045) : Color.clear)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) { isHovering = hovering }
+            if hovering {
+                onBeginHoverReveal?()
+                if isLongSecret {
+                    hoverPopoverTask?.cancel()
+                    hoverPopoverTask = Task {
+                        try? await Task.sleep(for: .milliseconds(450))
+                        guard !Task.isCancelled else { return }
+                        showLargeTypePopover = true
+                    }
+                }
+            } else {
+                hoverPopoverTask?.cancel()
+                hoverPopoverTask = nil
+                showLargeTypePopover = false
+                onEndHoverReveal?()
+            }
+        }
+        .popover(isPresented: $showLargeTypePopover, arrowEdge: .bottom) {
+            LargeTypeSecretPopoverView(secret: singleLineSecret)
+        }
+        .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+        .onChange(of: detailResetToken) { _, _ in
+            isCopied = false
+            showLargeTypePopover = false
+            hoverPopoverTask?.cancel()
+        }
+        .onChange(of: value) { _, _ in
+            isCopied = false
+            showLargeTypePopover = false
+        }
+        .onDisappear {
+            hoverPopoverTask?.cancel()
+            hoverPopoverTask = nil
+        }
+    }
+    #endif
+
+    private var iosRowBody: some View {
         HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
             Button(action: triggerCopy) {
                 VStack(alignment: .leading, spacing: 2) {
                     label
-                        .font(VaultTokens.Typography.caption)
+                        .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
                     if isSecret {
-                        ColoredSecretText(
-                            value.replacingOccurrences(of: "\n", with: " "),
-                            font: VaultTokens.Typography.monospacedSecret,
-                            isRevealed: isRevealed,
-                            lineLimit: 1
-                        )
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .environment(\.layoutDirection, .leftToRight)
+                        if !isRevealed, let maskedDisplayOverride {
+                            Text(maskedDisplayOverride)
+                                .font(VaultTokens.Typography.monospacedSecret)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ColoredSecretText(
+                                singleLineSecret,
+                                font: VaultTokens.Typography.monospacedSecret,
+                                isRevealed: isRevealed,
+                                lineLimit: 1
+                            )
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .environment(\.layoutDirection, .leftToRight)
+                        }
                     } else {
                         Text(value)
                             .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
@@ -437,40 +668,29 @@ struct CopyableFieldRow: View {
                             .lineLimit(2)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .combine)
             }
             .buttonStyle(.plain)
             .accessibilityHint(Text("Copies to clipboard", bundle: .module))
 
+            InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+
             if isSecret, let onToggleReveal {
                 Button(action: onToggleReveal) {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: revealTargetDimension, minHeight: revealTargetDimension)
+                        .foregroundStyle(Color.secondary)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .accessibilityLabel(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
-                #if os(macOS)
-                .help(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
-                #endif
             }
-
-            InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
         }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 8)
-        .background(isHovering ? VaultTokens.Colors.subtleFill : Color.clear, in: shape)
-        #if os(macOS)
-        .onHover { hovering in
-            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
-                isHovering = hovering
-            }
-            if hovering { onBeginHoverReveal?() } else { onEndHoverReveal?() }
-        }
-        #endif
+        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 64)
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .onChange(of: detailResetToken) { _, _ in isCopied = false }
         .onChange(of: value) { _, _ in isCopied = false }
@@ -482,3 +702,55 @@ struct CopyableFieldRow: View {
         isCopied = true
     }
 }
+
+#if os(macOS)
+/// Large Type secret popover displaying characters in groups of 4 with 1-based position indices.
+struct LargeTypeSecretPopoverView: View {
+    let secret: String
+
+    private var groups: [[(index: Int, char: Character)]] {
+        let indexed = Array(secret.enumerated()).map { (index: $0.offset + 1, char: $0.element) }
+        var result: [[(index: Int, char: Character)]] = []
+        var i = 0
+        while i < indexed.count {
+            result.append(Array(indexed[i..<min(i + 4, indexed.count)]))
+            i += 4
+        }
+        return result
+    }
+
+    var body: some View {
+        let cols = [GridItem(.adaptive(minimum: 94), spacing: 12, alignment: .leading)]
+        LazyVGrid(columns: cols, alignment: .leading, spacing: 10) {
+            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                HStack(spacing: 2) {
+                    ForEach(group, id: \.index) { cell in
+                        VStack(spacing: 0) {
+                            Text(String(cell.char))
+                                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(color(for: cell.char))
+                            Text("\(cell.index)")
+                                .font(.system(size: 10))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(width: 22)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(minWidth: 260, maxWidth: 440)
+        .privacySensitive()
+    }
+
+    private func color(for ch: Character) -> Color {
+        switch ColoredSecretText.classify(ch) {
+        case .digit: VaultTokens.Colors.secretDigit
+        case .symbol: VaultTokens.Colors.secretSymbol
+        case .letter: VaultTokens.Colors.secretLetter
+        }
+    }
+}
+#endif

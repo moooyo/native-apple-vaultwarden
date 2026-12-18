@@ -5,7 +5,7 @@ import AppKit
 import UIKit
 #endif
 
-/// Central design tokens for OpenVault surfaces across iOS and macOS.
+/// Central design tokens for OpenVault surfaces across iOS, iPadOS, and macOS.
 public enum VaultTokens: Sendable {
     /// Layout spacing scale aligned with Apple HIG and OpenVault platform rhythm.
     public enum Spacing: Sendable {
@@ -21,46 +21,74 @@ public enum VaultTokens: Sendable {
         public static let lg: CGFloat = 16
         /// 24 pt — section separation.
         public static let xl: CGFloat = 24
+        /// 28 pt — iPad two-column spacing and wide margins.
+        public static let xxl: CGFloat = 28
 
         /// Minimum interactive hit target dimension (44 pt).
         public static let minTouchTarget: CGFloat = 44
     }
 
-    /// Minimum concentric corner radius for content cards: 10 pt on macOS, 14 pt on iOS/iPadOS.
-    /// Allows `ConcentricRectangle` to adapt naturally inside sheets, popovers, and split columns.
+    /// Corner radius for grouped content cards: 10 pt on macOS, 26 pt on iOS/iPadOS.
     public static var cardCornerRadius: CGFloat {
         #if os(macOS)
         10
         #else
-        14
+        26
         #endif
     }
 
-    /// Rounded-square item tile corner radius (10 pt).
-    public static let tileCornerRadius: CGFloat = 10
+    /// Corner radius for macOS detail cards (12 pt) and iOS/iPadOS detail cards (26 pt).
+    public static var detailCardCornerRadius: CGFloat {
+        #if os(macOS)
+        12
+        #else
+        26
+        #endif
+    }
+
+    /// iPad verification code grid card corner radius (22 pt).
+    public static let padCodeCardCornerRadius: CGFloat = 22
+
+    /// Rounded-square item tile corner radius fraction (28% per design spec).
+    public static let tileCornerFraction: CGFloat = 0.28
 
     /// Compact badge, field, and nested control corner radius (8 pt).
     public static let compactRadius: CGFloat = 8
 
-    /// Semantic OS 26 typography roles scaling automatically with Dynamic Type across macOS, iOS, and iPadOS.
+    /// Semantic typography roles aligned with iOS 27 / iPadOS 27 Dynamic Type and macOS 27 scale.
     public enum Typography: Sendable {
         public static let largeTitle: Font = .largeTitle.weight(.bold)
         public static let title: Font = .title2.weight(.bold)
         public static let headline: Font = .headline
         public static let body: Font = .body
+        public static let callout: Font = .callout
         public static let subheadline: Font = .subheadline
         public static let footnote: Font = .footnote
         public static let caption: Font = .caption
+        public static let caption2: Font = .caption2
+
+        // macOS-specific scale (13pt body/sidebar, 11pt section header/footnote, 15pt window title, 22-26pt detail)
+        public static let macWindowTitle: Font = .system(size: 15, weight: .semibold)
+        public static let macDetailTitle: Font = .system(size: 22, weight: .bold)
+        public static let macCodesDetailTitle: Font = .system(size: 26, weight: .bold)
+        public static let macBody: Font = .system(size: 13, weight: .regular)
+        public static let macBodySemibold: Font = .system(size: 13, weight: .semibold)
+        public static let macSidebar: Font = .system(size: 13, weight: .regular)
+        public static let macSubheadline: Font = .system(size: 12, weight: .regular)
+        public static let macSectionHeader: Font = .system(size: 11, weight: .semibold)
+        public static let macFootnote: Font = .system(size: 11, weight: .regular)
+
         public static let monospacedCode: Font = .system(.title3, design: .monospaced).weight(.semibold)
         public static let monospacedSecret: Font = .system(.body, design: .monospaced)
+        public static let macMonospacedSecret: Font = .system(size: 14, weight: .regular, design: .monospaced)
     }
 
-    /// Semantic status, secret syntax, and adaptive surface colors.
+    /// Semantic status, secret syntax, and adaptive system colors (zero custom AccentColor).
     public enum Colors: Sendable {
-        // MARK: Semantic status
-        public static let weak: Color = .red
+        // MARK: Semantic status (Weak/Fair = system orange, Good/Strong = system green)
+        public static let weak: Color = .orange
         public static let fair: Color = .orange
-        public static let good: Color = .blue
+        public static let good: Color = .green
         public static let strong: Color = .green
         public static let expiring: Color = .orange
         /// Fixed system orange for Pinned stars and Pinned sidebar item.
@@ -70,6 +98,11 @@ public enum VaultTokens: Sendable {
         public static let secretLetter: Color = .primary
         public static let secretDigit: Color = .indigo
         public static let secretSymbol: Color = .pink
+
+        /// Foreground on accent / colored solid fills: switches to black in Dark + Increased Contrast (9.76:1).
+        public static func onFill(colorScheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {
+            (colorScheme == .dark && contrast == .increased) ? .black : .white
+        }
 
         // MARK: Adaptive surfaces (semantic system materials & colors)
         public static var cardBackground: Color {
@@ -95,6 +128,28 @@ public enum VaultTokens: Sendable {
             Color(uiColor: .tertiarySystemFill)
             #endif
         }
+
+        public static var secondaryFill: Color {
+            #if os(macOS)
+            Color(nsColor: .quaternarySystemFill)
+            #else
+            Color(uiColor: .secondarySystemFill)
+            #endif
+        }
+
+        public static var systemGray: Color {
+            #if os(macOS)
+            Color(nsColor: .systemGray)
+            #else
+            Color(uiColor: .systemGray)
+            #endif
+        }
+
+        #if os(macOS)
+        public static var macSelectedContentBackground: Color {
+            Color(nsColor: .selectedContentBackgroundColor)
+        }
+        #endif
 
         public static var separator: Color {
             #if os(macOS)

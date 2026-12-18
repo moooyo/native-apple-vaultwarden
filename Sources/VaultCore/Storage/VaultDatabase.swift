@@ -16,6 +16,8 @@ public actor VaultDatabase {
         static let policy = "policy"
         static let localState = "local_state"
         static let localMutationRevision = "local_rev"
+        static let sends = "sends"
+        static let recentServers = "recent_servers"
     }
 
     public nonisolated let databaseURL: URL
@@ -184,8 +186,101 @@ public actor VaultDatabase {
             try queue.write { db in
                 try KVRecord.deleteOne(db, key: KVKey.account)
                 try KVRecord.deleteOne(db, key: KVKey.localState)
+                try KVRecord.deleteOne(db, key: KVKey.sends)
                 try CipherRecord.deleteAll(db)
                 try FolderRecord.deleteAll(db)
+                try self.bumpMutationRevision(db)
+            }
+        }
+    }
+
+    // MARK: - Recent Servers (Persisted Across Sign-Out)
+
+    public func recentServers() throws -> [RecentServerRecord] {
+        let queue = try openQueue()
+        return try mapError {
+            try queue.read { db in
+                (try? self.readKV([RecentServerRecord].self, key: KVKey.recentServers, db: db)) ?? []
+            }
+        }
+    }
+
+    @discardableResult
+    public func recordRecentServer(url rawURL: String, now: Date = Date()) throws -> [RecentServerRecord] {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return try recentServers() }
+        let normalizedURL = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        let host: String = {
+            if let comps = URLComponents(string: normalizedURL), let h = comps.host, !h.isEmpty {
+                if let port = comps.port { return "\(h):\(port)" }
+                return h
+            }
+            return trimmed
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+        }()
+        let queue = try openQueue()
+        return try mapError {
+            try queue.write { db in
+                var list = (try? self.readKV([RecentServerRecord].self, key: KVKey.recentServers, db: db)) ?? []
+                list.removeAll { $0.url.caseInsensitiveCompare(normalizedURL) == .orderedSame || $0.host.caseInsensitiveCompare(host) == .orderedSame }
+                list.insert(RecentServerRecord(url: normalizedURL, host: host, lastUsedAt: now), at: 0)
+                if list.count > 8 { list = Array(list.prefix(8)) }
+                try self.writeKV(list, key: KVKey.recentServers, db: db)
+                return list
+            }
+        }
+    }
+
+    // MARK: - Encrypted Sends (Stored in `kv` as E2EE `SendResponse` array)
+
+    public func allSends() throws -> [SendResponse] {
+        let queue = try openQueue()
+        return try mapError {
+            try queue.read { db in
+                guard let rec = try KVRecord.fetchOne(db, key: KVKey.sends) else { return [] }
+                return (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+            }
+        }
+    }
+
+    public func saveSends(_ sends: [SendResponse]) throws {
+        let data = try BitwardenJSON.encoder().encode(sends)
+        let queue = try openQueue()
+        try mapError {
+            try queue.write { db in
+                try KVRecord(key: KVKey.sends, value: data).save(db)
+                try self.bumpMutationRevision(db)
+            }
+        }
+    }
+
+    public func upsertSend(_ send: SendResponse) throws {
+        let queue = try openQueue()
+        try mapError {
+            try queue.write { db in
+                var current: [SendResponse] = []
+                if let rec = try KVRecord.fetchOne(db, key: KVKey.sends) {
+                    current = (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+                }
+                current.removeAll { $0.id == send.id }
+                current.append(send)
+                let data = try BitwardenJSON.encoder().encode(current)
+                try KVRecord(key: KVKey.sends, value: data).save(db)
+                try self.bumpMutationRevision(db)
+            }
+        }
+    }
+
+    public func deleteSend(id: String) throws {
+        let queue = try openQueue()
+        try mapError {
+            try queue.write { db in
+                guard let rec = try KVRecord.fetchOne(db, key: KVKey.sends) else { return }
+                var current = (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+                current.removeAll { $0.id == id }
+                let data = try BitwardenJSON.encoder().encode(current)
+                try KVRecord(key: KVKey.sends, value: data).save(db)
                 try self.bumpMutationRevision(db)
             }
         }
@@ -334,6 +429,7 @@ public actor VaultDatabase {
     public func saveVaultSync(
         ciphers: [CipherResponse],
         folders: [FolderResponse],
+        sends: [SendResponse]? = nil,
         equivalentDomains: [[String]],
         lastSyncDate: Date? = nil,
         lastRevisionDate: String? = nil,
@@ -348,6 +444,7 @@ public actor VaultDatabase {
                 enc_json: try encodeCipher(cipher, using: encoder)
             )
         }
+        let encodedSends: Data? = try sends.map { try encoder.encode($0) }
         let liveIDs = Set(ciphers.map(\.id))
         let queue = try openQueue()
         return try mapError {
@@ -362,6 +459,10 @@ public actor VaultDatabase {
                         revision: BitwardenJSON.formatISO8601Date(folder.revisionDate),
                         enc_name: folder.name.stringValue
                     ).insert(db)
+                }
+
+                if let encodedSends {
+                    try KVRecord(key: KVKey.sends, value: encodedSends).save(db)
                 }
 
                 var updatedAccount: StoredAccount?

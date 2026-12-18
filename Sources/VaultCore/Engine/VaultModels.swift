@@ -93,6 +93,7 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
     public let email: String
     public let name: String?
     public let serverURL: String
+    public let kdfConfig: KdfParameters
     public let biometricUnlockEnabled: Bool
     public let sessionStatus: AccountSessionStatus
     public let lastSyncDate: Date?
@@ -103,6 +104,7 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
         self.email = stored.email
         self.name = stored.name
         self.serverURL = stored.serverURL
+        self.kdfConfig = stored.kdfConfig
         self.biometricUnlockEnabled = stored.biometricUnlockEnabled
         self.sessionStatus = stored.sessionStatus
         self.lastSyncDate = stored.lastSyncDate
@@ -114,6 +116,7 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
         email: String,
         name: String? = nil,
         serverURL: String,
+        kdfConfig: KdfParameters = .pbkdf2(iterations: 600_000),
         biometricUnlockEnabled: Bool = false,
         sessionStatus: AccountSessionStatus = .active,
         lastSyncDate: Date? = nil,
@@ -123,6 +126,7 @@ public struct AccountInfo: Identifiable, Sendable, Equatable, Hashable {
         self.email = email
         self.name = name
         self.serverURL = serverURL
+        self.kdfConfig = kdfConfig
         self.biometricUnlockEnabled = biometricUnlockEnabled
         self.sessionStatus = sessionStatus
         self.lastSyncDate = lastSyncDate
@@ -177,12 +181,45 @@ public struct VaultSnapshot: Sendable, Equatable {
     public let revision: UInt64
     public let items: [VaultItemIndex]
     public let folders: [FolderSummary]
+    public let sends: [SendSummary]
 
-    public init(revision: UInt64, items: [VaultItemIndex], folders: [FolderSummary]) {
+    public init(
+        revision: UInt64,
+        items: [VaultItemIndex],
+        folders: [FolderSummary],
+        sends: [SendSummary] = []
+    ) {
         self.revision = revision
         self.items = items
         self.folders = folders
+        self.sends = sends
     }
+}
+
+public struct ImportOutcome: Sendable, Equatable {
+    public let importedCount: Int
+    public let createdFolderCount: Int
+
+    public init(importedCount: Int, createdFolderCount: Int) {
+        self.importedCount = importedCount
+        self.createdFolderCount = createdFolderCount
+    }
+}
+
+public struct ExportArtifact: Sendable, Equatable {
+    public let data: Data
+    public let suggestedFilename: String
+
+    public init(data: Data, suggestedFilename: String) {
+        self.data = data
+        self.suggestedFilename = suggestedFilename
+    }
+}
+
+public enum ImportTargetFolder: Sendable, Equatable, Hashable {
+    case preserveOriginal
+    case existing(id: String)
+    case createNew(name: String)
 }
 
 // MARK: - TOTP, Generator History, Attachments & SSH Status
@@ -192,6 +229,8 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
     public let cipherID: String
     public let name: String
     public let subtitle: String?
+    public let primaryWebsiteHost: String?
+    public let primaryWebsiteURL: String?
     public let reprompt: Int
     public let code: String?
     public let period: Int
@@ -202,6 +241,8 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
         cipherID: String,
         name: String,
         subtitle: String?,
+        primaryWebsiteHost: String? = nil,
+        primaryWebsiteURL: String? = nil,
         reprompt: Int,
         code: String?,
         period: Int,
@@ -211,6 +252,8 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
         self.cipherID = cipherID
         self.name = name
         self.subtitle = subtitle
+        self.primaryWebsiteHost = primaryWebsiteHost
+        self.primaryWebsiteURL = primaryWebsiteURL
         self.reprompt = reprompt
         self.code = code
         self.period = period
@@ -223,11 +266,13 @@ public struct GeneratorHistoryItem: Identifiable, Sendable, Equatable, Hashable 
     public let id: String
     public let value: String
     public let createdAt: Date
+    public let mode: String?
 
-    public init(id: String, value: String, createdAt: Date) {
+    public init(id: String, value: String, createdAt: Date, mode: String? = nil) {
         self.id = id
         self.value = value
         self.createdAt = createdAt
+        self.mode = mode
     }
 }
 

@@ -67,8 +67,13 @@ public struct ConcentricRectangleCard<Content: View>: View {
             .background(VaultTokens.Colors.cardBackground, in: shape)
             .overlay {
                 if isHighContrast {
-                    shape.stroke(VaultTokens.Colors.highContrastBorder, lineWidth: 1.5)
+                    shape.stroke(VaultTokens.Colors.separator, lineWidth: 1)
                 }
+                #if os(macOS)
+                if !isHighContrast {
+                    shape.stroke(VaultTokens.Colors.separator.opacity(0.6), lineWidth: 0.5)
+                }
+                #endif
             }
             .clipShape(shape)
     }
@@ -161,7 +166,7 @@ public struct ColoredSecretText: View {
                 Text(Self.attributedSecret(secret))
                     .environment(\.layoutDirection, .leftToRight)
             } else {
-                Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
+                Text(String(repeating: "•", count: max(8, min(secret.count, 14))))
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(Text("Hidden", bundle: .module))
             }
@@ -175,7 +180,7 @@ public struct ColoredSecretText: View {
 
 // MARK: - InlineCopyBadge
 
-/// Inline `"Copied"` receipt that automatically dismisses after 1.6 seconds.
+/// Unboxed inline `"Copied"` receipt with green checkmark that automatically dismisses after 1.6 seconds.
 public struct InlineCopyBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -199,15 +204,23 @@ public struct InlineCopyBadge: View {
             if isPresented {
                 HStack(spacing: VaultTokens.Spacing.xxs) {
                     Image(systemName: "checkmark")
-                        .font(.caption.weight(.bold))
+                        #if os(macOS)
+                        .font(.system(size: 12, weight: .bold))
+                        #else
+                        .font(.system(size: 14, weight: .bold))
+                        #endif
+                        .foregroundStyle(.green)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.4).combined(with: .opacity))
                         .accessibilityHidden(true)
                     Text("Copied", bundle: .module)
-                        .font(.caption.weight(.semibold))
+                        #if os(macOS)
+                        .font(.system(size: 12, weight: .medium))
+                        #else
+                        .font(.subheadline)
+                        #endif
+                        .foregroundStyle(.primary)
                 }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, VaultTokens.Spacing.sm)
-                .padding(.vertical, VaultTokens.Spacing.xxs)
-                .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                .fixedSize()
                 .transition(VaultMotion.receiptTransition(reduceMotion: reduceMotion))
                 .accessibilityElement(children: .combine)
             }
@@ -230,68 +243,136 @@ public struct InlineCopyBadge: View {
 
 // MARK: - ItemTileBadge
 
-/// Purely visual rounded-square icon or monogram tile.
+/// Solid-fill rounded-square brand monogram or icon tile matching the Liquid Glass design system (`.bt`).
 public struct ItemTileBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @ScaledMetric(relativeTo: .body) private var scaleFactor: CGFloat = 1
 
     private let symbolName: String?
     private let monogram: String?
     private let accentColor: Color
+    private let foregroundOverride: Color?
     private let size: CGFloat
+    private let preferSymbol: Bool
 
     public init(
         symbolName: String? = nil,
         monogram: String? = nil,
         accentColor: Color = .accentColor,
-        size: CGFloat = 36
+        foregroundColor: Color? = nil,
+        size: CGFloat = 36,
+        preferSymbol: Bool = false
     ) {
         self.symbolName = symbolName
         self.monogram = monogram
         self.accentColor = accentColor
+        self.foregroundOverride = foregroundColor
         self.size = size
+        self.preferSymbol = preferSymbol
     }
 
-    /// Normalizes a monogram string to at most two uppercased characters, or `nil` if blank.
+    /// Normalizes a monogram string to a single uppercase glyph (matching `.bt` brand tiles).
     nonisolated public static func normalizedMonogram(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return String(trimmed.prefix(2)).uppercased()
+        guard let first = trimmed.first else { return nil }
+        return String(first).uppercased()
+    }
+
+    /// Deterministic system-color palette for brand monogram tiles when an item has no fixed brand color.
+    nonisolated public static func deterministicBrandColor(for name: String, fallback: Color) -> Color {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("github") { return Color(red: 0.106, green: 0.122, blue: 0.137) }
+        if lower.contains("google") || lower.contains("gmail") { return Color(red: 0.227, green: 0.471, blue: 0.878) }
+        if lower.contains("dropbox") { return Color(red: 0.0, green: 0.380, blue: 1.0) }
+        if lower.contains("gitlab") { return Color(red: 0.761, green: 0.255, blue: 0.047) }
+        if lower.contains("microsoft") || lower.contains("outlook") { return Color(red: 0.0, green: 0.404, blue: 0.722) }
+        if lower.contains("apple") || lower.contains("icloud") { return Color(red: 0.18, green: 0.19, blue: 0.22) }
+        if lower.contains("netflix") { return Color(red: 0.08, green: 0.08, blue: 0.08) }
+        if lower.contains("alipay") || lower.contains("支付宝") { return Color(red: 0.086, green: 0.408, blue: 0.890) }
+        if lower.contains("wechat") || lower.contains("微信") { return .green }
+        if lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi") { return .cyan }
+        if lower.isEmpty { return fallback }
+        let palette: [Color] = [.blue, .indigo, .teal, .cyan, .orange, .pink, .purple, .green]
+        var hash: UInt64 = 2_166_136_261
+        for byte in lower.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 16_777_619
+        }
+        return palette[Int(hash % UInt64(palette.count))]
     }
 
     public var body: some View {
         let resolvedSize = size * min(scaleFactor, 1.35)
-        let cornerRadius = max(8, round(resolvedSize * 0.24))
-        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(cornerRadius)), isUniform: true)
-        let isHighContrast = colorSchemeContrast == .increased
+        let cornerRadius = max(7, round(resolvedSize * VaultTokens.tileCornerFraction))
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fgColor = foregroundOverride ?? VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: colorSchemeContrast)
 
         ZStack {
-            shape.fill(accentColor.opacity(isHighContrast ? 0.22 : 0.13))
+            shape.fill(accentColor)
 
-            if let symbolName, !symbolName.isEmpty {
+            if preferSymbol, let symbolName, !symbolName.isEmpty {
                 Image(systemName: symbolName)
-                    .font(.system(size: resolvedSize * 0.44, weight: .semibold))
-                    .foregroundStyle(accentColor)
+                    .font(.system(size: resolvedSize * 0.46, weight: .semibold))
+                    .foregroundStyle(fgColor)
             } else if let text = Self.normalizedMonogram(monogram) {
                 Text(text)
-                    .font(.system(size: resolvedSize * 0.42, weight: .bold, design: .rounded))
-                    .foregroundStyle(accentColor)
-                    .minimumScaleFactor(0.6)
+                    .font(.system(size: resolvedSize * 0.47, weight: .semibold))
+                    .foregroundStyle(fgColor)
+                    .minimumScaleFactor(0.65)
                     .lineLimit(1)
+            } else if let symbolName, !symbolName.isEmpty {
+                Image(systemName: symbolName)
+                    .font(.system(size: resolvedSize * 0.46, weight: .semibold))
+                    .foregroundStyle(fgColor)
             } else {
                 Image(systemName: "key.fill")
-                    .font(.system(size: resolvedSize * 0.44, weight: .semibold))
-                    .foregroundStyle(accentColor)
+                    .font(.system(size: resolvedSize * 0.46, weight: .semibold))
+                    .foregroundStyle(fgColor)
             }
         }
         .frame(width: resolvedSize, height: resolvedSize)
         .overlay {
-            if isHighContrast {
-                shape.stroke(accentColor.opacity(0.75), lineWidth: 1)
-            }
+            shape.strokeBorder(
+                Color.white.opacity(colorScheme == .dark ? 0.20 : 0.14),
+                lineWidth: colorScheme == .dark ? 1 : 0.5
+            )
         }
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - PasswordStrengthBar
+
+/// Reusable 4-segment password strength indicator bar aligned with Generator and New Item screens.
+public struct PasswordStrengthBar: View {
+    public let segmentsFilled: Int
+    public let tint: Color
+    public let label: String
+
+    public init(segmentsFilled: Int, tint: Color, label: String) {
+        self.segmentsFilled = max(0, min(4, segmentsFilled))
+        self.tint = tint
+        self.label = label
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(0..<4, id: \.self) { idx in
+                    Capsule()
+                        .fill(idx < segmentsFilled ? tint : VaultTokens.Colors.secondaryFill)
+                        .frame(height: 4)
+                }
+            }
+            .accessibilityHidden(true)
+
+            Text(label)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        }
     }
 }
 

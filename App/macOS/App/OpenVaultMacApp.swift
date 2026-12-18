@@ -69,7 +69,6 @@ struct OpenVaultMacApp: App {
             Group {
                 if let store = appState.store {
                     MacRootSceneView(appState: appState, store: store)
-                        .preferredColorScheme(store.colorSchemeOverride)
                 } else if let error = appState.bootstrapError {
                     VStack(spacing: VaultTokens.Spacing.lg) {
                         OpenVaultAppIconTile(size: 64)
@@ -89,7 +88,7 @@ struct OpenVaultMacApp: App {
                         .controlSize(.large)
                     }
                     .padding(VaultTokens.Spacing.xl)
-                    .frame(minWidth: 560, minHeight: 420)
+                    .frame(minWidth: 560, minHeight: 500)
                 } else {
                     VStack(spacing: VaultTokens.Spacing.md) {
                         OpenVaultAppIconTile(size: 64)
@@ -110,10 +109,9 @@ struct OpenVaultMacApp: App {
         Settings {
             if let store = appState.store {
                 MacSettingsHostView(store: store)
-                    .preferredColorScheme(store.colorSchemeOverride)
             } else {
                 ProgressView { Text("Loading Settings…", bundle: .vaultUI) }
-                    .frame(width: 480, height: 320)
+                    .frame(width: 520, height: 340)
                     .task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
             }
         }
@@ -121,7 +119,6 @@ struct OpenVaultMacApp: App {
         MenuBarExtra("OpenVault", image: "OpenVaultMenuBar", isInserted: menuBarBinding) {
             if let store = appState.store {
                 MacMenuBarPopoverView(appState: appState, store: store)
-                    .preferredColorScheme(store.colorSchemeOverride)
             } else {
                 ProgressView { Text("Starting OpenVault…", bundle: .vaultUI) }
                     .padding(VaultTokens.Spacing.lg)
@@ -132,7 +129,7 @@ struct OpenVaultMacApp: App {
     }
 }
 
-// MARK: - Menu Commands
+// MARK: - Menu Commands (`HANDOFF.md §9`)
 
 private struct OpenVaultCommands: Commands {
     @Environment(\.openWindow) private var openWindow
@@ -161,6 +158,26 @@ private struct OpenVaultCommands: Commands {
             } label: { Text("New Folder", bundle: .vaultUI) }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!isUnlocked)
+
+            Button {
+                revealMainWindow()
+                appState.sidebarSelection = .send
+            } label: { Text("Send", bundle: .vaultUI) }
+            .disabled(!isUnlocked)
+
+            Divider()
+
+            Button {
+                revealMainWindow()
+                appState.isImportSheetPresented = true
+            } label: { Text("Import…", bundle: .vaultUI) }
+            .disabled(!isUnlocked)
+
+            Button {
+                revealMainWindow()
+                appState.isExportSheetPresented = true
+            } label: { Text("Export…", bundle: .vaultUI) }
+            .disabled(!isUnlocked)
         }
 
         CommandMenu(Text("Vault", bundle: .vaultUI)) {
@@ -173,12 +190,6 @@ private struct OpenVaultCommands: Commands {
                 appState.focusSearch()
             } label: { Text("Search Vault", bundle: .vaultUI) }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(!isUnlocked)
-
-            Button {
-                revealMainWindow()
-                appState.sidebarSelection = .sync
-            } label: { Text("Sync Status", bundle: .vaultUI) }
             .disabled(!isUnlocked)
 
             Divider()
@@ -317,21 +328,21 @@ private struct MacRootSceneView: View {
     }
 }
 
-// MARK: - Settings Host
+// MARK: - Native Settings Host (`Mac-Settings.dc.html`)
 
 private struct MacSettingsHostView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     let store: VaultStore
 
     var body: some View {
-        NavigationStack {
+        Group {
             if store.activeAccount != nil {
                 SettingsScreen(
                     store: store,
-                    onLockVault: { Task { await store.lock() } }
+                    onLock: { Task { await store.lock() } },
+                    onSignOut: { Task { await store.signOut() } }
                 )
                 .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
-                .frame(width: 620, height: 540)
             } else {
                 ContentUnavailableView {
                     Label { Text("Sign In to Manage Settings", bundle: .vaultUI) } icon: { Image(systemName: "gearshape") }

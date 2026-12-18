@@ -26,6 +26,51 @@ public enum OTPRingMath: Sendable {
     }
 }
 
+/// Full-width 3pt bottom-edge linear TOTP countdown progress bar (`.tline`) turning orange at `<= 5s`.
+public struct OTPProgressBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lastFraction: Double?
+
+    public let secondsRemaining: TimeInterval
+    public let period: TimeInterval
+    public let height: CGFloat
+
+    public init(secondsRemaining: TimeInterval, period: TimeInterval = 30, height: CGFloat = 3) {
+        self.secondsRemaining = secondsRemaining
+        self.period = period
+        self.height = height
+    }
+
+    public var body: some View {
+        let effective = OTPRingMath.effectiveSecondsRemaining(secondsRemaining, reduceMotion: reduceMotion)
+        let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
+        let wholeSeconds = max(0, Int(ceil(effective)))
+        let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
+
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(VaultTokens.Colors.subtleFill)
+                Rectangle()
+                    .fill(expiring ? VaultTokens.Colors.expiring : Color.accentColor)
+                    .frame(width: max(0, proxy.size.width * fraction))
+                    .animation(
+                        isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion, duration: 1.0),
+                        value: fraction
+                    )
+            }
+        }
+        .frame(height: height)
+        .onChange(of: fraction, initial: true) { _, newValue in
+            lastFraction = newValue
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Time remaining", bundle: .module))
+        .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
+    }
+}
+
 /// Compact circular OTP countdown ring that turns orange at `<= 5s`.
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -87,7 +132,7 @@ public struct OTPRingCountdown: View {
     }
 }
 
-/// Shared live-updating TOTP code + countdown display used across Detail, Codes, and Menu Bar.
+/// Shared live-updating TOTP code + optional countdown display.
 public struct TOTPLiveCodeDisplay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -96,7 +141,8 @@ public struct TOTPLiveCodeDisplay: View {
     public let period: TimeInterval
     public var font: Font = VaultTokens.Typography.monospacedCode
     public var ringSize: CGFloat = 28
-    public var showsRing: Bool = true
+    public var showsRing: Bool = false
+    public var tintOnExpiring: Bool = false
 
     public init(
         code: String,
@@ -104,7 +150,8 @@ public struct TOTPLiveCodeDisplay: View {
         period: TimeInterval = 30,
         font: Font = VaultTokens.Typography.monospacedCode,
         ringSize: CGFloat = 28,
-        showsRing: Bool = true
+        showsRing: Bool = false,
+        tintOnExpiring: Bool = false
     ) {
         self.code = code
         self.remainingSeconds = remainingSeconds
@@ -112,6 +159,7 @@ public struct TOTPLiveCodeDisplay: View {
         self.font = font
         self.ringSize = ringSize
         self.showsRing = showsRing
+        self.tintOnExpiring = tintOnExpiring
     }
 
     public var body: some View {
@@ -120,7 +168,7 @@ public struct TOTPLiveCodeDisplay: View {
             Text(OTPRingMath.formattedCode(code))
                 .font(font)
                 .monospacedDigit()
-                .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                .foregroundStyle((tintOnExpiring && expiring) ? VaultTokens.Colors.expiring : .primary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .environment(\.layoutDirection, .leftToRight)
                 .privacySensitive()

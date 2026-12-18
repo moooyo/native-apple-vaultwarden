@@ -1,0 +1,476 @@
+import Compression
+import Foundation
+import VaultBase
+
+extension VaultEngine {
+    // MARK: - Recent Servers
+
+    public func recentServers() async -> [RecentServerRecord] {
+        (try? await database.recentServers()) ?? []
+    }
+
+    @discardableResult
+    public func recordRecentServer(url: String) async -> [RecentServerRecord] {
+        (try? await database.recordRecentServer(url: url)) ?? []
+    }
+
+    // MARK: - Bitwarden Send CRUD
+
+    @discardableResult
+    public func createTextSend(_ draft: SendDraft) async throws -> SendSummary {
+        try await withSerialBarrier {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
+            let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                throw VaultCoreError.invalidInput("Send name is required.")
+            }
+            var sanitized = draft
+            sanitized.type = .text
+            sanitized.name = trimmedName
+
+            let prepared = try SendCrypto.encrypt(draft: sanitized, using: userKey)
+            defer {
+                prepared.sendKey.erase()
+                prepared.symmetricKey.erase()
+            }
+
+            let client = try await apiClient(for: account)
+            let created = try await client.createSend(prepared.request)
+            try requireEpoch(expectedEpoch)
+
+            try await database.upsertSend(created)
+            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let summary = try SendCrypto.decrypt(created, serverBaseURL: account.serverURL, using: userKey)
+            cachedSends.removeAll { $0.id == summary.id }
+            cachedSends.insert(summary, at: 0)
+            sortCachedSends()
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+            return summary
+        }
+    }
+
+    @discardableResult
+    public func createFileSend(_ draft: SendDraft, fileURL: URL) async throws -> SendSummary {
+        try await withSerialBarrier {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
+            let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                throw VaultCoreError.invalidInput("Send name is required.")
+            }
+
+            let rawFileName = (draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? draft.fileName!
+                : fileURL.lastPathComponent
+            var sanitized = draft
+            sanitized.type = .file
+            sanitized.name = trimmedName
+            sanitized.fileName = rawFileName
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-send-up-\(UUID().uuidString.lowercased()).tmp")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let sendKey = try SendCrypto.randomSendKey()
+            defer { sendKey.erase() }
+            let symKey = try SendCrypto.deriveSymmetricKey(from: sendKey)
+            defer { symKey.erase() }
+
+            let didStartScope = fileURL.startAccessingSecurityScopedResource()
+            defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
+
+            let maxBytes = configuration.maximumAttachmentBytes
+            let encryptedByteCount: Int = try await offloadSendBlocking {
+                let input = try FileHandle(forReadingFrom: fileURL)
+                defer { try? input.close() }
+                guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                    throw VaultCoreError.storage("Unable to create temporary upload file.")
+                }
+                let output = try FileHandle(forWritingTo: tempURL)
+                defer { try? output.close() }
+                return try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: symKey, maximumBytes: maxBytes)
+            }
+
+            let prepared = try SendCrypto.encrypt(
+                draft: sanitized,
+                existingSendKey: sendKey,
+                fileLength: encryptedByteCount,
+                using: userKey
+            )
+            defer {
+                prepared.sendKey.erase()
+                prepared.symmetricKey.erase()
+            }
+
+            let client = try await apiClient(for: account)
+            let reservation = try await client.createFileSend(prepared.request)
+            try requireEpoch(expectedEpoch)
+
+            let fileID = reservation.sendResponse.file?.id ?? reservation.sendResponse.id
+            try await client.uploadSendFile(sendID: reservation.sendResponse.id, fileID: fileID, fileURL: tempURL)
+            try requireEpoch(expectedEpoch)
+
+            let created = reservation.sendResponse
+            try await database.upsertSend(created)
+            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let summary = try SendCrypto.decrypt(created, serverBaseURL: account.serverURL, using: userKey)
+            cachedSends.removeAll { $0.id == summary.id }
+            cachedSends.insert(summary, at: 0)
+            sortCachedSends()
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+            return summary
+        }
+    }
+
+    @discardableResult
+    public func updateSend(id: String, draft: SendDraft) async throws -> SendSummary {
+        try await withSerialBarrier {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
+            let existingResponses = try await database.allSends()
+            guard let existing = existingResponses.first(where: { $0.id == id }) else {
+                throw VaultCoreError.itemNotFound
+            }
+            let sendKey = try SendCrypto.unwrapSendKey(from: existing.key, using: userKey)
+            defer { sendKey.erase() }
+
+            var sanitized = draft
+            sanitized.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sanitized.name.isEmpty else {
+                throw VaultCoreError.invalidInput("Send name is required.")
+            }
+            let prepared = try SendCrypto.encrypt(draft: sanitized, existingSendKey: sendKey, using: userKey)
+            defer {
+                prepared.sendKey.erase()
+                prepared.symmetricKey.erase()
+            }
+
+            let client = try await apiClient(for: account)
+            let updated = try await client.updateSend(id: id, request: prepared.request)
+            try requireEpoch(expectedEpoch)
+
+            try await database.upsertSend(updated)
+            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let summary = try SendCrypto.decrypt(updated, serverBaseURL: account.serverURL, using: userKey)
+            cachedSends.removeAll { $0.id == id }
+            cachedSends.append(summary)
+            sortCachedSends()
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+            return summary
+        }
+    }
+
+    @discardableResult
+    public func removeSendPassword(id: String) async throws -> SendSummary {
+        try await withSerialBarrier {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
+            let client = try await apiClient(for: account)
+            let updated = try await client.removeSendPassword(id: id)
+            try requireEpoch(expectedEpoch)
+
+            try await database.upsertSend(updated)
+            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let summary = try SendCrypto.decrypt(updated, serverBaseURL: account.serverURL, using: userKey)
+            cachedSends.removeAll { $0.id == id }
+            cachedSends.append(summary)
+            sortCachedSends()
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+            return summary
+        }
+    }
+
+    public func deleteSend(id: String) async throws {
+        try await withSerialBarrier {
+            let (account, _, expectedEpoch) = try requireUnlocked()
+            let client = try await apiClient(for: account)
+            try await client.deleteSend(id: id)
+            try requireEpoch(expectedEpoch)
+
+            try await database.deleteSend(id: id)
+            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            cachedSends.removeAll { $0.id == id }
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+        }
+    }
+
+    // MARK: - Vault Import & Export
+
+    public func importVault(
+        from data: Data,
+        source: VaultImportSource,
+        targetFolder: ImportTargetFolder = .preserveOriginal
+    ) async throws -> ImportOutcome {
+        try await withSerialBarrier {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
+            let parseData: Data
+            if source == .onePassword1PUX, Self.looksLikeZipArchive(data) {
+                parseData = try Self.extractOnePasswordExportData(fromZip: data)
+            } else {
+                parseData = data
+            }
+
+            let parsed = try VaultImporter.parse(data: parseData, source: source)
+            let client = try await apiClient(for: account)
+
+            var folderRequests: [FolderRequest] = []
+            var folderIndexByName: [String: Int] = [:]
+            var fixedExistingFolderID: String?
+            var fixedNewFolderIndex: Int?
+
+            switch targetFolder {
+            case .preserveOriginal:
+                let existingByName = Dictionary(
+                    cachedFolders.map { ($0.name.lowercased(), $0.id) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for name in parsed.folderNames where existingByName[name.lowercased()] == nil {
+                    let key = name.lowercased()
+                    if folderIndexByName[key] == nil {
+                        folderIndexByName[key] = folderRequests.count
+                        folderRequests.append(try VaultCrypto.encryptFolderName(name, using: userKey))
+                    }
+                }
+            case .existing(let id):
+                fixedExistingFolderID = id
+            case .createNew(let name):
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    fixedNewFolderIndex = 0
+                    folderRequests.append(try VaultCrypto.encryptFolderName(trimmed, using: userKey))
+                }
+            }
+
+            let existingFoldersByLower = Dictionary(
+                cachedFolders.map { ($0.name.lowercased(), $0.id) },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            var cipherRequests: [CipherRequest] = []
+            var relationships: [ImportCiphersRequest.FolderRelationship] = []
+            cipherRequests.reserveCapacity(parsed.items.count)
+
+            for (idx, entry) in parsed.items.enumerated() {
+                var draft = entry.cipher
+                if let fixedExistingFolderID {
+                    draft.folderID = fixedExistingFolderID
+                } else if let fixedNewFolderIndex {
+                    draft.folderID = nil
+                    relationships.append(.init(key: idx, value: fixedNewFolderIndex))
+                } else if let sourceFolder = entry.sourceFolderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !sourceFolder.isEmpty {
+                    if let existingID = existingFoldersByLower[sourceFolder.lowercased()] {
+                        draft.folderID = existingID
+                    } else if let newIdx = folderIndexByName[sourceFolder.lowercased()] {
+                        draft.folderID = nil
+                        relationships.append(.init(key: idx, value: newIdx))
+                    }
+                }
+                var req = try VaultCrypto.encryptCipher(draft, using: userKey)
+                req.encryptedFor = account.id
+                cipherRequests.append(req)
+            }
+
+            try await client.importCiphers(ImportCiphersRequest(
+                folders: folderRequests,
+                ciphers: cipherRequests,
+                folderRelationships: relationships
+            ))
+            try requireEpoch(expectedEpoch)
+
+            // Refresh local state via full sync outside the inner operation by running sync inline.
+            let syncResp = try await client.sync(excludeDomains: false)
+            try requireEpoch(expectedEpoch)
+            let personalCiphers = syncResp.ciphers.filter { $0.organizationId == nil }
+            let items = try await VaultCrypto.buildItemIndicesOffloaded(from: personalCiphers, using: userKey)
+            try requireEpoch(expectedEpoch)
+
+            let now = Date()
+            let syncResult = try await database.saveVaultSync(
+                ciphers: personalCiphers,
+                folders: syncResp.folders,
+                sends: syncResp.sends,
+                equivalentDomains: syncResp.domains?.equivalentDomains ?? [],
+                lastSyncDate: now,
+                lastRevisionDate: account.lastRevisionDate,
+                accountName: syncResp.profile.name,
+                securityStamp: syncResp.profile.securityStamp
+            )
+            try requireEpoch(expectedEpoch)
+
+            applyProjections(
+                items: items,
+                folders: syncResp.folders,
+                sends: syncResp.sends,
+                serverBaseURL: account.serverURL,
+                userKey: userKey
+            )
+            lastLoadedDBRevision = syncResult.mutationRevision
+            if let updatedAccount = syncResult.account { unlockedAccount = updatedAccount }
+            emit(.vaultChanged)
+            await publishCredentialIdentities()
+            await sshAgentManager.refreshPublicIdentities()
+
+            return ImportOutcome(importedCount: parsed.items.count, createdFolderCount: folderRequests.count)
+        }
+    }
+
+    public func exportVault(
+        format: VaultExportFormat,
+        masterPassword: String,
+        filePassword: String? = nil
+    ) async throws -> ExportArtifact {
+        let verified = try await verifyMasterPassword(masterPassword)
+        guard verified else { throw VaultCoreError.invalidCredentials }
+        let (_, userKey, expectedEpoch) = try requireUnlocked()
+
+        if format == .encryptedJSON {
+            guard let fp = filePassword, !fp.isEmpty else {
+                throw VaultCoreError.invalidInput("A file password is required for encrypted JSON export.")
+            }
+        }
+
+        let rawCiphers = try await database.allCiphers()
+        try requireEpoch(expectedEpoch)
+        // Exclude trashed items per Bitwarden & handoff spec ("附件、Send 和回收站中的条目不会导出。").
+        let exportable = rawCiphers.filter { $0.organizationId == nil && $0.deletedDate == nil }
+        let folders = cachedFolders
+        let keyCopy = userKey.isolatedCopy()
+        let data: Data = try await offloadSendBlocking {
+            defer { keyCopy.erase() }
+            let decrypted: [PlaintextCipher] = exportable.compactMap { try? VaultCrypto.decryptCipher($0, using: keyCopy) }
+            switch format {
+            case .json:
+                return try VaultExporter.exportPlaintextJSON(folders: folders, items: decrypted)
+            case .encryptedJSON:
+                return try VaultExporter.exportPasswordEncryptedJSON(
+                    folders: folders,
+                    items: decrypted,
+                    filePassword: filePassword ?? ""
+                )
+            case .csv:
+                return VaultExporter.exportCSV(folders: folders, items: decrypted)
+            }
+        }
+        try requireEpoch(expectedEpoch)
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd"
+        let stamp = formatter.string(from: Date())
+        let suffix = format == .encryptedJSON ? "encrypted-\(stamp).json" : "\(stamp).\(format.fileExtension)"
+        return ExportArtifact(data: data, suggestedFilename: "openvault-export-\(suffix)")
+    }
+
+    // MARK: - Internal Helpers
+
+    func sortCachedSends() {
+        cachedSends.sort { lhs, rhs in
+            if lhs.isExpired != rhs.isExpired { return !lhs.isExpired }
+            return lhs.revisionDate > rhs.revisionDate
+        }
+    }
+
+    private func offloadSendBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { continuation.resume(returning: try work()) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    // MARK: - Minimal Pure-Swift ZIP Reader for 1Password `.1pux` (`export.data`)
+
+    private static func looksLikeZipArchive(_ data: Data) -> Bool {
+        data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
+    }
+
+    private static func extractOnePasswordExportData(fromZip data: Data) throws -> Data {
+        func readUInt16(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readUInt32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        // Locate End of Central Directory (EOCD) signature 0x06054b50 from the tail.
+        let minEOCD = max(0, data.count - 65_557)
+        var eocdOffset: Int?
+        if data.count >= 22 {
+            for pos in stride(from: data.count - 22, through: minEOCD, by: -1) {
+                if readUInt32(pos) == 0x06054B50 {
+                    eocdOffset = pos
+                    break
+                }
+            }
+        }
+        guard let eocd = eocdOffset else {
+            throw VaultImportError.invalidFormat("Invalid 1PUX archive.")
+        }
+
+        let cdCount = Int(readUInt16(eocd + 10))
+        var cdOffset = Int(readUInt32(eocd + 16))
+        for _ in 0..<cdCount {
+            guard cdOffset + 46 <= data.count, readUInt32(cdOffset) == 0x02014B50 else { break }
+            let method = readUInt16(cdOffset + 10)
+            let compSize = Int(readUInt32(cdOffset + 20))
+            let uncompSize = Int(readUInt32(cdOffset + 24))
+            let nameLen = Int(readUInt16(cdOffset + 28))
+            let extraLen = Int(readUInt16(cdOffset + 30))
+            let commentLen = Int(readUInt16(cdOffset + 32))
+            let localOffset = Int(readUInt32(cdOffset + 42))
+            let nameStart = cdOffset + 46
+            guard nameStart + nameLen <= data.count else { break }
+            let fileName = String(data: data[nameStart..<(nameStart + nameLen)], encoding: .utf8) ?? ""
+            cdOffset = nameStart + nameLen + extraLen + commentLen
+
+            guard fileName == "export.data" || fileName.hasSuffix("/export.data") else { continue }
+            guard localOffset + 30 <= data.count, readUInt32(localOffset) == 0x04034B50 else {
+                throw VaultImportError.invalidFormat("Corrupted 1PUX entry header.")
+            }
+            let localNameLen = Int(readUInt16(localOffset + 26))
+            let localExtraLen = Int(readUInt16(localOffset + 28))
+            let payloadStart = localOffset + 30 + localNameLen + localExtraLen
+            guard payloadStart + compSize <= data.count else {
+                throw VaultImportError.invalidFormat("Truncated 1PUX archive.")
+            }
+            let compressed = data[payloadStart..<(payloadStart + compSize)]
+            if method == 0 {
+                return Data(compressed)
+            } else if method == 8 {
+                let dstCapacity = max(uncompSize, compSize * 4, 64 * 1024)
+                guard dstCapacity <= 100 * 1024 * 1024 else {
+                    throw VaultImportError.invalidFormat("1PUX export.data exceeds maximum supported size.")
+                }
+                var output = Data(count: dstCapacity)
+                let decodedSize: Int = compressed.withUnsafeBytes { src in
+                    output.withUnsafeMutableBytes { dst in
+                        guard let srcBase = src.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                            return 0
+                        }
+                        return compression_decode_buffer(
+                            dstBase, dstCapacity,
+                            srcBase, compSize,
+                            nil,
+                            COMPRESSION_ZLIB
+                        )
+                    }
+                }
+                guard decodedSize > 0 else {
+                    throw VaultImportError.invalidFormat("Unable to decompress 1PUX export.data.")
+                }
+                output.count = decodedSize
+                return output
+            } else {
+                throw VaultImportError.invalidFormat("Unsupported 1PUX compression method (\(method)).")
+            }
+        }
+        throw VaultImportError.invalidFormat("Missing export.data inside 1PUX archive.")
+    }
+}
