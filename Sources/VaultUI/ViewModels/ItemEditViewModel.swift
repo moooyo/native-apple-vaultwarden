@@ -219,6 +219,8 @@ public final class ItemEditViewModel {
     private let initialSnapshot: PlaintextCipher
     @ObservationIgnored
     private var repromptPassword: String?
+    @ObservationIgnored
+    private var cachedTOTPValidation: (raw: String, error: String?)?
 
     public var hasUnsavedChanges: Bool {
         materializedCipher() != initialSnapshot
@@ -231,10 +233,20 @@ public final class ItemEditViewModel {
         if draft.type == .login,
            let rawTOTP = draft.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawTOTP.isEmpty {
-            do {
-                _ = try TOTP.parse(rawTOTP)
-            } catch {
-                return .invalidTOTPSeed(error.localizedDescription)
+            let errorDesc: String?
+            if let cached = cachedTOTPValidation, cached.raw == rawTOTP {
+                errorDesc = cached.error
+            } else {
+                do {
+                    _ = try TOTP.parse(rawTOTP)
+                    errorDesc = nil
+                } catch {
+                    errorDesc = error.localizedDescription
+                }
+                cachedTOTPValidation = (rawTOTP, errorDesc)
+            }
+            if let errorDesc {
+                return .invalidTOTPSeed(errorDesc)
             }
         }
         if draft.type == .sshKey {

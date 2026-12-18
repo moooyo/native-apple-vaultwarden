@@ -53,6 +53,12 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     }
 
     public static func inspect(socketFD: Int32) throws -> SSHPeerIdentity {
+        try inspectBasic(socketFD: socketFD).resolvingCallingGUIApp()
+    }
+
+    /// Fast kernel-only peer authentication (`getpeereid` + `LOCAL_PEERTOKEN`/`LOCAL_PEERPID` + `proc_pidpath`).
+    /// Defers LaunchServices `NSRunningApplication` IPC off `acceptQueue` until a `SIGN_REQUEST` actually needs it.
+    static func inspectBasic(socketFD: Int32) throws -> SSHPeerIdentity {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
         guard getpeereid(socketFD, &peerUID, &peerGID) == 0 else {
@@ -81,15 +87,12 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         }
 
         let execPath: String?
-        let resolvedApp: (name: String?, bundlePath: String?)
         let cmdDesc: String?
         if let pid {
             execPath = processPath(pid: pid)
-            resolvedApp = resolveCallingGUIApp(startingAt: pid)
             cmdDesc = execPath.map { URL(fileURLWithPath: $0).lastPathComponent }
         } else {
             execPath = nil
-            resolvedApp = (nil, nil)
             cmdDesc = nil
         }
         return SSHPeerIdentity(
@@ -97,9 +100,24 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             gid: peerGID,
             pid: pid,
             executablePath: execPath,
+            callingAppName: nil,
+            callingAppBundlePath: nil,
+            commandDescription: cmdDesc
+        )
+    }
+
+    func resolvingCallingGUIApp() -> SSHPeerIdentity {
+        guard callingAppBundlePath == nil, let pid else { return self }
+        let resolvedApp = Self.resolveCallingGUIApp(startingAt: pid)
+        guard resolvedApp.name != nil || resolvedApp.bundlePath != nil else { return self }
+        return SSHPeerIdentity(
+            uid: uid,
+            gid: gid,
+            pid: pid,
+            executablePath: executablePath,
             callingAppName: resolvedApp.name,
             callingAppBundlePath: resolvedApp.bundlePath,
-            commandDescription: cmdDesc
+            commandDescription: commandDescription
         )
     }
 

@@ -144,9 +144,12 @@ public final class VaultStore {
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var eventsSuspendedForBackground = false
+    @ObservationIgnored private var isBulkMutating = false
+    @ObservationIgnored private var deferredVaultChangedDuringBulk = false
     @ObservationIgnored private var cachedQueryRevision: UInt64 = .max
     @ObservationIgnored private var cachedQueryItemCount: Int = -1
-    @ObservationIgnored private var cachedQueryResults: [VaultQuery: [VaultItemIndex]] = [:]
+    @ObservationIgnored private var cachedBaseQueryResults: [VaultQuery: [VaultItemIndex]] = [:]
+    @ObservationIgnored private var cachedSearchQueryResults: [VaultQuery: [VaultItemIndex]] = [:]
 
     private struct SidebarCounts {
         var activeTotal: Int = 0
@@ -216,11 +219,15 @@ public final class VaultStore {
         // Touch `vaultRevision` and `allItems.count` so Observation tracks vault mutations without re-sorting on selection changes.
         let rev = vaultRevision
         let count = allItems.count
-        if cachedQueryRevision == rev, cachedQueryItemCount == count, let cached = cachedQueryResults[query] {
-            return cached
+        let isSearchQuery = !query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if cachedQueryRevision == rev, cachedQueryItemCount == count {
+            if let cached = isSearchQuery ? cachedSearchQueryResults[query] : cachedBaseQueryResults[query] {
+                return cached
+            }
         }
         if cachedQueryRevision != rev || cachedQueryItemCount != count {
-            cachedQueryResults.removeAll(keepingCapacity: true)
+            cachedBaseQueryResults.removeAll(keepingCapacity: true)
+            cachedSearchQueryResults.removeAll(keepingCapacity: true)
             cachedQueryRevision = rev
             cachedQueryItemCount = count
         }
@@ -259,15 +266,23 @@ public final class VaultStore {
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
         }
-        if cachedQueryResults.count >= 24 {
-            cachedQueryResults.removeAll(keepingCapacity: true)
+        if isSearchQuery {
+            if cachedSearchQueryResults.count >= 16 {
+                cachedSearchQueryResults.removeAll(keepingCapacity: true)
+            }
+            cachedSearchQueryResults[query] = sorted
+        } else {
+            if cachedBaseQueryResults.count >= 32 {
+                cachedBaseQueryResults.removeAll(keepingCapacity: true)
+            }
+            cachedBaseQueryResults[query] = sorted
         }
-        cachedQueryResults[query] = sorted
         return sorted
     }
 
     private func rebuildDerivedCaches(for items: [VaultItemIndex]) {
-        cachedQueryResults.removeAll(keepingCapacity: true)
+        cachedBaseQueryResults.removeAll(keepingCapacity: true)
+        cachedSearchQueryResults.removeAll(keepingCapacity: true)
         cachedQueryRevision = .max
         cachedQueryItemCount = -1
         var counts = SidebarCounts()
@@ -341,6 +356,10 @@ public final class VaultStore {
         case .sessionChanged:
             await refreshAll()
         case .vaultChanged:
+            if isBulkMutating {
+                deferredVaultChangedDuringBulk = true
+                return
+            }
             await refreshProjections()
             sshAgentStatus = await engine.sshAgentStatus()
         case .policyChanged(let updated):
@@ -395,7 +414,31 @@ public final class VaultStore {
         folders = snap.folders
         folderNamesByID = Dictionary(uniqueKeysWithValues: snap.folders.map { ($0.id, $0.name) })
         sends = snap.sends
-        selectedCipherIDs = selectedCipherIDs.intersection(Set(itemsByID.keys))
+        if !selectedCipherIDs.isEmpty {
+            selectedCipherIDs = selectedCipherIDs.filter { itemsByID[$0] != nil }
+        }
+    }
+
+    private func withCoalescedBulkRefresh(_ work: () async throws -> Void) async rethrows {
+        isBulkMutating = true
+        deferredVaultChangedDuringBulk = false
+        do {
+            try await work()
+            isBulkMutating = false
+            if deferredVaultChangedDuringBulk || eventTask == nil {
+                deferredVaultChangedDuringBulk = false
+                await refreshProjections()
+                sshAgentStatus = await engine.sshAgentStatus()
+            }
+        } catch {
+            isBulkMutating = false
+            if deferredVaultChangedDuringBulk || eventTask == nil {
+                deferredVaultChangedDuringBulk = false
+                await refreshProjections()
+                sshAgentStatus = await engine.sshAgentStatus()
+            }
+            throw error
+        }
     }
 
     private func ensureSyncedIfNotStreaming(full: Bool = false) async {
@@ -629,11 +672,12 @@ public final class VaultStore {
         activeDialog = nil
         let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
         runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to permanently delete selected items", bundle: .module)) { pw in
-            for item in items {
-                try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
+            try await self.withCoalescedBulkRefresh {
+                for item in items {
+                    try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
+                }
+                self.selectedCipherIDs.removeAll()
             }
-            self.selectedCipherIDs.removeAll()
-            await self.ensureSyncedIfNotStreaming()
             self.toastCoordinator.show(message: String(localized: "Deleted \(items.count) items", bundle: .module))
         }
     }
@@ -654,8 +698,10 @@ public final class VaultStore {
         let targets = Array(ids)
         guard !targets.isEmpty else { return }
         await performMutation(toast: String(localized: "Moved \(targets.count) items", bundle: .module)) {
-            for id in targets { _ = try await self.engine.moveCipher(id: id, toFolderID: toFolderID) }
-            self.selectedCipherIDs.removeAll()
+            try await self.withCoalescedBulkRefresh {
+                for id in targets { _ = try await self.engine.moveCipher(id: id, toFolderID: toFolderID) }
+                self.selectedCipherIDs.removeAll()
+            }
         }
     }
 
@@ -666,11 +712,13 @@ public final class VaultStore {
             ? String(localized: "Archived \(targets.count) items", bundle: .module)
             : String(localized: "Unarchived \(targets.count) items", bundle: .module)
         await performMutation(toast: msg) {
-            for id in targets {
-                if archived { try await self.engine.archiveCipher(id: id) }
-                else { try await self.engine.unarchiveCipher(id: id) }
+            try await self.withCoalescedBulkRefresh {
+                for id in targets {
+                    if archived { try await self.engine.archiveCipher(id: id) }
+                    else { try await self.engine.unarchiveCipher(id: id) }
+                }
+                self.selectedCipherIDs.removeAll()
             }
-            self.selectedCipherIDs.removeAll()
         }
     }
 
@@ -679,9 +727,10 @@ public final class VaultStore {
         guard !items.isEmpty else { return }
         let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
         runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to move selected items to Trash", bundle: .module)) { pw in
-            for item in items { try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw) }
-            self.selectedCipherIDs.removeAll()
-            await self.ensureSyncedIfNotStreaming()
+            try await self.withCoalescedBulkRefresh {
+                for item in items { try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw) }
+                self.selectedCipherIDs.removeAll()
+            }
             self.toastCoordinator.show(message: String(localized: "Moved \(items.count) items to Trash", bundle: .module))
         }
     }
@@ -690,8 +739,10 @@ public final class VaultStore {
         let targets = Array(ids)
         guard !targets.isEmpty else { return }
         await performMutation(toast: String(localized: "Restored \(targets.count) items", bundle: .module)) {
-            for id in targets { try await self.engine.restoreCipher(id: id) }
-            self.selectedCipherIDs.removeAll()
+            try await self.withCoalescedBulkRefresh {
+                for id in targets { try await self.engine.restoreCipher(id: id) }
+                self.selectedCipherIDs.removeAll()
+            }
         }
     }
 

@@ -225,7 +225,10 @@ public struct MacMenuBarPopoverContent: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
                 } else {
-                    ForEach(items) { quickItemRow(item: $0) }
+                    let activeRowID = resolvedActiveRowID(in: items)
+                    ForEach(items) { item in
+                        quickItemRow(item: item, isActive: item.id == activeRowID)
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -267,8 +270,7 @@ public struct MacMenuBarPopoverContent: View {
         return items.first?.id
     }
 
-    private func quickItemRow(item: VaultItemIndex) -> some View {
-        let isActive = resolvedActiveRowID(in: displayedQuickItems) == item.id
+    private func quickItemRow(item: VaultItemIndex, isActive: Bool) -> some View {
         let username = (item.type == .login) ? item.subtitle.flatMap { $0.isEmpty ? nil : $0 } : nil
 
         return HStack(spacing: 6) {
@@ -360,46 +362,57 @@ public struct MacMenuBarPopoverContent: View {
 
     private func quickTOTPButton(item: VaultItemIndex) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return TimelineView(.periodic(from: .now, by: 1)) { context in
-            let isCopied = copiedKey == "\(item.id)-c"
-            let cached = liveTOTPCodes[item.id]
-            let period = max(1, cached?.period ?? 30)
-            let step = Int(context.date.timeIntervalSince1970) / period
-            let formattedCode = (cached?.step == step ? cached?.code : nil).map(OTPRingMath.formattedCode)
-            Button { copyQuickTOTP(item: item) } label: {
-                Group {
-                    if isCopied {
-                        Text("Copied", bundle: .module)
-                            .foregroundStyle(VaultTokens.Colors.strong)
-                    } else if let formattedCode {
-                        Text(formattedCode)
-                            .environment(\.layoutDirection, .leftToRight)
-                            .privacySensitive()
-                    } else {
-                        Text("Code", bundle: .module)
-                    }
+        let isCopied = copiedKey == "\(item.id)-c"
+        let cached = liveTOTPCodes[item.id]
+        let period = max(1, cached?.period ?? 30)
+        let currentStep = Int(Date().timeIntervalSince1970) / period
+        let formattedCode = (cached?.step == currentStep ? cached?.code : nil).map(OTPRingMath.formattedCode)
+
+        return Button { copyQuickTOTP(item: item) } label: {
+            Group {
+                if isCopied {
+                    Text("Copied", bundle: .module)
+                        .foregroundStyle(VaultTokens.Colors.strong)
+                } else if let formattedCode {
+                    Text(formattedCode)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .privacySensitive()
+                } else {
+                    Text("Code", bundle: .module)
                 }
-                .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
-                .monospacedDigit()
-                .lineLimit(1)
-                .frame(width: 68, height: 30)
-                .background(VaultTokens.Colors.cardBackground, in: shape)
-                .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
             }
-            .buttonStyle(.plain)
-            .help(Text("Copy Verification Code", bundle: .module))
-            .accessibilityLabel(Text("Copy Verification Code", bundle: .module))
-            .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .module))
-            .task(id: "\(item.id)-\(period)-\(step)") {
-                guard item.reprompt == 0 else { return }
-                if let existing = liveTOTPCodes[item.id], existing.step == step { return }
+            .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+            .monospacedDigit()
+            .lineLimit(1)
+            .frame(width: 68, height: 30)
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+            .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+        }
+        .buttonStyle(.plain)
+        .help(Text("Copy Verification Code", bundle: .module))
+        .accessibilityLabel(Text("Copy Verification Code", bundle: .module))
+        .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .module))
+        .task(id: item.id) {
+            guard item.reprompt == 0 else { return }
+            // Debounce rapid pointer sweeps across menu bar rows before decrypting TOTP secret.
+            if let existing = liveTOTPCodes[item.id],
+               existing.step == Int(Date().timeIntervalSince1970) / max(1, existing.period) {
+                let periodSeconds = Double(max(1, existing.period))
+                let rem = periodSeconds - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: periodSeconds)
+                try? await Task.sleep(for: .seconds(max(0.1, rem + 0.05)))
+            } else {
                 try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
+            }
+            while !Task.isCancelled {
                 let now = Date()
                 if let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: now),
                    let code = snapshot.code {
                     let p = max(1, snapshot.period)
                     liveTOTPCodes[item.id] = CachedTOTP(period: p, step: Int(now.timeIntervalSince1970) / p, code: code)
+                    let delay = max(0.1, snapshot.expirationDate.timeIntervalSinceNow + 0.05)
+                    try? await Task.sleep(for: .seconds(delay))
+                } else {
+                    break
                 }
             }
         }
@@ -552,26 +565,42 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
         field.lineBreakMode = .byTruncatingTail
         field.cell?.isScrollable = true
         field.delegate = context.coordinator
-        field.setAccessibilityLabel(localizedPrompt(for: context.environment.locale))
+        field.setAccessibilityLabel(Self.localizedPrompt(for: context.environment.locale))
         return field
     }
 
+    @MainActor
+    private static var localizedPromptCache: [String: String] = [:]
+
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
-        field.setAccessibilityLabel(localizedPrompt(for: context.environment.locale))
+        let prompt = Self.localizedPrompt(for: context.environment.locale)
+        if field.accessibilityLabel() != prompt {
+            field.setAccessibilityLabel(prompt)
+        }
         if field.stringValue != query { field.stringValue = query }
     }
 
-    private func localizedPrompt(for locale: Locale) -> String {
-        let identifier = locale.identifier.replacingOccurrences(of: "_", with: "-")
-        let candidates = [identifier, locale.language.languageCode?.identifier].compactMap { $0 }
-        for code in candidates {
-            if let path = Bundle.module.path(forResource: code, ofType: "lproj"),
-               let lproj = Bundle(path: path) {
-                return lproj.localizedString(forKey: "Search Vault", value: "Search Vault", table: nil)
-            }
+    @MainActor
+    private static func localizedPrompt(for locale: Locale) -> String {
+        let key = locale.identifier
+        if let cached = localizedPromptCache[key] {
+            return cached
         }
-        return String(localized: "Search Vault", bundle: .module)
+        let identifier = key.replacingOccurrences(of: "_", with: "-")
+        let candidates = [identifier, locale.language.languageCode?.identifier].compactMap { $0 }
+        let resolved: String
+        if let found = candidates.lazy.compactMap({ code -> String? in
+            guard let path = Bundle.module.path(forResource: code, ofType: "lproj"),
+                  let lproj = Bundle(path: path) else { return nil }
+            return lproj.localizedString(forKey: "Search Vault", value: "Search Vault", table: nil)
+        }).first {
+            resolved = found
+        } else {
+            resolved = String(localized: "Search Vault", bundle: .module)
+        }
+        localizedPromptCache[key] = resolved
+        return resolved
     }
 
     final class AutoFocusTextField: NSTextField {

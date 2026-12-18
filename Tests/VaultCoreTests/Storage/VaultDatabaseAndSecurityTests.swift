@@ -144,4 +144,108 @@ struct VaultDatabaseAndSecurityTests {
         let repromptItem = try #require(try VaultCrypto.buildItemIndex(from: repromptCipher, using: userKey))
         #expect(SystemCredentialIdentityPublisher.buildIdentities(items: [repromptItem], recentUse: [:]).isEmpty)
     }
+
+    @Test("Parallel buildItemIndicesOffloaded matches serial ordering and output across 150 ciphers")
+    func parallelBuildItemIndicesMatchesSerial() async throws {
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let ciphers: [CipherResponse] = try (0..<150).map { i in
+            let draft = PlaintextCipher(
+                body: .login(PlaintextLogin(
+                    username: "user-\(i)@example.com",
+                    password: "pw-\(i)",
+                    uris: [PlaintextUri(uri: "https://sub\(i).example.co.uk/login")]
+                )),
+                name: "Item \(i)",
+                favorite: i % 5 == 0
+            )
+            let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+            return CipherResponse(
+                id: "c-\(i)",
+                type: .login,
+                name: req.name,
+                favorite: req.favorite,
+                login: req.login,
+                key: req.key,
+                revisionDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(i))
+            )
+        }
+
+        let serial = try VaultCrypto.buildItemIndices(from: ciphers, using: userKey)
+        let parallel = try await VaultCrypto.buildItemIndicesOffloaded(from: ciphers, using: userKey)
+        #expect(parallel == serial)
+    }
+
+    @Test("Diff-based saveVaultSync preserves unchanged rows, updates modified rows, inserts new rows, and deletes stale rows")
+    func diffBasedSaveVaultSync() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-sync-diff")
+        defer { TempTestDirectory.remove(dir) }
+        let db = VaultDatabase(directoryURL: dir)
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        func makeCipher(id: String, name: String) throws -> CipherResponse {
+            CipherResponse(
+                id: id,
+                type: .secureNote,
+                name: try SymmetricCrypto.encrypt(name, using: userKey),
+                secureNote: SecureNoteModel(),
+                revisionDate: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+        func makeFolder(id: String, name: String) throws -> FolderResponse {
+            FolderResponse(
+                id: id,
+                name: try SymmetricCrypto.encrypt(name, using: userKey),
+                revisionDate: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        let c1 = try makeCipher(id: "c-1", name: "Unchanged")
+        let c2 = try makeCipher(id: "c-2", name: "Before Edit")
+        let c3 = try makeCipher(id: "c-3", name: "To Be Deleted")
+        let f1 = try makeFolder(id: "f-1", name: "Work")
+        let f2 = try makeFolder(id: "f-2", name: "Old")
+
+        _ = try await db.saveVaultSync(ciphers: [c1, c2, c3], folders: [f1, f2], equivalentDomains: [])
+
+        let c2Edited = try makeCipher(id: "c-2", name: "After Edit")
+        let c4Added = try makeCipher(id: "c-4", name: "Newly Added")
+        let f1Edited = try makeFolder(id: "f-1", name: "Work Renamed")
+        let f3Added = try makeFolder(id: "f-3", name: "Personal")
+
+        _ = try await db.saveVaultSync(ciphers: [c1, c2Edited, c4Added], folders: [f1Edited, f3Added], equivalentDomains: [])
+
+        let storedCiphers = Dictionary(uniqueKeysWithValues: try await db.allCiphers().map { ($0.id, $0) })
+        #expect(Set(storedCiphers.keys) == Set(["c-1", "c-2", "c-4"]))
+        #expect(try SymmetricCrypto.decryptString(try #require(storedCiphers["c-1"]).name, using: userKey) == "Unchanged")
+        #expect(try SymmetricCrypto.decryptString(try #require(storedCiphers["c-2"]).name, using: userKey) == "After Edit")
+        #expect(try SymmetricCrypto.decryptString(try #require(storedCiphers["c-4"]).name, using: userKey) == "Newly Added")
+
+        let storedFolders = Dictionary(uniqueKeysWithValues: try await db.allFolders().map { ($0.id, $0) })
+        #expect(Set(storedFolders.keys) == Set(["f-1", "f-3"]))
+        #expect(try SymmetricCrypto.decryptString(try #require(storedFolders["f-1"]).name, using: userKey) == "Work Renamed")
+        #expect(try SymmetricCrypto.decryptString(try #require(storedFolders["f-3"]).name, using: userKey) == "Personal")
+    }
+
+    @Test("EncString single-pass canonical Base64 rejects non-zero trailing padding bits and whitespace")
+    func encStringCanonicalBase64RejectsNonCanonicalBits() throws {
+        // Valid canonical 1-byte (AQ==) and 2-byte (AQE=) encodings parse cleanly.
+        let valid = try EncString(parsing: "2.AQ==|AQE=|AQ==")
+        #expect(valid.iv == Data([1]))
+        #expect(valid.ciphertext == Data([1, 1]))
+        #expect(valid.mac == Data([1]))
+
+        // Non-zero trailing bits: 'AR==' has low 4 bits = 1; 'AQF=' has low 2 bits = 1.
+        #expect(throws: CryptoError.invalidEncString) {
+            _ = try EncString(parsing: "2.AR==|AQE=|AQ==")
+        }
+        #expect(throws: CryptoError.invalidEncString) {
+            _ = try EncString(parsing: "2.AQ==|AQF=|AQ==")
+        }
+        #expect(throws: CryptoError.invalidEncString) {
+            _ = try EncString(parsing: "2.AQ==|AQE= |AQ==")
+        }
+    }
 }

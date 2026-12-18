@@ -406,9 +406,16 @@ extension VaultEngine {
         emit(.sessionChanged)
         emit(.vaultChanged)
 
-        Task { [weak self] in
-            await self?.sshAgentManager.refreshPublicIdentities()
-            await self?.emit(.vaultChanged)
+        if !(sshAgentManager is NoopSSHAgentManager) {
+            Task { [weak self] in
+                guard let self else { return }
+                let before = await self.sshAgentStatus()
+                await self.sshAgentManager.refreshPublicIdentities()
+                let after = await self.sshAgentStatus()
+                if before != after {
+                    await self.emit(.vaultChanged)
+                }
+            }
         }
     }
 }

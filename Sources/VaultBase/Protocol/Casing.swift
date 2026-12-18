@@ -2,14 +2,24 @@ import Foundation
 
 /// Canonical JSON coding utilities for Bitwarden (PascalCase) and Vaultwarden (camelCase) wire payloads.
 public enum BitwardenJSON {
+    private static let iso8601WithFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let iso8601WithoutFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    /// Wire decoder supporting both official Bitwarden (PascalCase) and Vaultwarden (camelCase) payloads.
     public static func decoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
+        let decoder = localDecoder()
         decoder.keyDecodingStrategy = .custom { codingPath in
             guard let last = codingPath.last else {
                 return AnyCodingKey(stringValue: "")
             }
             return AnyCodingKey(stringValue: foldPascalToCamel(last.stringValue))
         }
+        return decoder
+    }
+
+    /// Fast camelCase-only decoder for locally persisted SQLite payloads (avoids `.custom` key remapping overhead).
+    public static func localDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let raw = try container.decode(String.self)
@@ -45,21 +55,29 @@ public enum BitwardenJSON {
         let error = max(epoch.ulp, date.timeIntervalSinceReferenceDate.ulp) * 1000
         let milliseconds = Int(abs(fraction - nearest) <= error ? nearest : fraction)
         let second = Date(timeIntervalSince1970: whole + (milliseconds == 1000 ? 1 : 0))
-        let prefix = Date.ISO8601FormatStyle(includingFractionalSeconds: false).format(second).dropLast()
-        return prefix + String(format: ".%03dZ", milliseconds % 1000)
+        let formatted = iso8601WithoutFractional.format(second)
+        let ms = milliseconds % 1000
+        var out = String(formatted.dropLast())
+        out.reserveCapacity(out.utf8.count + 5)
+        out.append(".")
+        out.append(Character(UnicodeScalar(UInt8(48 + ms / 100))))
+        out.append(Character(UnicodeScalar(UInt8(48 + (ms / 10) % 10))))
+        out.append(Character(UnicodeScalar(UInt8(48 + ms % 10))))
+        out.append("Z")
+        return out
     }
 
     /// Parses an ISO-8601 timestamp with or without fractional seconds, including
     /// .NET 7-digit and Chrono 6-digit fractional second suffixes.
     public static func parseISO8601Date(_ raw: String) -> Date? {
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
+        if let date = try? iso8601WithFractional.parse(raw) {
             return date
         }
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(raw) {
+        if let date = try? iso8601WithoutFractional.parse(raw) {
             return date
         }
         if let normalized = normalizeFractionalSeconds(raw),
-           let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(normalized) {
+           let date = try? iso8601WithFractional.parse(normalized) {
             return date
         }
         return nil
@@ -68,7 +86,8 @@ public enum BitwardenJSON {
     /// Converts leading PascalCase prefixes to camelCase while leaving snake_case and
     /// already-camelCase keys untouched.
     static func foldPascalToCamel(_ key: String) -> String {
-        guard let first = key.first, first.isASCII, first.isUppercase else {
+        let utf8 = key.utf8
+        guard let first = utf8.first, first >= 0x41, first <= 0x5A else {
             return key
         }
         switch key {
@@ -76,27 +95,29 @@ public enum BitwardenJSON {
         case "RPID": return "rpId"
         default: break
         }
-        let scalars = Array(key.unicodeScalars)
+
+        var bytes = Array(utf8)
         var upperRunEnd = 0
-        while upperRunEnd < scalars.count,
-              scalars[upperRunEnd].isASCII,
-              Character(scalars[upperRunEnd]).isUppercase {
+        while upperRunEnd < bytes.count, bytes[upperRunEnd] >= 0x41, bytes[upperRunEnd] <= 0x5A {
             upperRunEnd += 1
         }
-        if upperRunEnd == scalars.count {
-            return key.lowercased()
+
+        let lowerCount: Int
+        if upperRunEnd == bytes.count {
+            lowerCount = bytes.count
+        } else if upperRunEnd == 1 {
+            lowerCount = 1
+        } else if upperRunEnd == bytes.count - 1, bytes[upperRunEnd] == 0x73 { // trailing 's'
+            lowerCount = upperRunEnd
+        } else {
+            let nextByte = bytes[upperRunEnd]
+            lowerCount = (nextByte >= 0x61 && nextByte <= 0x7A) ? (upperRunEnd - 1) : upperRunEnd
         }
-        if upperRunEnd == 1 {
-            return key.prefix(1).lowercased() + key.dropFirst()
+
+        for i in 0..<lowerCount {
+            bytes[i] |= 0x20
         }
-        if upperRunEnd == scalars.count - 1, scalars[upperRunEnd] == "s" {
-            return key.lowercased()
-        }
-        let nextScalar = scalars[upperRunEnd]
-        let lowerCount = (nextScalar.isASCII && Character(nextScalar).isLowercase) ? (upperRunEnd - 1) : upperRunEnd
-        let prefix = String(String.UnicodeScalarView(scalars[..<lowerCount])).lowercased()
-        let suffix = String(String.UnicodeScalarView(scalars[lowerCount...]))
-        return prefix + suffix
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func normalizeFractionalSeconds(_ raw: String) -> String? {

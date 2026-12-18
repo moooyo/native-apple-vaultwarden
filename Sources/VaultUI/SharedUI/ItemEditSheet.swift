@@ -55,14 +55,18 @@ public struct ItemEditSheet: View {
         .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
             qrScanErrorMessage = nil
             if case .success(let url) = result {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: data)
-                    try viewModel.applyScannedTOTP(uri)
-                } catch {
-                    qrScanErrorMessage = error.localizedDescription
+                Task {
+                    do {
+                        let uri = try await Task.detached(priority: .userInitiated) {
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                            let data = try Data(contentsOf: url)
+                            return try TOTPQRCodeDecoder.decodeOTPURI(from: data)
+                        }.value
+                        try viewModel.applyScannedTOTP(uri)
+                    } catch {
+                        qrScanErrorMessage = error.localizedDescription
+                    }
                 }
             }
         }
