@@ -16,6 +16,7 @@ final class MacSystemActivityAdapter {
     private var appObservers: [any NSObjectProtocol] = []
     private var distributedObserver: (any NSObjectProtocol)?
     private var isRunning: Bool = false
+    private var lastForwardedActivity: ContinuousClock.Instant = .now - .seconds(10)
 
     init(coordinator: SessionTimeoutCoordinator) {
         self.coordinator = coordinator
@@ -40,7 +41,12 @@ final class MacSystemActivityAdapter {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
         ) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.coordinator.recordUserActivity()
+                guard let self else { return }
+                let now = ContinuousClock.now
+                if now - self.lastForwardedActivity >= .seconds(1) {
+                    self.lastForwardedActivity = now
+                    self.coordinator.recordUserActivity()
+                }
             }
             return event
         }

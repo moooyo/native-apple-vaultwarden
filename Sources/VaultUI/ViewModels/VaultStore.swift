@@ -144,6 +144,20 @@ public final class VaultStore {
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var eventsSuspendedForBackground = false
+    @ObservationIgnored private var cachedQueryRevision: UInt64 = .max
+    @ObservationIgnored private var cachedQueryItemCount: Int = -1
+    @ObservationIgnored private var cachedQueryResults: [VaultQuery: [VaultItemIndex]] = [:]
+
+    private struct SidebarCounts {
+        var activeTotal: Int = 0
+        var favorites: Int = 0
+        var activeByType: [CipherType: Int] = [:]
+        var trashed: Int = 0
+        var archived: Int = 0
+        var unfiled: Int = 0
+        var totp: Int = 0
+    }
+    @ObservationIgnored private var sidebarCounts = SidebarCounts()
 
     public init(engine: VaultEngine) {
         self.engine = engine
@@ -197,8 +211,20 @@ public final class VaultStore {
         return tokens.allSatisfy { tok in lowered.contains(where: { $0.contains(tok) }) }
     }
 
-    /// Evaluates a pure `VaultQuery` against the current in-memory projections.
+    /// Evaluates a pure `VaultQuery` against the current in-memory projections with O(1) per-revision caching.
     public func items(matching query: VaultQuery) -> [VaultItemIndex] {
+        // Touch `vaultRevision` and `allItems.count` so Observation tracks vault mutations without re-sorting on selection changes.
+        let rev = vaultRevision
+        let count = allItems.count
+        if cachedQueryRevision == rev, cachedQueryItemCount == count, let cached = cachedQueryResults[query] {
+            return cached
+        }
+        if cachedQueryRevision != rev || cachedQueryItemCount != count {
+            cachedQueryResults.removeAll(keepingCapacity: true)
+            cachedQueryRevision = rev
+            cachedQueryItemCount = count
+        }
+
         let tokens = Self.searchTokens(from: query.searchQuery)
         let matched = allItems.filter { item in
             switch query.scope {
@@ -218,7 +244,7 @@ public final class VaultStore {
             return Self.matchesSearch(item, tokens: tokens)
         }
 
-        return matched.sorted { a, b in
+        let sorted = matched.sorted { a, b in
             if query.pinnedFirst && a.favorite != b.favorite {
                 return a.favorite
             }
@@ -233,16 +259,48 @@ public final class VaultStore {
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
         }
+        if cachedQueryResults.count >= 24 {
+            cachedQueryResults.removeAll(keepingCapacity: true)
+        }
+        cachedQueryResults[query] = sorted
+        return sorted
+    }
+
+    private func rebuildDerivedCaches(for items: [VaultItemIndex]) {
+        cachedQueryResults.removeAll(keepingCapacity: true)
+        cachedQueryRevision = .max
+        cachedQueryItemCount = -1
+        var counts = SidebarCounts()
+        for item in items {
+            if item.isTrashed {
+                counts.trashed += 1
+            } else if item.isArchived {
+                counts.archived += 1
+            } else if item.isActive {
+                counts.activeTotal += 1
+                counts.activeByType[item.type, default: 0] += 1
+                if item.favorite { counts.favorites += 1 }
+                if item.folderID == nil { counts.unfiled += 1 }
+                if item.type == .login && item.hasValidTOTP { counts.totp += 1 }
+            }
+        }
+        sidebarCounts = counts
     }
 
     public func activeCount(for type: CipherType? = nil, favoritesOnly: Bool = false) -> Int {
-        allItems.count { $0.isActive && (type == nil || $0.type == type) && (!favoritesOnly || $0.favorite) }
+        _ = vaultRevision
+        if !favoritesOnly {
+            if let type { return sidebarCounts.activeByType[type] ?? 0 }
+            return sidebarCounts.activeTotal
+        }
+        if type == nil { return sidebarCounts.favorites }
+        return allItems.count { $0.isActive && $0.type == type && $0.favorite }
     }
 
-    public var trashedCount: Int { allItems.count(where: \.isTrashed) }
-    public var archivedCount: Int { allItems.count(where: \.isArchived) }
-    public var unfiledCount: Int { allItems.count { $0.isActive && $0.folderID == nil } }
-    public var totpItemCount: Int { allItems.count { $0.isActive && $0.type == .login && $0.hasValidTOTP } }
+    public var trashedCount: Int { _ = vaultRevision; return sidebarCounts.trashed }
+    public var archivedCount: Int { _ = vaultRevision; return sidebarCounts.archived }
+    public var unfiledCount: Int { _ = vaultRevision; return sidebarCounts.unfiled }
+    public var totpItemCount: Int { _ = vaultRevision; return sidebarCounts.totp }
 
     // MARK: - Lifecycle (iOS 0xdead10cc Safe & Cross-Process Freshness)
 
@@ -311,6 +369,7 @@ public final class VaultStore {
         if unlocked {
             await refreshProjections()
         } else {
+            rebuildDerivedCaches(for: [])
             allItems = []
             itemsByID = [:]
             folders = []
@@ -329,6 +388,7 @@ public final class VaultStore {
     public func refreshProjections() async {
         let snap = await engine.snapshot()
         guard snap.revision != vaultRevision || allItems.count != snap.items.count || sends.count != snap.sends.count else { return }
+        rebuildDerivedCaches(for: snap.items)
         vaultRevision = snap.revision
         allItems = snap.items
         itemsByID = Dictionary(uniqueKeysWithValues: snap.items.map { ($0.id, $0) })
