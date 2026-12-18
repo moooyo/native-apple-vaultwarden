@@ -22,10 +22,9 @@ private struct IOSRootView: View {
     let root: IOSCompositionRoot
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var screenCaptureMonitor = IOSScreenCaptureMonitor()
 
     private var showPrivacyShield: Bool {
-        scenePhase != .active || !root.foregroundReady || screenCaptureMonitor.isScreenCaptured
+        scenePhase != .active || !root.foregroundReady
     }
 
     var body: some View {
@@ -33,9 +32,7 @@ private struct IOSRootView: View {
             .allowsHitTesting(!showPrivacyShield)
             .accessibilityHidden(showPrivacyShield)
             .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
-            .onAppear { screenCaptureMonitor.refresh() }
             .onChange(of: scenePhase, initial: true) { _, newPhase in
-                if newPhase == .active { screenCaptureMonitor.refresh() }
                 root.updateScenePhase(newPhase)
             }
     }

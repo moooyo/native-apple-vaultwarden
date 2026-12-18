@@ -419,7 +419,7 @@ public struct UnlockScreen: View {
                                 }
                                 .foregroundStyle(
                                     (password.isEmpty && !isUnlocking && !didUnlock)
-                                        ? AnyShapeStyle(.tertiary)
+                                        ? AnyShapeStyle(.secondary)
                                         : AnyShapeStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
                                 )
                                 .frame(width: 28, height: 28)

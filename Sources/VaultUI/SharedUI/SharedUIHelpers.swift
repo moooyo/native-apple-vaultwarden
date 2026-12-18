@@ -494,6 +494,7 @@ struct CopyableFieldRow: View {
     var isRevealed: Bool = true
     var monospaced: Bool = false
     var maskedDisplayOverride: String? = nil
+    var maskedDisplayText: Text? = nil
     var disableMacHoverReveal: Bool = false
     var onCopy: () -> Void = {}
     var onToggleReveal: (() -> Void)? = nil
@@ -552,10 +553,16 @@ struct CopyableFieldRow: View {
                                     Rectangle()
                                 }
                             }
+                        } else if let maskedDisplayText {
+                            maskedDisplayText
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         } else if let maskedDisplayOverride {
                             Text(maskedDisplayOverride)
                                 .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : VaultTokens.Typography.macBody)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
@@ -644,10 +651,16 @@ struct CopyableFieldRow: View {
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
                     if isSecret {
-                        if !isRevealed, let maskedDisplayOverride {
+                        if !isRevealed, let maskedDisplayText {
+                            maskedDisplayText
+                                .font(VaultTokens.Typography.body)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if !isRevealed, let maskedDisplayOverride {
                             Text(maskedDisplayOverride)
                                 .font(VaultTokens.Typography.monospacedSecret)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
@@ -704,6 +717,26 @@ struct CopyableFieldRow: View {
 }
 
 #if os(macOS)
+extension View {
+    /// Renders a consistent muted placeholder behind macOS `.plain` text/secure fields,
+    /// avoiding AppKit's bright unfocused placeholder tint on inactive windows.
+    func macPlaceholder<P: View>(
+        when isEmpty: Bool,
+        alignment: Alignment = .leading,
+        @ViewBuilder _ prompt: () -> P
+    ) -> some View {
+        ZStack(alignment: alignment) {
+            if isEmpty {
+                prompt()
+                    .foregroundStyle(VaultTokens.Colors.placeholderText)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            self
+        }
+    }
+}
+
 /// Large Type secret popover displaying characters in groups of 4 with 1-based position indices.
 struct LargeTypeSecretPopoverView: View {
     let secret: String

@@ -6,7 +6,9 @@ import VaultCore
 /// `iPhone-Generator`, `iPad-Generator` (`CHANGES-2026-12-18.md §6`), and `Mac-Generator`.
 public struct GeneratorScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -56,12 +58,19 @@ public struct GeneratorScreen: View {
 
         Group {
             #if os(macOS)
-            macGeneratorBody(viewModel: viewModel)
-                .inspector(isPresented: $showHistoryInspector) {
+            HStack(spacing: 0) {
+                macGeneratorBody(viewModel: viewModel)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if showHistoryInspector {
+                    Divider()
                     macHistoryInspector(viewModel: viewModel)
-                        .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
+                        .frame(width: 260)
+                        .frame(maxHeight: .infinity)
+                        .background(VaultTokens.Colors.groupedBackground)
                 }
-                .toolbar {
+            }
+            .background(VaultTokens.Colors.groupedBackground)
+            .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button { showHistoryInspector.toggle() } label: {
                             Image(systemName: "sidebar.trailing")
@@ -665,16 +674,12 @@ public struct GeneratorScreen: View {
                     .foregroundStyle(.secondary)
             } else {
                 let bits = Int(viewModel.entropyBits.rounded())
-                let strengthText = Bundle.module.localizedString(
-                    forKey: strengthLocalizationKeyString(viewModel.strengthLevel),
-                    value: strengthLocalizationKeyString(viewModel.strengthLevel),
-                    table: nil
-                )
-                let label = String(localized: "\(strengthText) · ~\(bits) bits of entropy", bundle: .module)
+                let strengthKey = LocalizedStringKey(strengthLocalizationKeyString(viewModel.strengthLevel))
+                let labelText = Text("\(Text(strengthKey, bundle: .module)) · \(Text("~\(bits) bits of entropy", bundle: .module))")
                 PasswordStrengthBar(
                     segmentsFilled: viewModel.strengthLevel.filledSegments,
                     tint: viewModel.strengthLevel.strengthColor,
-                    label: label
+                    labelText: labelText
                 )
             }
         }
@@ -739,7 +744,7 @@ public struct GeneratorScreen: View {
                                         .truncationMode(.tail)
                                         .privacySensitive()
 
-                                    Text(historyMetadata(entry, showModePrefix: showModePrefix))
+                                    historyMetadataText(entry, showModePrefix: showModePrefix)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -764,17 +769,12 @@ public struct GeneratorScreen: View {
         }
     }
 
-    private func historyMetadata(_ entry: GeneratorHistoryItem, showModePrefix: Bool) -> String {
-        let timeStr = entry.createdAt.formatted(.relative(presentation: .named))
+    private func historyMetadataText(_ entry: GeneratorHistoryItem, showModePrefix: Bool) -> Text {
+        let timeStr = entry.createdAt.formatted(.relative(presentation: .named).locale(locale))
         guard showModePrefix, let rawMode = entry.mode, let mode = GeneratorMode(rawValue: rawMode) else {
-            return timeStr
+            return Text(timeStr)
         }
-        let modeStr: String = switch mode {
-        case .password: String(localized: "Password", bundle: .module)
-        case .passphrase: String(localized: "Passphrase", bundle: .module)
-        case .username: String(localized: "Username", bundle: .module)
-        }
-        return "\(modeStr) · \(timeStr)"
+        return Text("\(mode.labelText) · \(Text(timeStr))")
     }
 
     private func strengthLocalizationKeyString(_ level: PasswordStrengthLevel) -> String {

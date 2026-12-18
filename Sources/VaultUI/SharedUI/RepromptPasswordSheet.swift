@@ -104,7 +104,6 @@ public struct RepromptPasswordSheet: View {
         }
         #if os(macOS)
         .frame(minWidth: 380, idealWidth: 420, minHeight: 200)
-        .macScreenCaptureProtected()
         #endif
     }
 

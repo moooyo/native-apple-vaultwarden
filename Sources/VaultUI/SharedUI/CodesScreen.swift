@@ -85,7 +85,9 @@ public struct CodesScreen: View {
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     codesContent(displayed: displayed, at: context.date)
                         .task(id: Int(context.date.timeIntervalSince1970)) {
+                            #if !os(macOS)
                             guard scenePhase == .active else { return }
+                            #endif
                             if entries.contains(where: { context.date >= $0.snapshot.expirationDate }) {
                                 await loadCodes(at: context.date)
                             }
@@ -94,14 +96,13 @@ public struct CodesScreen: View {
             }
         }
         .navigationTitle(Text("Codes", bundle: .module))
+        .background(VaultTokens.Colors.groupedBackground)
         #if os(macOS)
         .searchable(
             text: $searchQuery,
             placement: .toolbar,
             prompt: Text("Filter verification codes", bundle: .module)
         )
-        #else
-        .background(VaultTokens.Colors.groupedBackground)
         #endif
         .toolbar {
             if let onAddCodeLogin {
@@ -115,23 +116,36 @@ public struct CodesScreen: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
+            #if !os(macOS)
             guard scenePhase == .active else { return }
+            #endif
             await loadCodes(at: Date())
         }
         .onAppear {
+            #if !os(macOS)
             guard scenePhase == .active else { return }
+            #endif
             let now = Date()
             if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
                 Task { await loadCodes(at: now) }
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            #if os(macOS)
+            if phase == .background {
+                entries = []
+                copiedCipherID = nil
+            } else if entries.isEmpty {
+                Task { await loadCodes(at: Date()) }
+            }
+            #else
             if phase != .active {
                 entries = []
                 copiedCipherID = nil
             } else {
                 Task { await loadCodes(at: Date()) }
             }
+            #endif
         }
         .onDisappear {
             copyBadgeTask?.cancel()
@@ -163,11 +177,13 @@ public struct CodesScreen: View {
         HSplitView {
             // Middle list column: NO per-row countdown display; orange digits at <= 5s; click selects & copies
             VStack(alignment: .leading, spacing: 0) {
-                Text(
-                    trimmedQuery.isEmpty
-                        ? String(localized: "\(displayed.count) accounts", bundle: .module)
-                        : String(localized: "\(displayed.count) results", bundle: .module)
-                )
+                Group {
+                    if trimmedQuery.isEmpty {
+                        Text("\(displayed.count) accounts", bundle: .module)
+                    } else {
+                        Text("\(displayed.count) results", bundle: .module)
+                    }
+                }
                 .font(VaultTokens.Typography.macSubheadline)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 18)

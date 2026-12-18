@@ -308,7 +308,6 @@ private struct MacRootSceneView: View {
             VaultMotion.smooth(reduceMotion: reduceMotion),
             value: store.isUnlocked
         )
-        .macScreenCaptureProtected()
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, store.isUnlocked {
                 Task { _ = await store.engine.reloadFromDatabaseIfStale() }
@@ -354,7 +353,6 @@ private struct MacSettingsHostView: View {
                 .frame(width: 480, height: 280)
             }
         }
-        .macScreenCaptureProtected()
     }
 }
 

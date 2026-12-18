@@ -154,7 +154,7 @@ public struct SettingsScreen: View {
                         Circle()
                             .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
                             .frame(width: 8, height: 8)
-                        Text(syncStatusSummary)
+                        syncStatusText
                             .font(.subheadline)
                             .foregroundStyle(.primary)
                         Spacer()
@@ -401,7 +401,7 @@ public struct SettingsScreen: View {
                         Circle()
                             .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
                             .frame(width: 8, height: 8)
-                        Text(syncStatusSummary).font(.subheadline)
+                        syncStatusText.font(.subheadline)
                         Spacer()
                         Button {
                             Task { _ = await store.sync(forceFullSync: true) }
@@ -660,25 +660,33 @@ public struct SettingsScreen: View {
                     if let repoURL = URL(string: "https://github.com/moooyo/native-apple-vaultwarden") {
                         Link(destination: repoURL) {
                             HStack {
-                                Text("Source Code", bundle: .module).foregroundStyle(.primary)
+                                Text("Source Code", bundle: .module).foregroundStyle(Color.primary)
                                 Spacer()
-                                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote)
+                                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
                             }
                             .padding(.horizontal, 16)
                             .frame(minHeight: 52)
+                            .contentShape(Rectangle())
                         }
+                        .tint(.primary)
                         Divider().padding(.leading, 16)
                     }
                     if let issuesURL = URL(string: "https://github.com/moooyo/native-apple-vaultwarden/issues") {
                         Link(destination: issuesURL) {
                             HStack {
-                                Text("Report an Issue", bundle: .module).foregroundStyle(.primary)
+                                Text("Report an Issue", bundle: .module).foregroundStyle(Color.primary)
                                 Spacer()
-                                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote)
+                                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
                             }
                             .padding(.horizontal, 16)
                             .frame(minHeight: 52)
+                            .contentShape(Rectangle())
                         }
+                        .tint(.primary)
                     }
                 }
                 .background(VaultTokens.Colors.cardBackground, in: shape)
@@ -732,7 +740,7 @@ public struct SettingsScreen: View {
                     Text("Show OpenVault in Menu Bar", bundle: .module)
                 }
 
-                Picker(String(localized: "Clear Clipboard", bundle: .module), selection: Binding(
+                Picker(selection: Binding(
                     get: { store.policy.clipboardClearSeconds },
                     set: { val in Task { await store.updatePolicy { $0.clipboardClearSeconds = val } } }
                 )) {
@@ -741,6 +749,8 @@ public struct SettingsScreen: View {
                     Text("After 2 minutes", bundle: .module).tag(120)
                     Text("After 5 minutes", bundle: .module).tag(300)
                     Text("Never", bundle: .module).tag(0)
+                } label: {
+                    Text("Clear Clipboard", bundle: .module)
                 }
             }
             .formStyle(.grouped)
@@ -789,11 +799,13 @@ public struct SettingsScreen: View {
                 Toggle(isOn: biometricToggleBinding) {
                     Text("Unlock with Touch ID", bundle: .module)
                 }
-                Picker(String(localized: "Auto-Lock", bundle: .module), selection: Binding(
+                Picker(selection: Binding(
                     get: { store.policy.autoLockPolicy },
                     set: { val in Task { await store.updatePolicy { $0.autoLockPolicy = val } } }
                 )) {
                     ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
+                } label: {
+                    Text("Auto-Lock", bundle: .module)
                 }
                 Toggle(isOn: Binding(
                     get: { store.policy.lockOnSleep && store.policy.lockOnScreenLock },
@@ -818,7 +830,7 @@ public struct SettingsScreen: View {
                     Circle()
                         .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(syncStatusSummary)
+                    syncStatusText
                     Spacer()
                     Button {
                         Task { _ = await store.sync(forceFullSync: true) }
@@ -844,13 +856,15 @@ public struct SettingsScreen: View {
                         Text("Enable SSH Agent", bundle: .module)
                     }
 
-                    Picker(String(localized: "Before Using Key", bundle: .module), selection: Binding(
+                    Picker(selection: Binding(
                         get: { store.policy.sshApprovalPolicy },
                         set: { val in Task { await store.setSSHApprovalPolicy(val) } }
                     )) {
                         Text("Ask Every Time", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
                         Text("Don't ask again for 15 minutes per app", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
                         Text("Don't ask again while vault is unlocked", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
+                    } label: {
+                        Text("Before Using Key", bundle: .module)
                     }
                     .disabled(!store.policy.sshAgentEnabled)
                 } footer: {
@@ -900,6 +914,17 @@ public struct SettingsScreen: View {
     private var biometryToggleTitle: Text {
         let display = VaultBiometryDisplay()
         return display.unlockTitle
+    }
+
+    private var syncStatusText: Text {
+        if store.isSyncing {
+            return Text("Syncing…", bundle: .module)
+        }
+        if let date = store.syncStatus.lastSyncDate {
+            let rel = date.formatted(.relative(presentation: .named))
+            return Text("Synced · \(rel)", bundle: .module)
+        }
+        return Text("Not synced yet", bundle: .module)
     }
 
     private var syncStatusSummary: String {
