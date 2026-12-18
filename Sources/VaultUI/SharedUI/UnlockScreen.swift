@@ -174,7 +174,7 @@ public struct UnlockScreen: View {
                                 }
                                 .font(.body)
                                 .textFieldStyle(.plain)
-                                .textContentType(.password)
+                                .disablePasswordAutoFill()
                                 .privacySensitive()
                                 .submitLabel(.go)
                                 .focused($isPasswordFieldFocused)
@@ -387,7 +387,7 @@ public struct UnlockScreen: View {
                                         .font(.system(size: 14))
                                 }
                                 .accessibilityLabel(Text("Master Password", bundle: .module))
-                            .textContentType(.password)
+                            .disablePasswordAutoFill()
                             .privacySensitive()
                             .focused($isPasswordFieldFocused)
                             .onSubmit { submitPassword() }

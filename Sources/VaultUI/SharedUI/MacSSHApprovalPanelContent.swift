@@ -275,6 +275,8 @@ public struct MacSSHApprovalPanelContent: View {
                                 .font(.system(size: 14))
                         }
                         .accessibilityLabel(Text("Master Password", bundle: .module))
+                        .disablePasswordAutoFill()
+                        .privacySensitive()
                         .focused($isPasswordFocused)
                         .onSubmit { triggerPasswordUnlock() }
                         .onExitCommand {
