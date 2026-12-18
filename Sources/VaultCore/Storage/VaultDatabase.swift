@@ -239,7 +239,7 @@ public actor VaultDatabase {
         return try mapError {
             try queue.read { db in
                 guard let rec = try KVRecord.fetchOne(db, key: KVKey.sends) else { return [] }
-                return (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+                return (try? BitwardenJSON.localDecoder().decode([SendResponse].self, from: rec.value)) ?? []
             }
         }
     }
@@ -261,7 +261,7 @@ public actor VaultDatabase {
             try queue.write { db in
                 var current: [SendResponse] = []
                 if let rec = try KVRecord.fetchOne(db, key: KVKey.sends) {
-                    current = (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+                    current = (try? BitwardenJSON.localDecoder().decode([SendResponse].self, from: rec.value)) ?? []
                 }
                 current.removeAll { $0.id == send.id }
                 current.append(send)
@@ -277,7 +277,7 @@ public actor VaultDatabase {
         try mapError {
             try queue.write { db in
                 guard let rec = try KVRecord.fetchOne(db, key: KVKey.sends) else { return }
-                var current = (try? BitwardenJSON.decoder().decode([SendResponse].self, from: rec.value)) ?? []
+                var current = (try? BitwardenJSON.localDecoder().decode([SendResponse].self, from: rec.value)) ?? []
                 current.removeAll { $0.id == id }
                 let data = try BitwardenJSON.encoder().encode(current)
                 try KVRecord(key: KVKey.sends, value: data).save(db)
@@ -308,7 +308,7 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                let decoder = BitwardenJSON.decoder()
+                let decoder = BitwardenJSON.localDecoder()
                 return try CipherRecord.fetchAll(db).map { try self.decodeCipher($0.enc_json, using: decoder) }
             }
         }
@@ -318,7 +318,7 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                let decoder = BitwardenJSON.decoder()
+                let decoder = BitwardenJSON.localDecoder()
                 return try CipherRecord
                     .filter(Column("type") == type.rawValue)
                     .fetchAll(db)
@@ -337,7 +337,7 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                let decoder = BitwardenJSON.decoder()
+                let decoder = BitwardenJSON.localDecoder()
                 let cursor = try CipherRecord
                     .filter(Column("type") == type.rawValue)
                     .fetchCursor(db)
@@ -361,7 +361,7 @@ public actor VaultDatabase {
         let queue = try openQueue()
         return try mapError {
             try queue.read { db in
-                let decoder = BitwardenJSON.decoder()
+                let decoder = BitwardenJSON.localDecoder()
                 return try CipherRecord
                     .filter(ids.contains(Column("id")))
                     .fetchAll(db)
@@ -375,7 +375,7 @@ public actor VaultDatabase {
         return try mapError {
             try queue.read { db in
                 guard let rec = try CipherRecord.fetchOne(db, key: id) else { return nil }
-                return try self.decodeCipher(rec.enc_json, using: BitwardenJSON.decoder())
+                return try self.decodeCipher(rec.enc_json, using: BitwardenJSON.localDecoder())
             }
         }
     }
@@ -408,7 +408,7 @@ public actor VaultDatabase {
         try mapError {
             try queue.write { db in
                 try FolderRecord.deleteOne(db, key: id)
-                let decoder = BitwardenJSON.decoder()
+                let decoder = BitwardenJSON.localDecoder()
                 let encoder = BitwardenJSON.encoder()
                 for var rec in try CipherRecord.fetchAll(db) {
                     var cipher = try self.decodeCipher(rec.enc_json, using: decoder)
@@ -473,21 +473,55 @@ public actor VaultDatabase {
                 enc_json: try encodeCipher(cipher, using: encoder)
             )
         }
+        let encodedFolders: [FolderRecord] = folders.map { folder in
+            FolderRecord(
+                id: folder.id,
+                revision: BitwardenJSON.formatISO8601Date(folder.revisionDate),
+                enc_name: folder.name.stringValue
+            )
+        }
         let encodedSends: Data? = try sends.map { try encoder.encode($0) }
-        let liveIDs = Set(ciphers.map(\.id))
+        let liveIDs = Set(encodedCiphers.map(\.id))
+        let liveFolderIDs = Set(encodedFolders.map(\.id))
         let queue = try openQueue()
         return try mapError {
             try queue.write { db in
-                try CipherRecord.deleteAll(db)
-                for rec in encodedCiphers { try rec.insert(db) }
+                // Diff-based cipher persistence: only write rows that were added/modified
+                // and delete rows that were removed, avoiding full-table rewrites & index rebuilds.
+                var existingCiphers: [String: CipherRecord] = [:]
+                let cipherCursor = try CipherRecord.fetchCursor(db)
+                while let row = try cipherCursor.next() {
+                    existingCiphers[row.id] = row
+                }
+                let staleCipherIDs = existingCiphers.keys.filter { !liveIDs.contains($0) }
+                if !staleCipherIDs.isEmpty {
+                    try CipherRecord.deleteAll(db, keys: staleCipherIDs)
+                }
+                for rec in encodedCiphers {
+                    if let old = existingCiphers[rec.id],
+                       old.type == rec.type,
+                       old.enc_json == rec.enc_json {
+                        continue
+                    }
+                    try rec.save(db)
+                }
 
-                try FolderRecord.deleteAll(db)
-                for folder in folders {
-                    try FolderRecord(
-                        id: folder.id,
-                        revision: BitwardenJSON.formatISO8601Date(folder.revisionDate),
-                        enc_name: folder.name.stringValue
-                    ).insert(db)
+                // Diff-based folder persistence.
+                var existingFolders: [String: FolderRecord] = [:]
+                for row in try FolderRecord.fetchAll(db) {
+                    existingFolders[row.id] = row
+                }
+                let staleFolderIDs = existingFolders.keys.filter { !liveFolderIDs.contains($0) }
+                if !staleFolderIDs.isEmpty {
+                    try FolderRecord.deleteAll(db, keys: staleFolderIDs)
+                }
+                for rec in encodedFolders {
+                    if let old = existingFolders[rec.id],
+                       old.revision == rec.revision,
+                       old.enc_name == rec.enc_name {
+                        continue
+                    }
+                    try rec.save(db)
                 }
 
                 if let encodedSends {

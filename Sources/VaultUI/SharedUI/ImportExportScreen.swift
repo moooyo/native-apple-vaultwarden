@@ -306,10 +306,12 @@ public struct ImportExportScreen: View {
         statusMessage = nil
         defer { isBusy = false }
 
-        let scoped = fileURL.startAccessingSecurityScopedResource()
-        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: fileURL)
+            let data = try await Task.detached(priority: .userInitiated) {
+                let scoped = fileURL.startAccessingSecurityScopedResource()
+                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                return try Data(contentsOf: fileURL)
+            }.value
             let outcome = try await store.importVault(from: data, source: importSource, targetFolder: resolvedTargetFolder())
             statusMessage = String(localized: "Imported \(outcome.importedCount) items", bundle: .module)
         } catch {
@@ -467,8 +469,6 @@ public struct MacImportSheet: View {
         isImporting = true
         errorMessage = nil
         defer { isImporting = false }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let target: ImportTargetFolder = if targetSelection == "__preserve__" {
             .preserveOriginal
         } else if targetSelection == "__new__" {
@@ -477,7 +477,11 @@ public struct MacImportSheet: View {
             .existing(id: targetSelection)
         }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try Data(contentsOf: url)
+            }.value
             _ = try await store.importVault(from: data, source: source, targetFolder: target)
             onDismiss()
         } catch {

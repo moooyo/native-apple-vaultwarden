@@ -280,7 +280,13 @@ extension VaultEngine {
             ))
             try requireEpoch(expectedEpoch)
 
-            // Refresh local state via full sync outside the inner operation by running sync inline.
+            // Refresh local state via full sync inline, capturing the server's current revision date
+            // so the next periodic sync does not trigger a redundant full download.
+            let revResp = try? await client.revisionDate()
+            let postImportRevision: String? = revResp?.wireTimestamp?.rawValue
+                ?? revResp?.rawMilliseconds.map(String.init)
+                ?? revResp?.revisionDate.map(BitwardenJSON.formatISO8601Date)
+                ?? account.lastRevisionDate
             let syncResp = try await client.sync(excludeDomains: false)
             try requireEpoch(expectedEpoch)
             let personalCiphers = syncResp.ciphers.filter { $0.organizationId == nil }
@@ -292,9 +298,9 @@ extension VaultEngine {
                 ciphers: personalCiphers,
                 folders: syncResp.folders,
                 sends: syncResp.sends,
-                equivalentDomains: syncResp.domains?.equivalentDomains ?? [],
+                equivalentDomains: Self.extractEquivalentDomains(from: syncResp.domains),
                 lastSyncDate: now,
-                lastRevisionDate: account.lastRevisionDate,
+                lastRevisionDate: postImportRevision,
                 accountName: syncResp.profile.name,
                 securityStamp: syncResp.profile.securityStamp
             )

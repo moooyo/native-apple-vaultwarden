@@ -45,7 +45,6 @@ public struct ItemDetailScreen: View {
     @State private var currentTOTP: TOTPCodeSnapshot?
     @State private var inlineEditor: ItemEditViewModel?
     @State private var pinnedRevealedFields: Set<DetailSecretFieldKind> = []
-    @State private var hoveredRevealField: DetailSecretFieldKind?
     @State private var isLoading = false
     @State private var requiresReprompt = false
     @State private var verifiedRepromptPassword: String?
@@ -245,7 +244,6 @@ public struct ItemDetailScreen: View {
         if shouldShowInitialSpinner { isLoading = true }
         if errorMessage != nil { errorMessage = nil }
         if !pinnedRevealedFields.isEmpty { pinnedRevealedFields.removeAll() }
-        if hoveredRevealField != nil { hoveredRevealField = nil }
         defer { if shouldShowInitialSpinner { isLoading = false } }
         do {
             let loaded = try await store.engine.cipherDetail(id: cipherID, repromptPassword: repromptPassword)
@@ -276,7 +274,6 @@ public struct ItemDetailScreen: View {
 
     private func clearSecretsOnBackground() {
         pinnedRevealedFields.removeAll()
-        hoveredRevealField = nil
         verifiedRepromptPassword = nil
         inlineEditor = nil
         cipher = nil
@@ -286,7 +283,6 @@ public struct ItemDetailScreen: View {
     private func clearTransientState() {
         showPasswordHistory = false
         showItemInfoPopover = false
-        hoveredRevealField = nil
     }
 
     private func cleanupExportStaging() {
@@ -301,25 +297,18 @@ public struct ItemDetailScreen: View {
 
     private var rowActions: DetailRowActions {
         DetailRowActions(
-            isRevealed: { field in pinnedRevealedFields.contains(field) || hoveredRevealField == field },
+            isRevealed: { field in pinnedRevealedFields.contains(field) },
             copy: { value, label, isSensitive, showToast in
                 store.copyPlaintext(value, label: label, cipherID: cipherID, isSensitive: isSensitive, showToast: showToast)
             },
             toggleReveal: { field in
                 if pinnedRevealedFields.contains(field) {
                     pinnedRevealedFields.remove(field)
-                    if hoveredRevealField == field { hoveredRevealField = nil }
                 } else {
                     pinnedRevealedFields.insert(field)
                 }
             },
-            beginHoverReveal: { field in
-                guard !requiresReprompt else { return }
-                hoveredRevealField = field
-            },
-            endHoverReveal: { field in
-                if hoveredRevealField == field { hoveredRevealField = nil }
-            }
+            defaultDisableMacHoverReveal: requiresReprompt
         )
     }
 

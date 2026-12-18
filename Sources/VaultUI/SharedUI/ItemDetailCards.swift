@@ -64,8 +64,7 @@ struct DetailRowActions {
     let isRevealed: (DetailSecretFieldKind) -> Bool
     let copy: (_ value: String, _ label: String, _ isSensitive: Bool, _ showToast: Bool) -> Void
     let toggleReveal: (DetailSecretFieldKind) -> Void
-    let beginHoverReveal: (DetailSecretFieldKind) -> Void
-    let endHoverReveal: (DetailSecretFieldKind) -> Void
+    var defaultDisableMacHoverReveal: Bool = false
 
     func secretRow(
         label: Text,
@@ -84,11 +83,9 @@ struct DetailRowActions {
             monospaced: true,
             maskedDisplayOverride: maskedDisplayOverride,
             maskedDisplayText: maskedDisplayText,
-            disableMacHoverReveal: disableMacHoverReveal,
+            disableMacHoverReveal: disableMacHoverReveal || defaultDisableMacHoverReveal,
             onCopy: { copy(value, copyLabel, true, false) },
-            onToggleReveal: { toggleReveal(field) },
-            onBeginHoverReveal: { beginHoverReveal(field) },
-            onEndHoverReveal: { endHoverReveal(field) }
+            onToggleReveal: { toggleReveal(field) }
         )
     }
 

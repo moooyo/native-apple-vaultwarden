@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import Synchronization
 import VaultBase
 import VaultCore
 
@@ -35,10 +36,15 @@ public actor SSHAgentServer: SSHAgentManaging {
     private let authorizeUnlockedOverride: (@Sendable (String) async -> Bool)?
     private var approvalHandler: SSHApprovalHandler?
 
+    private struct CachedPublicIdentity: Sendable {
+        let record: SSHPublicIdentityRecord
+        let wireBlob: Data
+    }
+
     private var approvalPolicy: SSHApprovalPolicyPreference
     private var lastErrorMessage: String?
     private let acceptQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.accept")
-    private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.io", attributes: .concurrent)
+    private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.io")
 
     private var listenFD: Int32 = -1
     private var didBindSocket = false
@@ -47,6 +53,9 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var approvals: [ApprovalKey: ContinuousClock.Instant?] = [:]
     private var promptInFlight = false
     private var didIndexEmptyVault = false
+    /// In-memory cache of non-secret SSH public identities (private keys are NEVER cached).
+    private var cachedPublicIdentities: [CachedPublicIdentity]?
+    private var cachedIdentityByBlob: [Data: SSHPublicIdentityRecord] = [:]
 
     public var isRunning: Bool { listenFD >= 0 }
 
@@ -74,7 +83,14 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus {
         let running = isRunning
-        let count = ((try? await database.loadLocalState().sshPublicIdentities) ?? []).count
+        let count: Int
+        if let cachedPublicIdentities {
+            count = cachedPublicIdentities.count
+        } else {
+            let loaded = (try? await database.loadLocalState().sshPublicIdentities) ?? []
+            setCachedIdentities(loaded)
+            count = loaded.count
+        }
         return SSHAgentStatus(
             enabled: running,
             running: running,
@@ -97,7 +113,10 @@ public actor SSHAgentServer: SSHAgentManaging {
             try await start()
             if let engine, await engine.isUnlocked {
                 let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+                setCachedIdentities(indexed)
                 didIndexEmptyVault = indexed.isEmpty
+            } else {
+                invalidatePublicIdentityCache()
             }
             lastErrorMessage = nil
             return await status(approvalPolicy: approvalPolicy)
@@ -115,6 +134,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     public func clearApprovals() async {
         approvals.removeAll()
         didIndexEmptyVault = false
+        invalidatePublicIdentityCache()
     }
 
     public func stopForTeardown() async {
@@ -123,8 +143,12 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func refreshPublicIdentities() async {
         didIndexEmptyVault = false
-        guard let engine, await engine.isUnlocked else { return }
+        guard let engine, await engine.isUnlocked else {
+            invalidatePublicIdentityCache()
+            return
+        }
         let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        setCachedIdentities(indexed)
         didIndexEmptyVault = indexed.isEmpty
     }
 
@@ -153,15 +177,11 @@ public actor SSHAgentServer: SSHAgentManaging {
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
                 let flags = fcntl(clientFD, F_GETFL, 0)
-                if flags >= 0 && (flags & O_NONBLOCK) != 0 {
-                    _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
+                if flags >= 0 {
+                    _ = fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
                 }
-                var rcvTimeout = timeval(tv_sec: 60, tv_usec: 0)
-                var sndTimeout = timeval(tv_sec: 15, tv_usec: 0)
-                _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
-                _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-                guard let peer = try? SSHPeerIdentity.inspect(socketFD: clientFD) else {
+                guard let peer = try? SSHPeerIdentity.inspectBasic(socketFD: clientFD) else {
                     Darwin.close(clientFD)
                     continue
                 }
@@ -194,6 +214,7 @@ public actor SSHAgentServer: SSHAgentManaging {
 
         approvals.removeAll()
         didIndexEmptyVault = false
+        invalidatePublicIdentityCache()
         if shouldUnlink {
             _ = Darwin.unlink(configuration.socketPath)
         }
@@ -241,16 +262,45 @@ public actor SSHAgentServer: SSHAgentManaging {
             || type == "ecdsa-sha2-nistp521"
     }
 
-    private func loadIdentities() async -> [SSHPublicIdentityRecord] {
-        let cached = (try? await database.loadLocalState().sshPublicIdentities) ?? []
-        if !cached.isEmpty || didIndexEmptyVault { return cached }
-        guard let engine, await engine.isUnlocked else { return cached }
-        let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
-        didIndexEmptyVault = indexed.isEmpty
-        return indexed
+    private func setCachedIdentities(_ records: [SSHPublicIdentityRecord]) {
+        var entries: [CachedPublicIdentity] = []
+        var byBlob: [Data: SSHPublicIdentityRecord] = Dictionary(minimumCapacity: records.count)
+        entries.reserveCapacity(records.count)
+        for rec in records {
+            guard let blob = Data(base64Encoded: rec.publicKeyBlobBase64) else { continue }
+            entries.append(CachedPublicIdentity(record: rec, wireBlob: blob))
+            byBlob[blob] = rec
+        }
+        cachedPublicIdentities = entries
+        cachedIdentityByBlob = byBlob
     }
 
-    // MARK: - Connection Loop
+    private func invalidatePublicIdentityCache() {
+        cachedPublicIdentities = nil
+        cachedIdentityByBlob.removeAll(keepingCapacity: true)
+    }
+
+    private func loadCachedIdentities() async -> [CachedPublicIdentity] {
+        if let cachedPublicIdentities, !cachedPublicIdentities.isEmpty || didIndexEmptyVault {
+            return cachedPublicIdentities
+        }
+        let persisted = (try? await database.loadLocalState().sshPublicIdentities) ?? []
+        if !persisted.isEmpty || didIndexEmptyVault {
+            setCachedIdentities(persisted)
+            return cachedPublicIdentities ?? []
+        }
+        guard let engine, await engine.isUnlocked else {
+            return persisted.compactMap { rec in
+                Data(base64Encoded: rec.publicKeyBlobBase64).map { CachedPublicIdentity(record: rec, wireBlob: $0) }
+            }
+        }
+        let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
+        didIndexEmptyVault = indexed.isEmpty
+        setCachedIdentities(indexed)
+        return cachedPublicIdentities ?? []
+    }
+
+    // MARK: - Connection Loop (Non-Blocking kqueue DispatchSource I/O)
 
     private func acceptConnection(_ fd: Int32, peer: SSHPeerIdentity) {
         guard listenFD >= 0, connections.count < configuration.maxConcurrentConnections else {
@@ -270,67 +320,208 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     private nonisolated func serveConnection(fd: Int32, peer: SSHPeerIdentity, queue: DispatchQueue) async {
+        var resolvedSignPeer: SSHPeerIdentity?
         while !Task.isCancelled {
-            guard let payload = await readFrameOnQueue(fd: fd, queue: queue) else { break }
+            guard let payload = await readFrameNonBlocking(fd: fd, queue: queue, timeoutSeconds: 60) else { break }
             let response: SSHAgentResponse
             if let req = try? SSHAgentProtocol.decodeRequestPayload(payload) {
-                response = await handleRequest(req, peer: peer)
+                switch req {
+                case .signRequest:
+                    let signPeer: SSHPeerIdentity
+                    if let existing = resolvedSignPeer {
+                        signPeer = existing
+                    } else {
+                        let resolved = peer.resolvingCallingGUIApp()
+                        resolvedSignPeer = resolved
+                        signPeer = resolved
+                    }
+                    response = await handleRequest(req, peer: signPeer)
+                default:
+                    response = await handleRequest(req, peer: peer)
+                }
             } else {
                 response = .failure
             }
             guard let encoded = try? SSHAgentProtocol.encodeResponse(response),
-                  await writeExactOnQueue(fd: fd, data: encoded, queue: queue) else {
+                  await writeExactNonBlocking(fd: fd, data: encoded, queue: queue, timeoutSeconds: 15) else {
                 break
             }
         }
     }
 
-    private nonisolated func readFrameOnQueue(fd: Int32, queue: DispatchQueue) async -> Data? {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                func readExact(_ count: Int) -> Data? {
-                    var buffer = Data(count: count)
-                    var total = 0
-                    while total < count {
-                        let n: Int = buffer.withUnsafeMutableBytes { raw in
-                            guard let base = raw.baseAddress else { return -2 }
-                            return Darwin.read(fd, base.advanced(by: total), count - total)
-                        }
-                        if n > 0 { total += n; continue }
-                        if n < 0 && errno == EINTR { continue }
-                        return nil
-                    }
-                    return buffer
-                }
-                guard let header = readExact(4),
-                      let frameLen = try? SSHAgentProtocol.decodeFrameHeader(header),
-                      let payload = readExact(frameLen) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: payload)
-            }
+    private nonisolated func readFrameNonBlocking(
+        fd: Int32,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async -> Data? {
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        guard let header = await readExactNonBlocking(fd: fd, count: 4, queue: queue, deadline: deadline),
+              let frameLen = try? SSHAgentProtocol.decodeFrameHeader(header) else {
+            return nil
         }
+        return await readExactNonBlocking(fd: fd, count: frameLen, queue: queue, deadline: deadline)
     }
 
-    private nonisolated func writeExactOnQueue(fd: Int32, data: Data, queue: DispatchQueue) async -> Bool {
+    private nonisolated func readExactNonBlocking(
+        fd: Int32,
+        count: Int,
+        queue: DispatchQueue,
+        deadline: ContinuousClock.Instant
+    ) async -> Data? {
+        var buffer = Data(count: count)
+        var total = 0
+        while total < count {
+            if Task.isCancelled { return nil }
+            let n: Int = buffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return -2 }
+                return Darwin.read(fd, base.advanced(by: total), count - total)
+            }
+            if n > 0 {
+                total += n
+                continue
+            }
+            if n == 0 { return nil }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                let remaining = deadline - ContinuousClock.now
+                let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+                guard secs > 0 else { return nil }
+                guard await waitForSocketEvent(fd: fd, isRead: true, queue: queue, timeoutSeconds: secs) else {
+                    return nil
+                }
+                continue
+            }
+            return nil
+        }
+        return buffer
+    }
+
+    private nonisolated func writeExactNonBlocking(
+        fd: Int32,
+        data: Data,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
         guard !data.isEmpty else { return true }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                var total = 0
-                let count = data.count
-                while total < count {
-                    let n: Int = data.withUnsafeBytes { raw in
-                        guard let base = raw.baseAddress else { return -2 }
-                        return Darwin.write(fd, base.advanced(by: total), count - total)
-                    }
-                    if n > 0 { total += n; continue }
-                    if n < 0 && errno == EINTR { continue }
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        var total = 0
+        let count = data.count
+        while total < count {
+            if Task.isCancelled { return false }
+            let n: Int = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -2 }
+                return Darwin.write(fd, base.advanced(by: total), count - total)
+            }
+            if n > 0 {
+                total += n
+                continue
+            }
+            let err = errno
+            if n < 0 && err == EINTR { continue }
+            if n < 0 && (err == EAGAIN || err == EWOULDBLOCK) {
+                let remaining = deadline - ContinuousClock.now
+                let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+                guard secs > 0 else { return false }
+                guard await waitForSocketEvent(fd: fd, isRead: false, queue: queue, timeoutSeconds: secs) else {
+                    return false
+                }
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private final class SocketWaitBox: @unchecked Sendable {
+        var continuation: CheckedContinuation<Bool, Never>?
+        var outcome: Bool?
+        var cancelSource: (@Sendable () -> Void)?
+        var timer: DispatchWorkItem?
+    }
+
+    private nonisolated func waitForSocketEvent(
+        fd: Int32,
+        isRead: Bool,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
+        let state = Mutex<SocketWaitBox>(SocketWaitBox())
+
+        let triggerCancel: @Sendable (Bool) -> Void = { ready in
+            let (cancelFn, timer) = state.withLock { box -> ((@Sendable () -> Void)?, DispatchWorkItem?) in
+                guard box.outcome == nil else { return (nil, nil) }
+                box.outcome = ready
+                let fn = box.cancelSource
+                let t = box.timer
+                box.timer = nil
+                return (fn, t)
+            }
+            timer?.cancel()
+            cancelFn?()
+        }
+
+        let finishFromCancelHandler: @Sendable () -> Void = {
+            let (cont, result) = state.withLock { box -> (CheckedContinuation<Bool, Never>?, Bool) in
+                let c = box.continuation
+                box.continuation = nil
+                box.cancelSource = nil
+                let r = box.outcome ?? false
+                return (c, r)
+            }
+            cont?.resume(returning: result)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let alreadyCancelled = state.withLock { box -> Bool in
+                    if Task.isCancelled { return true }
+                    box.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
                     continuation.resume(returning: false)
                     return
                 }
-                continuation.resume(returning: true)
+
+                let timer = DispatchWorkItem { triggerCancel(false) }
+                let cancelFn: @Sendable () -> Void
+                let resumeSource: () -> Void
+
+                if isRead {
+                    let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                    src.setEventHandler { triggerCancel(true) }
+                    src.setCancelHandler { finishFromCancelHandler() }
+                    cancelFn = { src.cancel() }
+                    resumeSource = { src.resume() }
+                } else {
+                    let src = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+                    src.setEventHandler { triggerCancel(true) }
+                    src.setCancelHandler { finishFromCancelHandler() }
+                    cancelFn = { src.cancel() }
+                    resumeSource = { src.resume() }
+                }
+
+                let shouldCancelImmediately = state.withLock { box -> Bool in
+                    box.cancelSource = cancelFn
+                    box.timer = timer
+                    if box.outcome != nil || Task.isCancelled {
+                        if box.outcome == nil { box.outcome = false }
+                        box.timer = nil
+                        return true
+                    }
+                    return false
+                }
+
+                resumeSource()
+                if shouldCancelImmediately {
+                    cancelFn()
+                } else {
+                    queue.asyncAfter(deadline: .now() + max(0.01, timeoutSeconds), execute: timer)
+                }
             }
+        } onCancel: {
+            triggerCancel(false)
         }
     }
 
@@ -339,11 +530,8 @@ public actor SSHAgentServer: SSHAgentManaging {
     private func handleRequest(_ request: SSHAgentRequest, peer: SSHPeerIdentity) async -> SSHAgentResponse {
         switch request {
         case .requestIdentities:
-            let records = await loadIdentities()
-            let identities: [SSHAgentIdentity] = records.compactMap { rec in
-                guard let blob = Data(base64Encoded: rec.publicKeyBlobBase64) else { return nil }
-                return SSHAgentIdentity(keyBlob: blob, comment: rec.itemName)
-            }
+            let entries = await loadCachedIdentities()
+            let identities = entries.map { SSHAgentIdentity(keyBlob: $0.wireBlob, comment: $0.record.itemName) }
             return .identitiesAnswer(identities)
 
         case .signRequest(let keyBlob, let data, _):
@@ -365,10 +553,9 @@ public actor SSHAgentServer: SSHAgentManaging {
     ) async -> SSHAgentResponse {
         guard let engine else { return .failure }
         let wasLocked = !(await engine.isUnlocked)
-        let records = await loadIdentities()
+        _ = await loadCachedIdentities()
 
-        let targetB64 = keyBlob.base64EncodedString()
-        guard let matched = records.first(where: { $0.publicKeyBlobBase64 == targetB64 }) else {
+        guard let matched = cachedIdentityByBlob[keyBlob] else {
             return .failure
         }
 

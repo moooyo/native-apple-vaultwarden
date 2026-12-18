@@ -34,16 +34,14 @@ public enum DomainNormalizer {
             return NormalizedDomain(host: appIdentifier, registrableDomain: appIdentifier)
         }
 
-        guard let host = extractNormalizedHost(from: trimmed) else { return nil }
+        guard let extracted = extractNormalizedHost(from: trimmed) else { return nil }
+        let host = extracted.host
 
-        if isIPAddress(host) || !host.contains(".") {
+        if extracted.isIP || !host.contains(".") {
             return NormalizedDomain(host: host, registrableDomain: host)
         }
 
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-        guard labels.allSatisfy({ !$0.isEmpty }) else { return nil }
-
-        let registrable = registrableDomain(for: labels, host: host)
+        let registrable = PublicSuffixList.registrableDomain(forHost: host)
         return NormalizedDomain(host: host, registrableDomain: registrable)
     }
 
@@ -53,17 +51,6 @@ public enum DomainNormalizer {
         normalizeDomain(raw, includeAppSchemes: true)
     }
 
-    private static func registrableDomain(
-        for labels: [String],
-        host: String
-    ) -> String {
-        let matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
-        if labels.count <= matchedSuffixLength {
-            return host
-        }
-        return labels.suffix(matchedSuffixLength + 1).joined(separator: ".")
-    }
-
     /// Normalizes a WebAuthn Relying Party ID (RP ID) to canonical lowercase hostname form.
     /// Rejects non-domain inputs, whitespace, schemes with invalid hosts, ports, and paths.
     public static func normalizeRPID(_ raw: String) -> String? {
@@ -71,9 +58,11 @@ public enum DomainNormalizer {
         guard !trimmed.isEmpty else { return nil }
 
         var candidate = trimmed
+        let knownIP: Bool
         if candidate.contains("://") {
             guard let extracted = extractNormalizedHost(from: candidate) else { return nil }
-            candidate = extracted
+            candidate = extracted.host
+            knownIP = extracted.isIP
         } else {
             // Bare RP IDs must not contain path, query, fragment, userinfo, or port separators.
             if candidate.contains("/") || candidate.contains("?") || candidate.contains("#")
@@ -82,10 +71,11 @@ public enum DomainNormalizer {
             }
             guard let ascii = PublicSuffixList.toASCIIHostname(candidate) else { return nil }
             candidate = ascii
+            knownIP = isIPAddress(candidate)
         }
 
         guard !candidate.isEmpty, candidate.utf8.count <= 253 else { return nil }
-        guard !isIPAddress(candidate) else { return nil }
+        guard !knownIP else { return nil }
 
         let labels = candidate.split(separator: ".", omittingEmptySubsequences: false)
         guard !labels.isEmpty else { return nil }
@@ -131,7 +121,7 @@ public enum DomainNormalizer {
         return identifier
     }
 
-    private static func extractNormalizedHost(from input: String) -> String? {
+    private static func extractNormalizedHost(from input: String) -> (host: String, isIP: Bool)? {
         let authorityEnd = input.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? input.endIndex
         let schemeEnd = input.range(of: "://").flatMap { $0.lowerBound < authorityEnd ? $0 : nil }
 
@@ -173,28 +163,52 @@ public enum DomainNormalizer {
         if host.hasPrefix("[") || host.hasSuffix("]") {
             guard host.hasPrefix("[") && host.hasSuffix("]") else { return nil }
             let inner = String(host.dropFirst().dropLast())
-            guard !inner.isEmpty, isIPAddress(inner) else { return nil }
-            return canonicalizeIPAddress(inner) ?? inner
+            guard !inner.isEmpty, let canonicalIP = canonicalizeIPAddress(inner) else { return nil }
+            return (canonicalIP, true)
         }
         if let canonicalIP = canonicalizeIPAddress(host) {
-            return canonicalIP
+            return (canonicalIP, true)
         }
-        if isIPAddress(host) {
-            return host
-        }
-        return PublicSuffixList.toASCIIHostname(host)
+        guard let asciiHost = PublicSuffixList.toASCIIHostname(host) else { return nil }
+        return (asciiHost, false)
     }
 
     /// Canonicalizes standard IPv4 and IPv6 literals via POSIX `inet_pton` + `inet_ntop`
     /// so equivalent forms (such as `0:0:0:0:0:0:0:1` and `::1`) normalize identically.
     public static func canonicalizeIPAddress(_ host: String) -> String? {
-        guard !host.isEmpty,
-              !host.utf8.contains(0),
-              !host.contains(where: \.isWhitespace) else {
+        let utf8 = host.utf8
+        guard !utf8.isEmpty else { return nil }
+
+        var hasColon = false
+        var canBeIPv4 = true
+        for byte in utf8 {
+            if byte == 0 || byte <= 0x20 || byte == 0x7F {
+                return nil
+            }
+            if byte >= 0x80 {
+                // Non-ASCII characters cannot form an IPv4/IPv6 literal (and may include Unicode whitespace).
+                return nil
+            }
+            if byte == 0x3A { // ':'
+                hasColon = true
+                canBeIPv4 = false
+            } else if canBeIPv4 {
+                // IPv4 literals (decimal, octal, hex, or integer forms) only use [0-9a-fA-FxX.].
+                let isDigit = byte >= 0x30 && byte <= 0x39
+                let isHexLower = byte >= 0x61 && byte <= 0x66
+                let isHexUpper = byte >= 0x41 && byte <= 0x46
+                let isDotOrX = byte == 0x2E || byte == 0x78 || byte == 0x58
+                if !(isDigit || isHexLower || isHexUpper || isDotOrX) {
+                    canBeIPv4 = false
+                }
+            }
+        }
+
+        if !hasColon && !canBeIPv4 {
             return nil
         }
 
-        if let ipv4 = host.withCString({ cString -> String? in
+        if canBeIPv4, let ipv4 = host.withCString({ cString -> String? in
             var addr4 = in_addr()
             // Use `inet_aton` first so BSD/WHATWG octal, hex, and integer IPv4 literals
             // (e.g. `0177.0.0.1`, `0x7f000001`, `2130706433`) canonicalize accurately to `127.0.0.1`
@@ -208,6 +222,8 @@ public enum DomainNormalizer {
         }) {
             return ipv4
         }
+
+        guard hasColon else { return nil }
 
         let baseHost: String
         let zoneSuffix: String

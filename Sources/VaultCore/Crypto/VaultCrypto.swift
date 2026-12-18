@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 import VaultBase
 
 /// Offloads blocking KDF, bulk indexing, or streaming attachment file crypto off Swift's cooperative thread pool.
@@ -341,7 +342,8 @@ public enum VaultCrypto {
         return result
     }
 
-    /// Runs bulk item indexing off Swift's cooperative thread pool using an isolated key copy.
+    /// Runs bulk item indexing off Swift's cooperative thread pool using per-worker isolated key
+    /// copies across available CPU cores for larger vaults (zero shared `SecretBox` lock contention).
     public static func buildItemIndicesOffloaded(
         from ciphers: [CipherResponse],
         using userKey: SymmetricCryptoKey
@@ -350,7 +352,50 @@ public enum VaultCrypto {
         let keyCopy = userKey.isolatedCopy()
         return try await offloadBlocking {
             defer { keyCopy.erase() }
-            return try buildItemIndices(from: ciphers, using: keyCopy)
+            let coreCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
+            if ciphers.count < 64 || coreCount == 1 {
+                return try buildItemIndices(from: ciphers, using: keyCopy)
+            }
+            let workerCount = min(coreCount, (ciphers.count + 31) / 32)
+            let chunkSize = (ciphers.count + workerCount - 1) / workerCount
+            let chunks = Mutex<[Result<[VaultItemIndex], Error>?]>(
+                Array(repeating: nil, count: workerCount)
+            )
+            DispatchQueue.concurrentPerform(iterations: workerCount) { workerIndex in
+                let start = workerIndex * chunkSize
+                let end = min(ciphers.count, start + chunkSize)
+                guard start < end else { return }
+                let workerKey = keyCopy.isolatedCopy()
+                defer { workerKey.erase() }
+                let outcome: Result<[VaultItemIndex], Error>
+                do {
+                    var local: [VaultItemIndex] = []
+                    local.reserveCapacity(end - start)
+                    for i in start..<end {
+                        let cipher = ciphers[i]
+                        guard cipher.organizationId == nil else { continue }
+                        if let item = try buildItemIndex(from: cipher, using: workerKey) {
+                            local.append(item)
+                        }
+                    }
+                    outcome = .success(local)
+                } catch {
+                    outcome = .failure(error)
+                }
+                chunks.withLock { $0[workerIndex] = outcome }
+            }
+
+            let finished = chunks.withLock { $0 }
+            var combined: [VaultItemIndex] = []
+            combined.reserveCapacity(ciphers.count)
+            for slot in finished {
+                guard let slot else { continue }
+                switch slot {
+                case .success(let partial): combined.append(contentsOf: partial)
+                case .failure(let error): throw error
+                }
+            }
+            return combined
         }
     }
 

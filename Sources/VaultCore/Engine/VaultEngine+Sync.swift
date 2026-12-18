@@ -98,7 +98,7 @@ extension VaultEngine {
         }
     }
 
-    private static func extractEquivalentDomains(from domains: DomainsResponse?) -> [[String]] {
+    static func extractEquivalentDomains(from domains: DomainsResponse?) -> [[String]] {
         var groups: [[String]] = domains?.equivalentDomains ?? []
         if let global = domains?.globalEquivalentDomains {
             for entry in global where !entry.excluded && !entry.domains.isEmpty {
