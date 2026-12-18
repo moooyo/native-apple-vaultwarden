@@ -740,6 +740,66 @@ extension View {
     }
 }
 
+/// Native macOS toolbar search field placed directly in `.primaryAction` so detail action buttons
+/// (`[Edit] | [Archive, Trash, Info]`) sit flush right beside Search in a 3-column `NavigationSplitView`.
+public struct MacToolbarSearchField: View {
+    @Binding private var text: String
+    @Binding private var isPresented: Bool
+    private let prompt: Text
+    @FocusState private var isFocused: Bool
+
+    public init(text: Binding<String>, isPresented: Binding<Bool>, prompt: Text) {
+        self._text = text
+        self._isPresented = isPresented
+        self.prompt = prompt
+    }
+
+    public var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            TextField("", text: $text)
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($isFocused)
+                .macPlaceholder(when: text.isEmpty) {
+                    prompt.font(.system(size: 13))
+                }
+                .onExitCommand {
+                    if !text.isEmpty {
+                        text = ""
+                    } else {
+                        isFocused = false
+                        isPresented = false
+                    }
+                }
+                .accessibilityLabel(prompt)
+
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Clear search", bundle: .module))
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 210, height: 28)
+        .onChange(of: isPresented) { _, presented in
+            if presented { isFocused = true }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused && isPresented { isPresented = false }
+        }
+    }
+}
+
 /// Large Type secret popover displaying characters in groups of 4 with 1-based position indices.
 struct LargeTypeSecretPopoverView: View {
     let secret: String

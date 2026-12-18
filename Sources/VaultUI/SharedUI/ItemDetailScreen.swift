@@ -3,6 +3,22 @@ import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
 
+#if os(macOS)
+/// Optional macOS toolbar search configuration attached directly to `ItemDetailScreen`
+/// so `.searchable(placement: .toolbar)` sits flush beside `.primaryAction` buttons without an extra flexible spacer.
+public struct MacToolbarSearchConfig {
+    public let text: Binding<String>
+    public let isPresented: Binding<Bool>
+    public let prompt: Text
+
+    public init(text: Binding<String>, isPresented: Binding<Bool>, prompt: Text) {
+        self.text = text
+        self.isPresented = isPresented
+        self.prompt = prompt
+    }
+}
+#endif
+
 /// Cross-platform just-in-time single-item detail screen with in-place editing, aligned with
 /// `iPhone-Item`, `iPad-Vault`, `Mac-Vault`, and `Mac-Trash`.
 public struct ItemDetailScreen: View {
@@ -21,6 +37,9 @@ public struct ItemDetailScreen: View {
     private let dismissOnDelete: Bool
     private let onEdit: (PlaintextCipher, String?) -> Void
     private let onCloned: (@MainActor (String) -> Void)?
+    #if os(macOS)
+    private let macToolbarSearch: MacToolbarSearchConfig?
+    #endif
 
     @State private var cipher: PlaintextCipher?
     @State private var currentTOTP: TOTPCodeSnapshot?
@@ -48,6 +67,27 @@ public struct ItemDetailScreen: View {
     @State private var totpCopyTrigger = 0
     @State private var foregroundReloadTask: Task<Void, Never>?
 
+    #if os(macOS)
+    public init(
+        store: VaultStore,
+        cipherID: String,
+        infoCommandTrigger: Int = 0,
+        editCommandTrigger: Int = 0,
+        dismissOnDelete: Bool = false,
+        macToolbarSearch: MacToolbarSearchConfig? = nil,
+        onEdit: @escaping (PlaintextCipher, String?) -> Void = { _, _ in },
+        onCloned: (@MainActor (String) -> Void)? = nil
+    ) {
+        self.store = store
+        self.cipherID = cipherID
+        self.infoCommandTrigger = infoCommandTrigger
+        self.editCommandTrigger = editCommandTrigger
+        self.dismissOnDelete = dismissOnDelete
+        self.macToolbarSearch = macToolbarSearch
+        self.onEdit = onEdit
+        self.onCloned = onCloned
+    }
+    #else
     public init(
         store: VaultStore,
         cipherID: String,
@@ -65,6 +105,7 @@ public struct ItemDetailScreen: View {
         self.onEdit = onEdit
         self.onCloned = onCloned
     }
+    #endif
 
     private var isEditing: Bool { inlineEditor != nil }
 
@@ -1092,7 +1133,9 @@ public struct ItemDetailScreen: View {
     private var detailToolbar: some ToolbarContent {
         if let editor = inlineEditor {
             #if os(macOS)
-            ToolbarItem(placement: .cancellationAction) {
+            // Mac: right-aligned [Cancel] [Save] flush beside [Search] (`Mac-Vault.dc.html:32-34`)
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                         inlineEditor = nil
@@ -1101,9 +1144,7 @@ public struct ItemDetailScreen: View {
                     Text("Cancel", bundle: .module)
                 }
                 .keyboardShortcut(.cancelAction)
-            }
 
-            ToolbarItem(placement: .confirmationAction) {
                 Button {
                     saveInlineEdit(editor)
                 } label: {
@@ -1113,6 +1154,12 @@ public struct ItemDetailScreen: View {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!editor.canSave)
                 .accessibilityLabel(Text("Save", bundle: .module))
+            }
+            if let search = macToolbarSearch {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+                ToolbarItem(placement: .primaryAction) {
+                    MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
+                }
             }
             #else
             if isPhoneCompact {
@@ -1161,7 +1208,8 @@ public struct ItemDetailScreen: View {
             #endif
         } else if let cipher {
             #if os(macOS)
-            // Mac: [Edit] | [Archive, Move to Trash, Item Info] (`Mac-Vault.dc.html:20-30`)
+            // Mac: right-aligned [Edit] | [Archive, Move to Trash, Item Info] | [Search] (`Mac-Vault.dc.html:19-38`)
+            ToolbarSpacer(.flexible, placement: .primaryAction)
             if cipher.deletedDate == nil && cipher.archivedDate == nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button { beginEditingFlow() } label: {
@@ -1198,6 +1246,14 @@ public struct ItemDetailScreen: View {
                     .popover(isPresented: $showItemInfoPopover) {
                         itemInfoPopoverContent(cipher: cipher)
                     }
+                }
+                if macToolbarSearch != nil {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+            }
+            if let search = macToolbarSearch {
+                ToolbarItem(placement: .primaryAction) {
+                    MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
                 }
             }
             #else

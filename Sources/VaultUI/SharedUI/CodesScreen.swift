@@ -106,12 +106,21 @@ public struct CodesScreen: View {
         #endif
         .toolbar {
             if let onAddCodeLogin {
+                #if os(macOS)
+                ToolbarItem(placement: .navigation) {
+                    Button(action: onAddCodeLogin) {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel(Text("Add login with verification code", bundle: .module))
+                }
+                #else
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: onAddCodeLogin) {
                         Image(systemName: "plus")
                     }
                     .accessibilityLabel(Text("Add login with verification code", bundle: .module))
                 }
+                #endif
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)

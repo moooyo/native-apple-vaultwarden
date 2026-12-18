@@ -17,6 +17,7 @@ struct MacVaultListColumnView: View {
         List(selection: $store.selectedCipherIDs) {
             ForEach(displayed) { item in
                 listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
+                    .listRowSeparator(.hidden)
             }
         }
         .listStyle(.inset)
@@ -212,6 +213,7 @@ struct MacVaultDetailColumnView: View {
     let appState: MacAppState
     let store: VaultStore
     let account: AccountInfo
+    var toolbarSearch: MacToolbarSearchConfig? = nil
 
     var body: some View {
         switch appState.sidebarSelection {
@@ -228,12 +230,21 @@ struct MacVaultDetailColumnView: View {
         default:
             if store.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(appState: appState, store: store, selectedIDs: store.selectedCipherIDs)
+                    .toolbar {
+                        ToolbarSpacer(.flexible, placement: .primaryAction)
+                        if let search = toolbarSearch {
+                            ToolbarItem(placement: .primaryAction) {
+                                MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
+                            }
+                        }
+                    }
             } else if let selectedID = store.selectedCipherID {
                 ItemDetailScreen(
                     store: store,
                     cipherID: selectedID,
                     infoCommandTrigger: appState.infoCommandTrigger,
                     editCommandTrigger: appState.editCommandTrigger,
+                    macToolbarSearch: toolbarSearch,
                     onEdit: { cipher, repromptPassword in
                         appState.beginEditing(cipher: cipher, repromptPassword: repromptPassword)
                     },
@@ -244,6 +255,14 @@ struct MacVaultDetailColumnView: View {
             } else {
                 ContentUnavailableView {
                     Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
+                }
+                .toolbar {
+                    ToolbarSpacer(.flexible, placement: .primaryAction)
+                    if let search = toolbarSearch {
+                        ToolbarItem(placement: .primaryAction) {
+                            MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
+                        }
+                    }
                 }
             }
         }
