@@ -212,24 +212,42 @@ struct TOTPQRCodeScannerSheet: UIViewControllerRepresentable {
             action: #selector(Coordinator.cancel)
         )
         let nav = UINavigationController(rootViewController: scanner)
-        Task { @MainActor in
+        context.coordinator.scanner = scanner
+        context.coordinator.startTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
             do { try scanner.startScanning() }
-            catch { onError(error.localizedDescription) }
+            catch {
+                guard !Task.isCancelled else { return }
+                onError(error.localizedDescription)
+            }
         }
         return nav
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
 
+    static func dismantleUIViewController(_ uiViewController: UINavigationController, coordinator: Coordinator) {
+        coordinator.stopScanner()
+    }
+
     @MainActor
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let parent: TOTPQRCodeScannerSheet
+        weak var scanner: DataScannerViewController?
+        var startTask: Task<Void, Never>?
         private var finished = false
         init(parent: TOTPQRCodeScannerSheet) { self.parent = parent }
+
+        func stopScanner() {
+            startTask?.cancel()
+            startTask = nil
+            scanner?.stopScanning()
+        }
 
         @objc func cancel() {
             guard !finished else { return }
             finished = true
+            stopScanner()
             parent.onCancel()
         }
 

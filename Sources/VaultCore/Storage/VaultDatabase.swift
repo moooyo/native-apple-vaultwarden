@@ -25,6 +25,7 @@ public actor VaultDatabase {
     public nonisolated var unownedExecutor: UnownedSerialExecutor { ioQueue.asUnownedSerialExecutor() }
 
     private var dbQueue: DatabaseQueue?
+    private var didVerifySchema = false
 
     public init(directoryURL: URL) {
         self.databaseURL = directoryURL.appendingPathComponent(Self.databaseFileName, isDirectory: false)
@@ -48,15 +49,19 @@ public actor VaultDatabase {
     private func openQueue() throws -> DatabaseQueue {
         if let existing = dbQueue { return existing }
 
-        let directory = databaseURL.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } catch {
-            throw VaultStorageError.directoryCreationFailed(error.localizedDescription)
+        let fileExists = FileManager.default.fileExists(atPath: databaseURL.path)
+        if !fileExists {
+            didVerifySchema = false
+            let directory = databaseURL.deletingLastPathComponent()
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw VaultStorageError.directoryCreationFailed(error.localizedDescription)
+            }
         }
 
         var config = Configuration()
@@ -68,17 +73,42 @@ public actor VaultDatabase {
         let queue: DatabaseQueue
         do {
             queue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-            try Self.ensureSchema(in: queue)
-            try queue.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA journal_mode = DELETE")
+            if !didVerifySchema {
+                let alreadyInitialized = try fileExists && Self.isSchemaInitialized(in: queue)
+                if !alreadyInitialized {
+                    try Self.ensureSchema(in: queue)
+                    try queue.writeWithoutTransaction { db in
+                        try db.execute(sql: "PRAGMA journal_mode = DELETE")
+                    }
+                    Self.hardenDatabaseFile(at: databaseURL)
+                }
+                didVerifySchema = true
             }
         } catch {
             throw VaultStorageError.databaseOpenFailed(error.localizedDescription)
         }
 
-        Self.hardenDatabaseFile(at: databaseURL)
         self.dbQueue = queue
         return queue
+    }
+
+    /// Lightweight read-only check so cold AutoFill opens and post-lock reopens on an already-initialized
+    /// database avoid taking an exclusive SQLite write lock (`CREATE TABLE` / `PRAGMA journal_mode`).
+    private static func isSchemaInitialized(in queue: DatabaseQueue) throws -> Bool {
+        try queue.read { db in
+            let mode = try String.fetchOne(db, sql: "PRAGMA journal_mode")?.lowercased()
+            guard mode == "delete" else { return false }
+            let tableCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('kv', 'ciphers', 'folders')"
+            ) ?? 0
+            guard tableCount == 3 else { return false }
+            let indexCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_ciphers_type'"
+            ) ?? 0
+            return indexCount == 1
+        }
     }
 
     private static func ensureSchema(in queue: DatabaseQueue) throws {

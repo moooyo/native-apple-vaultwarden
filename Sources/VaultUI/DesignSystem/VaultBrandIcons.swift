@@ -170,8 +170,18 @@ public struct AccountInitialsAvatar: View {
     }
 
     #if os(iOS)
+    private struct TabImageCacheKey: Hashable {
+        let initials: String
+        let size: Int
+        let isSelected: Bool
+    }
+
+    @MainActor
+    private static var tabImageCache: [TabImageCacheKey: UIImage] = [:]
+
     /// Renders the circular initials avatar as an original-mode UIImage so UIKit/SwiftUI `Tab`
     /// keeps the circular fill and active ring instead of stripping shapes to bare text.
+    /// Cached by `(initials, size, isSelected)` so `body` re-evaluations never redraw CoreGraphics bitmaps.
     @MainActor
     public static func renderTabImage(
         email: String,
@@ -179,8 +189,13 @@ public struct AccountInitialsAvatar: View {
         size: CGFloat = 32,
         isSelected: Bool = false
     ) -> UIImage {
+        let label = initials(from: email, name: name)
+        let key = TabImageCacheKey(initials: label, size: Int((size * 2).rounded()), isSelected: isSelected)
+        if let cached = tabImageCache[key] {
+            return cached
+        }
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
-        return renderer.image { _ in
+        let image = renderer.image { _ in
             let rect = CGRect(x: 0, y: 0, width: size, height: size)
             let inset: CGFloat = isSelected ? 2 : 0
             let circleRect = rect.insetBy(dx: inset, dy: inset)
@@ -194,7 +209,7 @@ public struct AccountInitialsAvatar: View {
                 ring.stroke()
             }
 
-            let text = initials(from: email, name: name) as NSString
+            let text = label as NSString
             let font = UIFont.systemFont(ofSize: size * 0.38, weight: .semibold)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -209,6 +224,11 @@ public struct AccountInitialsAvatar: View {
             )
             text.draw(in: textRect, withAttributes: attrs)
         }.withRenderingMode(.alwaysOriginal)
+        if tabImageCache.count >= 8 {
+            tabImageCache.removeAll(keepingCapacity: true)
+        }
+        tabImageCache[key] = image
+        return image
     }
     #endif
 }

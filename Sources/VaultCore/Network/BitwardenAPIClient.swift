@@ -353,11 +353,31 @@ public final class BitwardenAPIClient: Sendable {
         )
     }
 
-    public func uploadAttachment(cipherID: String, attachmentID: String, fileURL: URL) async throws {
+    public func uploadAttachment(
+        cipherID: String,
+        attachmentID: String,
+        fileURL: URL,
+        preformattedMultipartBoundary: String? = nil
+    ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
-        let boundary = "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let stagedURL = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
-        defer { try? FileManager.default.removeItem(at: stagedURL) }
+        let boundary: String
+        let uploadURL: URL
+        let ownedStagedURL: URL?
+        if let preformattedMultipartBoundary {
+            boundary = preformattedMultipartBoundary
+            uploadURL = fileURL
+            ownedStagedURL = nil
+        } else {
+            boundary = Self.makeMultipartBoundary()
+            let staged = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
+            uploadURL = staged
+            ownedStagedURL = staged
+        }
+        defer {
+            if let ownedStagedURL {
+                try? FileManager.default.removeItem(at: ownedStagedURL)
+            }
+        }
 
         try await executeAuthenticated { [self] bearer in
             var request = self.makeRequest(
@@ -366,7 +386,7 @@ public final class BitwardenAPIClient: Sendable {
                 contentType: "multipart/form-data; boundary=\(boundary)"
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await self.transport.uploadFile(request, fileURL: stagedURL)
+            let (data, response) = try await self.transport.uploadFile(request, fileURL: uploadURL)
             try self.checkHTTPStatus(response, data: data)
         }
     }
@@ -416,11 +436,31 @@ public final class BitwardenAPIClient: Sendable {
         )
     }
 
-    public func uploadSendFile(sendID: String, fileID: String, fileURL: URL) async throws {
+    public func uploadSendFile(
+        sendID: String,
+        fileID: String,
+        fileURL: URL,
+        preformattedMultipartBoundary: String? = nil
+    ) async throws {
         let url = try environment.apiURL(pathComponents: ["sends", sendID, "file", fileID])
-        let boundary = "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let stagedURL = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
-        defer { try? FileManager.default.removeItem(at: stagedURL) }
+        let boundary: String
+        let uploadURL: URL
+        let ownedStagedURL: URL?
+        if let preformattedMultipartBoundary {
+            boundary = preformattedMultipartBoundary
+            uploadURL = fileURL
+            ownedStagedURL = nil
+        } else {
+            boundary = Self.makeMultipartBoundary()
+            let staged = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
+            uploadURL = staged
+            ownedStagedURL = staged
+        }
+        defer {
+            if let ownedStagedURL {
+                try? FileManager.default.removeItem(at: ownedStagedURL)
+            }
+        }
 
         try await executeAuthenticated { [self] bearer in
             var request = self.makeRequest(
@@ -429,7 +469,7 @@ public final class BitwardenAPIClient: Sendable {
                 contentType: "multipart/form-data; boundary=\(boundary)"
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await self.transport.uploadFile(request, fileURL: stagedURL)
+            let (data, response) = try await self.transport.uploadFile(request, fileURL: uploadURL)
             try self.checkHTTPStatus(response, data: data)
         }
     }
@@ -660,6 +700,18 @@ public final class BitwardenAPIClient: Sendable {
         }.joined(separator: "&").data(using: .utf8) ?? Data()
     }
 
+    public static func makeMultipartBoundary() -> String {
+        "OpenVault-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+    }
+
+    public static func multipartHeader(boundary: String, fileName: String = "data") -> Data {
+        Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(fileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
+    }
+
+    public static func multipartTrailer(boundary: String) -> Data {
+        Data("\r\n--\(boundary)--\r\n".utf8)
+    }
+
     static func writeMultipartTempFile(from fileURL: URL, boundary: String, fileName: String = "data") async throws -> URL {
         try await offloadBlocking {
             let stagingDir = FileManager.default.temporaryDirectory
@@ -674,12 +726,11 @@ public final class BitwardenAPIClient: Sendable {
                 defer { try? output.close() }
                 let input = try FileHandle(forReadingFrom: fileURL)
                 defer { try? input.close() }
-                let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(fileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-                try output.write(contentsOf: Data(header.utf8))
+                try output.write(contentsOf: multipartHeader(boundary: boundary, fileName: fileName))
                 while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
                     try output.write(contentsOf: chunk)
                 }
-                try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+                try output.write(contentsOf: multipartTrailer(boundary: boundary))
                 return stagedURL
             } catch {
                 try? FileManager.default.removeItem(at: stagedURL)
