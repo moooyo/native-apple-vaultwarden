@@ -60,8 +60,8 @@ public struct VaultItemRow: View, Equatable {
                     .foregroundStyle(.primary)
                     .lineLimit(lineLimit)
 
-                if let subtitle = resolvedSubtitle {
-                    Text(subtitle)
+                if let subtitleText = resolvedSubtitleText {
+                    subtitleText
                         #if os(macOS)
                         .font(VaultTokens.Typography.macSubheadline)
                         #else
@@ -93,11 +93,41 @@ public struct VaultItemRow: View, Equatable {
         .accessibilityIdentifier("vault-item-\(summary.id)")
     }
 
-    private var resolvedSubtitle: String? {
+    private var resolvedSubtitleText: Text? {
         if let subtitleOverride, !subtitleOverride.isEmpty {
-            return subtitleOverride
+            return Text(subtitleOverride)
         }
-        return Self.defaultSubtitle(for: summary, showLoginUsername: showUsername)
+        return Self.defaultSubtitleText(for: summary, showLoginUsername: showUsername)
+    }
+
+    public static func defaultSubtitleText(for summary: VaultItemIndex, showLoginUsername: Bool) -> Text? {
+        let typeKey: LocalizedStringKey = switch summary.type {
+        case .login: "Login"
+        case .secureNote: "Secure Note"
+        case .card: "Card"
+        case .identity: "Identity"
+        case .sshKey: "SSH Key"
+        }
+        switch summary.type {
+        case .login:
+            if showLoginUsername, let sub = summary.subtitle, !sub.isEmpty { return Text(sub) }
+            return nil
+        case .card:
+            if let sub = summary.subtitle, !sub.isEmpty { return Text(sub) }
+            return Text(typeKey, bundle: .module)
+        case .identity:
+            if let sub = summary.subtitle, !sub.isEmpty {
+                return Text("\(Text(typeKey, bundle: .module)) · \(Text(sub))")
+            }
+            return Text(typeKey, bundle: .module)
+        case .sshKey:
+            if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
+                return Text("\(Text(typeKey, bundle: .module)) · \(Text(sub))")
+            }
+            return Text(typeKey, bundle: .module)
+        case .secureNote:
+            return Text(typeKey, bundle: .module)
+        }
     }
 
     public static func defaultSubtitle(for summary: VaultItemIndex, showLoginUsername: Bool) -> String? {

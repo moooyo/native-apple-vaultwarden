@@ -1,0 +1,606 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import VaultBase
+import VaultCore
+
+/// Reusable macOS Menu Bar popover UI aligned with `Mac-MenuBar.dc.html` and `CHANGES-2026-12-18.md §5`.
+public struct MacMenuBarPopoverContent: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private let store: VaultStore
+    private let onNavigateToCipher: (String) -> Void
+    private let onGenerateAndCopyPassword: () -> Bool
+    private let onOpenMainWindow: () -> Void
+
+    private struct CachedTOTP {
+        let period: Int
+        let step: Int
+        let code: String
+    }
+
+    @State private var quickQuery = ""
+    @State private var selectedRowID: String?
+    @State private var copiedKey: String?
+    @State private var copiedResetTask: Task<Void, Never>?
+    @State private var liveTOTPCodes: [String: CachedTOTP] = [:]
+    @State private var isPopoverVisible = true
+    @State private var isUnlockingWithBiometrics = false
+    @State private var unlockError: String?
+
+    public init(
+        store: VaultStore,
+        onNavigateToCipher: @escaping (String) -> Void,
+        onGenerateAndCopyPassword: @escaping () -> Bool,
+        onOpenMainWindow: @escaping () -> Void
+    ) {
+        self.store = store
+        self.onNavigateToCipher = onNavigateToCipher
+        self.onGenerateAndCopyPassword = onGenerateAndCopyPassword
+        self.onOpenMainWindow = onOpenMainWindow
+    }
+
+    private var displayedQuickItems: [VaultItemIndex] {
+        let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Array(store.items(matching: VaultQuery(scope: .active, sortOrder: .modifiedDescending)).prefix(7))
+        }
+        return Array(store.items(matching: VaultQuery(scope: .active, searchQuery: trimmed, sortOrder: .nameAscending)).prefix(8))
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // CHANGES-2026-12-18.md §5: No redundant `● Unlocked` pill in header when unlocked.
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                OpenVaultAppIconTile(size: 24)
+                Text("OpenVault", bundle: .module)
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                if !store.isUnlocked {
+                    Text(store.phase == .signedOut ? "Signed Out" : "Locked", bundle: .module)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            switch store.phase {
+            case .unlocked:
+                unlockedMenuContent
+
+            case .locked(let account):
+                lockedMenuContent(account: account)
+
+            case .signedOut:
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    Text("Sign in to access your vault from the menu bar.", bundle: .module)
+                        .font(VaultTokens.Typography.macSubheadline)
+                        .foregroundStyle(.secondary)
+                    Button(action: onOpenMainWindow) {
+                        Text("Open OpenVault", bundle: .module).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
+            }
+        }
+        .frame(width: 380)
+        .background(VaultTokens.Colors.groupedBackground)
+        .onAppear { isPopoverVisible = true }
+        .onDisappear {
+            isPopoverVisible = false
+            resetTransientState()
+        }
+        .onChange(of: store.contentGeneration) { _, _ in
+            resetTransientState()
+        }
+    }
+
+    private func resetTransientState() {
+        copiedResetTask?.cancel()
+        copiedResetTask = nil
+        copiedKey = nil
+        quickQuery = ""
+        selectedRowID = nil
+        liveTOTPCodes = [:]
+        unlockError = nil
+    }
+
+    private func lockedMenuContent(account: AccountInfo) -> some View {
+        VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+            Text(account.email)
+                .font(VaultTokens.Typography.macSubheadline)
+                .foregroundStyle(.secondary)
+            if let error = unlockError { ErrorBannerView(message: error) }
+
+            if account.biometricUnlockEnabled && store.biometricAvailable {
+                Button {
+                    guard !isUnlockingWithBiometrics else { return }
+                    isUnlockingWithBiometrics = true
+                    unlockError = nil
+                    Task {
+                        defer { isUnlockingWithBiometrics = false }
+                        do {
+                            try await store.unlockWithBiometrics(
+                                reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .module)
+                            )
+                        } catch {
+                            unlockError = VaultCoreError.map(error).localizedDescription
+                        }
+                    }
+                } label: {
+                    HStack(spacing: VaultTokens.Spacing.sm) {
+                        if isUnlockingWithBiometrics {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "touchid")
+                        }
+                        Text("Unlock with Touch ID", bundle: .module)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .disabled(isUnlockingWithBiometrics)
+
+                Button(action: onOpenMainWindow) {
+                    Text("Open OpenVault", bundle: .module).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+            } else {
+                Button(action: onOpenMainWindow) {
+                    Text("Open OpenVault", bundle: .module).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder
+    private var unlockedMenuContent: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            MenuBarVaultSearchField(
+                query: $quickQuery,
+                onMoveSelection: moveSelection,
+                onSubmit: copyActiveRowPrimarySecret
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: 20)
+            .macPlaceholder(when: quickQuery.isEmpty) {
+                Text("Search Vault", bundle: .module)
+                    .font(.system(size: 13))
+            }
+
+            if !quickQuery.isEmpty {
+                Button { quickQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Clear search", bundle: .module))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(VaultTokens.Colors.subtleFill, in: Capsule())
+        .padding(.horizontal, 14)
+        .onChange(of: quickQuery) { _, _ in
+            selectedRowID = nil
+        }
+
+        let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        Text(isSearching ? "Results" : "Recent", bundle: .module)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
+            .accessibilityAddTraits(.isHeader)
+
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                let items = displayedQuickItems
+                if items.isEmpty {
+                    Text(isSearching ? "No matching items" : "No recent items", bundle: .module)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                } else {
+                    ForEach(items) { quickItemRow(item: $0) }
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .frame(height: 338)
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+
+        Divider().padding(.top, 4)
+
+        VStack(spacing: 1) {
+            MenuBarFooterButton(
+                title: copiedKey == "gen" ? "Copied New Password" : "Generate & Copy Password",
+                systemImage: "sparkles",
+                shortcutHint: "⌥⌘G"
+            ) {
+                if onGenerateAndCopyPassword() {
+                    flashCopied("gen")
+                }
+            }
+            .keyboardShortcut("g", modifiers: [.option, .command])
+
+            MenuBarFooterButton(title: "Open OpenVault", systemImage: "macwindow", shortcutHint: nil, action: onOpenMainWindow)
+
+            MenuBarFooterButton(
+                title: "Lock Vault",
+                systemImage: "lock.fill",
+                shortcutHint: "⇧⌘L"
+            ) {
+                Task { await store.lock() }
+            }
+            .keyboardShortcut("l", modifiers: [.shift, .command])
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func resolvedActiveRowID(in items: [VaultItemIndex]) -> String? {
+        if let selectedRowID, items.contains(where: { $0.id == selectedRowID }) { return selectedRowID }
+        return items.first?.id
+    }
+
+    private func quickItemRow(item: VaultItemIndex) -> some View {
+        let isActive = resolvedActiveRowID(in: displayedQuickItems) == item.id
+        let username = (item.type == .login) ? item.subtitle.flatMap { $0.isEmpty ? nil : $0 } : nil
+
+        return HStack(spacing: 6) {
+            Button { selectedRowID = item.id } label: {
+                HStack(spacing: 10) {
+                    item.tileBadge(size: 28, showWebsiteIcons: store.policy.showWebsiteIcons)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let subtitleText = VaultItemRow.defaultSubtitleText(
+                            for: item,
+                            showLoginUsername: store.policy.showUsernamesInList
+                        ) {
+                            subtitleText
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+            .accessibilityActions {
+                if let username {
+                    Button { copyQuickUsername(username, cipherID: item.id) } label: { Text("Copy Username", bundle: .module) }
+                }
+                if item.hasPassword {
+                    Button { copyQuickPassword(item: item) } label: { Text("Copy Password", bundle: .module) }
+                }
+                if item.hasValidTOTP {
+                    Button { copyQuickTOTP(item: item) } label: { Text("Copy Verification Code", bundle: .module) }
+                }
+            }
+
+            if isActive {
+                if let username {
+                    quickActionButton(
+                        symbol: copiedKey == "\(item.id)-u" ? "checkmark" : "person",
+                        help: "Copy Username"
+                    ) { copyQuickUsername(username, cipherID: item.id) }
+                }
+
+                if item.hasPassword {
+                    quickActionButton(
+                        symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
+                        help: "Copy Password"
+                    ) { copyQuickPassword(item: item) }
+                }
+
+                if item.hasValidTOTP && isPopoverVisible {
+                    if item.reprompt != 0 {
+                        quickActionButton(symbol: "lock.fill", help: "Copy Verification Code") {
+                            copyQuickTOTP(item: item)
+                        }
+                    } else {
+                        quickTOTPButton(item: item)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 46)
+        .background(
+            isActive ? VaultTokens.Colors.subtleFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .onHover { if $0 { selectedRowID = item.id } }
+    }
+
+    private func quickActionButton(symbol: String, help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(symbol == "checkmark" ? VaultTokens.Colors.strong : .primary)
+                .frame(width: 30, height: 30)
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+                .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+        }
+        .buttonStyle(.plain)
+        .help(Text(help, bundle: .module))
+        .accessibilityLabel(Text(help, bundle: .module))
+    }
+
+    private func quickTOTPButton(item: VaultItemIndex) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            let isCopied = copiedKey == "\(item.id)-c"
+            let cached = liveTOTPCodes[item.id]
+            let period = max(1, cached?.period ?? 30)
+            let step = Int(context.date.timeIntervalSince1970) / period
+            let formattedCode = (cached?.step == step ? cached?.code : nil).map(OTPRingMath.formattedCode)
+            Button { copyQuickTOTP(item: item) } label: {
+                Group {
+                    if isCopied {
+                        Text("Copied", bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.strong)
+                    } else if let formattedCode {
+                        Text(formattedCode)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .privacySensitive()
+                    } else {
+                        Text("Code", bundle: .module)
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 68, height: 30)
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+                .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+            }
+            .buttonStyle(.plain)
+            .help(Text("Copy Verification Code", bundle: .module))
+            .accessibilityLabel(Text("Copy Verification Code", bundle: .module))
+            .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .module))
+            .task(id: "\(item.id)-\(period)-\(step)") {
+                guard item.reprompt == 0 else { return }
+                if let existing = liveTOTPCodes[item.id], existing.step == step { return }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                let now = Date()
+                if let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: now),
+                   let code = snapshot.code {
+                    let p = max(1, snapshot.period)
+                    liveTOTPCodes[item.id] = CachedTOTP(period: p, step: Int(now.timeIntervalSince1970) / p, code: code)
+                }
+            }
+        }
+    }
+
+    private func moveSelection(delta: Int) {
+        let items = displayedQuickItems
+        guard !items.isEmpty else { return }
+        let idx = items.firstIndex { $0.id == resolvedActiveRowID(in: items) } ?? 0
+        selectedRowID = items[max(0, min(items.count - 1, idx + delta))].id
+    }
+
+    private func copyActiveRowPrimarySecret() {
+        let items = displayedQuickItems
+        guard let target = items.first(where: { $0.id == resolvedActiveRowID(in: items) }) else { return }
+        if target.hasPassword {
+            copyQuickPassword(item: target)
+        } else if target.hasValidTOTP {
+            copyQuickTOTP(item: target)
+        } else {
+            onNavigateToCipher(target.id)
+            onOpenMainWindow()
+        }
+    }
+
+    private func copyQuickUsername(_ username: String, cipherID: String) {
+        store.copyPlaintext(
+            username,
+            label: String(localized: "Username", bundle: .module),
+            cipherID: cipherID,
+            isSensitive: false,
+            showToast: false
+        )
+        flashCopied("\(cipherID)-u")
+    }
+
+    private func copyQuickPassword(item: VaultItemIndex) {
+        if item.reprompt != 0 {
+            onNavigateToCipher(item.id)
+            onOpenMainWindow()
+            store.copyPassword(for: item)
+            return
+        }
+        Task {
+            if let detail = try? await store.engine.cipherDetail(id: item.id),
+               let value = detail.login?.password, !value.isEmpty {
+                store.copyPlaintext(
+                    value,
+                    label: String(localized: "Password", bundle: .module),
+                    cipherID: item.id,
+                    isSensitive: true,
+                    showToast: false
+                )
+                flashCopied("\(item.id)-p")
+            }
+        }
+    }
+
+    private func copyQuickTOTP(item: VaultItemIndex) {
+        if item.reprompt != 0 {
+            onNavigateToCipher(item.id)
+            onOpenMainWindow()
+            store.copyTOTP(for: item)
+            return
+        }
+        Task {
+            if let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: Date()),
+               let code = snapshot.code {
+                store.copyPlaintext(
+                    code,
+                    label: String(localized: "Verification Code", bundle: .module),
+                    cipherID: item.id,
+                    isSensitive: true,
+                    showToast: false
+                )
+                flashCopied("\(item.id)-c")
+            }
+        }
+    }
+
+    private func flashCopied(_ key: String) {
+        copiedResetTask?.cancel()
+        copiedKey = key
+        copiedResetTask = Task {
+            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            guard !Task.isCancelled else { return }
+            if copiedKey == key { copiedKey = nil }
+        }
+    }
+}
+
+private struct MenuBarFooterButton: View {
+    let title: LocalizedStringKey
+    let systemImage: String
+    let shortcutHint: String?
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                Text(title, bundle: .module)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let shortcutHint {
+                    Text(shortcutHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 30)
+            .background(
+                isHovering ? Color.primary.opacity(0.06) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+/// Borderless AppKit text field inside the Menu Bar capsule search bar for auto-focus
+/// and Up/Down/Return keyboard selection without `NSSearchFieldCell` icon/text overlap.
+private struct MenuBarVaultSearchField: NSViewRepresentable {
+    @Binding var query: String
+    let onMoveSelection: (Int) -> Void
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = AutoFocusTextField()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 13)
+        field.textColor = .labelColor
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.isScrollable = true
+        field.delegate = context.coordinator
+        field.setAccessibilityLabel(localizedPrompt(for: context.environment.locale))
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        field.setAccessibilityLabel(localizedPrompt(for: context.environment.locale))
+        if field.stringValue != query { field.stringValue = query }
+    }
+
+    private func localizedPrompt(for locale: Locale) -> String {
+        let identifier = locale.identifier.replacingOccurrences(of: "_", with: "-")
+        let candidates = [identifier, locale.language.languageCode?.identifier].compactMap { $0 }
+        for code in candidates {
+            if let path = Bundle.module.path(forResource: code, ofType: "lproj"),
+               let lproj = Bundle(path: path) {
+                return lproj.localizedString(forKey: "Search Vault", value: "Search Vault", table: nil)
+            }
+        }
+        return String(localized: "Search Vault", bundle: .module)
+    }
+
+    final class AutoFocusTextField: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.makeFirstResponder(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: MenuBarVaultSearchField
+
+        init(_ parent: MenuBarVaultSearchField) { self.parent = parent }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.query = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)): parent.onMoveSelection(1)
+            case #selector(NSResponder.moveUp(_:)): parent.onMoveSelection(-1)
+            case #selector(NSResponder.insertNewline(_:)): parent.onSubmit()
+            default: return false
+            }
+            return true
+        }
+    }
+}
+#endif
