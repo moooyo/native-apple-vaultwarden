@@ -86,7 +86,22 @@ To retain the test report and screenshots, set `OPENVAULT_SIM_RESULT` to a new `
 
 ### System AutoFill Acceptance
 
-Use a properly provisioned iPhone or iPad and a disposable vault account, not the simulator fixture. Enable OpenVault in **Settings → General → AutoFill & Passwords**, unlock the test vault, and enable biometric unlock. In Safari or another app, tap a test site's password field, choose OpenVault from the system picker, and select a synthetic login. Confirm that the username and password reach the receiving app. Repeat and cancel the picker to verify that neither field changes. Seeing an installed extension or its picker alone does not verify a successful fill.
+Use the separate **OpenVault AutoFill Lab** app on an unlocked, developer-enabled iPhone or iPad. The lab builds the production app and extension under new identities; it does not install over OpenVault or use its App Group or keychain. The simulator fixture does not exercise this flow.
+
+Install Apple Development provisioning profiles for the test device. Set `OPENVAULT_DEVELOPMENT_TEAM` and the following profile names or UUIDs:
+
+| Variable | App ID suffix |
+| --- | --- |
+| `OPENVAULT_LAB_APP_PROFILE` | `dev.moooyo.openvault.autofill-lab` |
+| `OPENVAULT_LAB_EXTENSION_PROFILE` | `dev.moooyo.openvault.autofill-lab.autofill` |
+| `OPENVAULT_LAB_RUNNER_PROFILE` | `dev.moooyo.openvault.autofill-lab.uitests.xctrunner` |
+
+The app and extension profiles must allow `group.dev.moooyo.openvault.autofill-lab` and the team-prefixed keychain group `dev.moooyo.openvault.autofill-lab.shared`. Enable AutoFill Credential Provider on the extension's App ID. The runner needs neither shared group. The script checks the signed bundles before deploying. It does not create App IDs or profiles.
+
+1. Run `./Scripts/test-system-autofill.sh prepare "$DEVICE_UDID"`. Sign in to the lab app with a disposable Vaultwarden account, enable biometric unlock there, and enable **OpenVault AutoFill Lab** in **Settings → General → AutoFill & Passwords**. Leave the production provider and app as they are.
+2. Serve [the test form](Tests/SystemAutoFill/form.html) on the trusted LAN-only host `openvault-lab.bf16.dev`. Seed a synthetic login named `OpenVault Lab Login` with an exact URI match for that form and the fixture username and password defined in the HTML. Do not use real credentials; the expected fixture values are part of the static form.
+3. Set `OPENVAULT_AUTOFILL_FORM_URL` to that HTTPS form URL and run `./Scripts/test-system-autofill.sh test "$DEVICE_UDID"`. XCTest opens the form, checks it starts empty, and focuses the password field. Use the system picker to choose the lab provider and item; complete Face ID when prompted. Do not type the fixture values. The test only passes the fill step if the form detects that both expected values arrived. For the cancellation step, open the picker again, cancel it, and tap **Verify locally**. Both fields must stay empty.
+4. Disable the lab provider, uninstall only the lab app and its test runner, and retire the disposable backend when finished. Safari does not submit the form or send credential values back to the server.
 
 ### Local Vaultwarden Integration Tests
 

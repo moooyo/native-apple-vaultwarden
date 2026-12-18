@@ -1,0 +1,28 @@
+include:
+  - project.yml
+name: OpenVaultAutoFillLab
+
+targets:
+  AutoFillDeviceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - Tests/SystemAutoFill/AutoFillDeviceUITests.swift
+    dependencies:
+      - target: OpenVault-iOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTED_PLATFORMS: iphoneos
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).uitests
+        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_AUTOFILL_RUNNER_PROFILE)
+
+schemes:
+  AutoFillDeviceUITests:
+    build:
+      targets:
+        OpenVault-iOS: [test]
+        AutoFillDeviceUITests: [test]
+    test:
+      targets: [AutoFillDeviceUITests]
