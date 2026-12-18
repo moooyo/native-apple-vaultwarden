@@ -29,6 +29,7 @@ let package = Package(
             cSettings: [
                 .headerSearchPath("upstream/include"),
                 .headerSearchPath("upstream/src"),
+                .unsafeFlags(["-O3"]),
             ]
         ),
 

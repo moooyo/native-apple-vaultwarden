@@ -712,10 +712,8 @@ public enum VaultExporter {
         iterations: Int = encryptedExportKdfIterations
     ) throws -> Data {
         guard !filePassword.isEmpty else { throw CryptoError.kdfFailed }
-        let plaintextData = try exportPlaintextJSON(folders: folders, items: items)
-        guard let plaintextString = String(data: plaintextData, encoding: .utf8) else {
-            throw CryptoError.encryptionFailed
-        }
+        var plaintextData = try exportPlaintextJSON(folders: folders, items: items)
+        defer { plaintextData.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let saltBytes = try SecureRandom.bytes(32)
         let saltString = saltBytes.base64EncodedString()
@@ -729,7 +727,7 @@ public enum VaultExporter {
         defer { stretched.erase() }
 
         let validation = try SymmetricCrypto.encrypt(UUID().uuidString.lowercased(), using: stretched)
-        let encryptedData = try SymmetricCrypto.encrypt(plaintextString, using: stretched)
+        let encryptedData = try SymmetricCrypto.encrypt(plaintextData, using: stretched)
 
         let envelope = PasswordEncryptedExportEnvelope(
             encrypted: true,

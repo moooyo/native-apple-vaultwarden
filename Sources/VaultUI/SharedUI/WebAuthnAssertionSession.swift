@@ -162,17 +162,28 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
         anchorProvider: @escaping @MainActor () -> ASPresentationAnchor?,
         onSessionChanged: @escaping @MainActor (WebAuthnTwoFactorAssertionSession?) -> Void
     ) async throws -> String? {
+        final class SessionHolder: @unchecked Sendable {
+            var session: WebAuthnTwoFactorAssertionSession?
+            var cancelledBeforeStart = false
+        }
+        let holder = SessionHolder()
         onSessionChanged(nil)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if holder.cancelledBeforeStart || Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 do {
                     let session = try WebAuthnTwoFactorAssertionSession(
                         challenge: challenge,
                         anchorProvider: anchorProvider
                     ) { result in
+                        holder.session = nil
                         onSessionChanged(nil)
                         continuation.resume(with: result)
                     }
+                    holder.session = session
                     onSessionChanged(session)
                     session.start()
                 } catch {
@@ -181,7 +192,11 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
             }
         } onCancel: {
             Task { @MainActor in
+                holder.cancelledBeforeStart = true
+                let active = holder.session
+                holder.session = nil
                 onSessionChanged(nil)
+                active?.cancel()
             }
         }
     }

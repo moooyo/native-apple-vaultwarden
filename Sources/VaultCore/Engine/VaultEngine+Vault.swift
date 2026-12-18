@@ -452,7 +452,9 @@ extension VaultEngine {
         fileName: String? = nil,
         repromptPassword: String? = nil
     ) async throws -> PlaintextCipher {
-        try await runSerialized { _, userKey, expectedEpoch, client in
+        let maxBytes = configuration.maximumAttachmentBytes
+        do {
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
             guard let existing = try await database.cipher(id: cipherID) else { throw VaultCoreError.itemNotFound }
             guard existing.deletedDate == nil else {
                 throw VaultCoreError.invalidInput("Restore this item from Trash before adding attachments.")
@@ -470,39 +472,58 @@ extension VaultEngine {
             let prepared = try VaultCrypto.prepareAttachmentUpload(fileName: sanitizedName, encCipherKey: existing.key, using: userKey)
             defer { prepared.contentKey.erase() }
 
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-att-up-\(UUID().uuidString.lowercased()).tmp")
-            defer { try? FileManager.default.removeItem(at: tempURL) }
-
-            let didStartScope = fileURL.startAccessingSecurityScopedResource()
-            defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
+            // Encrypt directly into a single multipart-framed staging file off the serial write barrier
+            // so uploading large attachments halves temp disk I/O and never stalls concurrent edits/syncs.
+            let boundary = BitwardenAPIClient.makeMultipartBoundary()
+            let multipartURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-att-up-\(UUID().uuidString.lowercased()).multipart")
+            defer { try? FileManager.default.removeItem(at: multipartURL) }
 
             let contentKey = prepared.contentKey
-            let maxBytes = configuration.maximumAttachmentBytes
             let encryptedByteCount: Int = try await offloadBlocking {
+                let didStartScope = fileURL.startAccessingSecurityScopedResource()
+                defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
                 let input = try FileHandle(forReadingFrom: fileURL)
                 defer { try? input.close() }
-                guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                guard FileManager.default.createFile(atPath: multipartURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                     throw VaultCoreError.storage("Unable to create temporary upload staging file.")
                 }
-                let output = try FileHandle(forWritingTo: tempURL)
+                let output = try FileHandle(forWritingTo: multipartURL)
                 defer { try? output.close() }
-                return try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: contentKey, maximumBytes: maxBytes)
+                try output.write(contentsOf: BitwardenAPIClient.multipartHeader(boundary: boundary))
+                let byteCount = try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: contentKey, maximumBytes: maxBytes)
+                try output.write(contentsOf: BitwardenAPIClient.multipartTrailer(boundary: boundary))
+                return byteCount
             }
+            try requireEpoch(expectedEpoch)
 
+            let client = try await apiClient(for: account)
             let reservation = try await client.createAttachment(
                 cipherID: cipherID,
                 request: AttachmentUploadRequest(key: prepared.wrappedKey, fileName: prepared.encryptedFileName, fileSize: encryptedByteCount)
             )
+            try requireEpoch(expectedEpoch)
             guard !reservation.attachmentId.isEmpty else {
                 throw VaultCoreError.conflict("Unexpected attachment reservation response.")
             }
 
-            try await client.uploadAttachment(cipherID: cipherID, attachmentID: reservation.attachmentId, fileURL: tempURL)
-            let refreshed = try await client.fetchCipher(id: cipherID)
+            try await client.uploadAttachment(
+                cipherID: cipherID,
+                attachmentID: reservation.attachmentId,
+                fileURL: multipartURL,
+                preformattedMultipartBoundary: boundary
+            )
             try requireEpoch(expectedEpoch)
-            try await commitCipherAtomically(refreshed, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: false)
-            return try VaultCrypto.decryptCipher(refreshed, using: userKey)
+
+            return try await runSerialized { _, commitUserKey, commitEpoch, commitClient in
+                guard commitEpoch == expectedEpoch else { throw VaultCoreError.locked }
+                let refreshed = try await commitClient.fetchCipher(id: cipherID)
+                try requireEpoch(commitEpoch)
+                try await commitCipherAtomically(refreshed, userKey: commitUserKey, expectedEpoch: commitEpoch, publishIdentities: false)
+                return try VaultCrypto.decryptCipher(refreshed, using: commitUserKey)
+            }
+        } catch {
+            throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
     }
 
@@ -520,7 +541,8 @@ extension VaultEngine {
             destinationURL: staging,
             repromptPassword: repromptPassword
         )
-        return DownloadedAttachment(fileName: fileName, data: try Data(contentsOf: staging))
+        let data = try await offloadBlocking { try Data(contentsOf: staging) }
+        return DownloadedAttachment(fileName: fileName, data: data)
     }
 
     @discardableResult

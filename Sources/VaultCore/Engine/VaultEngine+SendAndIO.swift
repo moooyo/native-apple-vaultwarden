@@ -52,7 +52,8 @@ extension VaultEngine {
 
     @discardableResult
     public func createFileSend(_ draft: SendDraft, fileURL: URL) async throws -> SendSummary {
-        try await withSerialBarrier {
+        let maxBytes = configuration.maximumAttachmentBytes
+        do {
             let (account, userKey, expectedEpoch) = try requireUnlocked()
             let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedName.isEmpty else {
@@ -67,29 +68,33 @@ extension VaultEngine {
             sanitized.name = trimmedName
             sanitized.fileName = rawFileName
 
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-send-up-\(UUID().uuidString.lowercased()).tmp")
-            defer { try? FileManager.default.removeItem(at: tempURL) }
+            // Stream encrypted Send payload directly into a single multipart temp file off the serial barrier.
+            let boundary = BitwardenAPIClient.makeMultipartBoundary()
+            let multipartURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-send-up-\(UUID().uuidString.lowercased()).multipart")
+            defer { try? FileManager.default.removeItem(at: multipartURL) }
 
             let sendKey = try SendCrypto.randomSendKey()
             defer { sendKey.erase() }
             let symKey = try SendCrypto.deriveSymmetricKey(from: sendKey)
             defer { symKey.erase() }
 
-            let didStartScope = fileURL.startAccessingSecurityScopedResource()
-            defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
-
-            let maxBytes = configuration.maximumAttachmentBytes
             let encryptedByteCount: Int = try await offloadSendBlocking {
+                let didStartScope = fileURL.startAccessingSecurityScopedResource()
+                defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
                 let input = try FileHandle(forReadingFrom: fileURL)
                 defer { try? input.close() }
-                guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                guard FileManager.default.createFile(atPath: multipartURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                     throw VaultCoreError.storage("Unable to create temporary upload file.")
                 }
-                let output = try FileHandle(forWritingTo: tempURL)
+                let output = try FileHandle(forWritingTo: multipartURL)
                 defer { try? output.close() }
-                return try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: symKey, maximumBytes: maxBytes)
+                try output.write(contentsOf: BitwardenAPIClient.multipartHeader(boundary: boundary))
+                let byteCount = try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: symKey, maximumBytes: maxBytes)
+                try output.write(contentsOf: BitwardenAPIClient.multipartTrailer(boundary: boundary))
+                return byteCount
             }
+            try requireEpoch(expectedEpoch)
 
             let prepared = try SendCrypto.encrypt(
                 draft: sanitized,
@@ -107,19 +112,30 @@ extension VaultEngine {
             try requireEpoch(expectedEpoch)
 
             let fileID = reservation.sendResponse.file?.id ?? reservation.sendResponse.id
-            try await client.uploadSendFile(sendID: reservation.sendResponse.id, fileID: fileID, fileURL: tempURL)
+            try await client.uploadSendFile(
+                sendID: reservation.sendResponse.id,
+                fileID: fileID,
+                fileURL: multipartURL,
+                preformattedMultipartBoundary: boundary
+            )
             try requireEpoch(expectedEpoch)
 
-            let created = reservation.sendResponse
-            try await database.upsertSend(created)
-            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
-            let summary = try SendCrypto.decrypt(created, serverBaseURL: account.serverURL, using: userKey)
-            cachedSends.removeAll { $0.id == summary.id }
-            cachedSends.insert(summary, at: 0)
-            sortCachedSends()
-            projectionRevision &+= 1
-            emit(.vaultChanged)
-            return summary
+            return try await withSerialBarrier {
+                let (commitAccount, commitKey, commitEpoch) = try requireUnlocked()
+                guard commitEpoch == expectedEpoch else { throw VaultCoreError.locked }
+                let created = reservation.sendResponse
+                try await database.upsertSend(created)
+                lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+                let summary = try SendCrypto.decrypt(created, serverBaseURL: commitAccount.serverURL, using: commitKey)
+                cachedSends.removeAll { $0.id == summary.id }
+                cachedSends.insert(summary, at: 0)
+                sortCachedSends()
+                projectionRevision &+= 1
+                emit(.vaultChanged)
+                return summary
+            }
+        } catch {
+            throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
     }
 
@@ -205,79 +221,96 @@ extension VaultEngine {
     ) async throws -> ImportOutcome {
         try await withSerialBarrier {
             let (account, userKey, expectedEpoch) = try requireUnlocked()
-            let parseData: Data
-            if source == .onePassword1PUX, Self.looksLikeZipArchive(data) {
-                parseData = try Self.extractOnePasswordExportData(fromZip: data)
-            } else {
-                parseData = data
-            }
+            let existingFoldersSnapshot = cachedFolders
+            let accountID = account.id
+            let keyCopy = userKey.isolatedCopy()
 
-            let parsed = try VaultImporter.parse(data: parseData, source: source)
-            let client = try await apiClient(for: account)
+            // Offload ZIP decompression, CSV/JSON/1PUX parsing, and bulk cipher encryption off
+            // the VaultEngine actor and Swift cooperative thread pool.
+            let preparedImport: (
+                request: ImportCiphersRequest,
+                importedCount: Int,
+                createdFolderCount: Int
+            ) = try await offloadBlocking {
+                defer { keyCopy.erase() }
 
-            var folderRequests: [FolderRequest] = []
-            var folderIndexByName: [String: Int] = [:]
-            var fixedExistingFolderID: String?
-            var fixedNewFolderIndex: Int?
+                let parseData: Data
+                if source == .onePassword1PUX, Self.looksLikeZipArchive(data) {
+                    parseData = try Self.extractOnePasswordExportData(fromZip: data)
+                } else {
+                    parseData = data
+                }
 
-            switch targetFolder {
-            case .preserveOriginal:
-                let existingByName = Dictionary(
-                    cachedFolders.map { ($0.name.lowercased(), $0.id) },
+                let parsed = try VaultImporter.parse(data: parseData, source: source)
+
+                var folderRequests: [FolderRequest] = []
+                var folderIndexByName: [String: Int] = [:]
+                var fixedExistingFolderID: String?
+                var fixedNewFolderIndex: Int?
+
+                let existingFoldersByLower = Dictionary(
+                    existingFoldersSnapshot.map { ($0.name.lowercased(), $0.id) },
                     uniquingKeysWith: { first, _ in first }
                 )
-                for name in parsed.folderNames where existingByName[name.lowercased()] == nil {
-                    let key = name.lowercased()
-                    if folderIndexByName[key] == nil {
-                        folderIndexByName[key] = folderRequests.count
-                        folderRequests.append(try VaultCrypto.encryptFolderName(name, using: userKey))
+
+                switch targetFolder {
+                case .preserveOriginal:
+                    for name in parsed.folderNames where existingFoldersByLower[name.lowercased()] == nil {
+                        let key = name.lowercased()
+                        if folderIndexByName[key] == nil {
+                            folderIndexByName[key] = folderRequests.count
+                            folderRequests.append(try VaultCrypto.encryptFolderName(name, using: keyCopy))
+                        }
+                    }
+                case .existing(let id):
+                    fixedExistingFolderID = id
+                case .createNew(let name):
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        fixedNewFolderIndex = 0
+                        folderRequests.append(try VaultCrypto.encryptFolderName(trimmed, using: keyCopy))
                     }
                 }
-            case .existing(let id):
-                fixedExistingFolderID = id
-            case .createNew(let name):
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    fixedNewFolderIndex = 0
-                    folderRequests.append(try VaultCrypto.encryptFolderName(trimmed, using: userKey))
-                }
-            }
 
-            let existingFoldersByLower = Dictionary(
-                cachedFolders.map { ($0.name.lowercased(), $0.id) },
-                uniquingKeysWith: { first, _ in first }
-            )
+                var cipherRequests: [CipherRequest] = []
+                var relationships: [ImportCiphersRequest.FolderRelationship] = []
+                cipherRequests.reserveCapacity(parsed.items.count)
 
-            var cipherRequests: [CipherRequest] = []
-            var relationships: [ImportCiphersRequest.FolderRelationship] = []
-            cipherRequests.reserveCapacity(parsed.items.count)
-
-            for (idx, entry) in parsed.items.enumerated() {
-                var draft = entry.cipher
-                if let fixedExistingFolderID {
-                    draft.folderID = fixedExistingFolderID
-                } else if let fixedNewFolderIndex {
-                    draft.folderID = nil
-                    relationships.append(.init(key: idx, value: fixedNewFolderIndex))
-                } else if let sourceFolder = entry.sourceFolderName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !sourceFolder.isEmpty {
-                    if let existingID = existingFoldersByLower[sourceFolder.lowercased()] {
-                        draft.folderID = existingID
-                    } else if let newIdx = folderIndexByName[sourceFolder.lowercased()] {
+                for (idx, entry) in parsed.items.enumerated() {
+                    var draft = entry.cipher
+                    if let fixedExistingFolderID {
+                        draft.folderID = fixedExistingFolderID
+                    } else if let fixedNewFolderIndex {
                         draft.folderID = nil
-                        relationships.append(.init(key: idx, value: newIdx))
+                        relationships.append(.init(key: idx, value: fixedNewFolderIndex))
+                    } else if let sourceFolder = entry.sourceFolderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !sourceFolder.isEmpty {
+                        if let existingID = existingFoldersByLower[sourceFolder.lowercased()] {
+                            draft.folderID = existingID
+                        } else if let newIdx = folderIndexByName[sourceFolder.lowercased()] {
+                            draft.folderID = nil
+                            relationships.append(.init(key: idx, value: newIdx))
+                        }
                     }
+                    var req = try VaultCrypto.encryptCipher(draft, using: keyCopy)
+                    req.encryptedFor = accountID
+                    cipherRequests.append(req)
                 }
-                var req = try VaultCrypto.encryptCipher(draft, using: userKey)
-                req.encryptedFor = account.id
-                cipherRequests.append(req)
-            }
 
-            try await client.importCiphers(ImportCiphersRequest(
-                folders: folderRequests,
-                ciphers: cipherRequests,
-                folderRelationships: relationships
-            ))
+                return (
+                    ImportCiphersRequest(
+                        folders: folderRequests,
+                        ciphers: cipherRequests,
+                        folderRelationships: relationships
+                    ),
+                    parsed.items.count,
+                    folderRequests.count
+                )
+            }
+            try requireEpoch(expectedEpoch)
+
+            let client = try await apiClient(for: account)
+            try await client.importCiphers(preparedImport.request)
             try requireEpoch(expectedEpoch)
 
             // Refresh local state via full sync inline, capturing the server's current revision date
@@ -319,7 +352,7 @@ extension VaultEngine {
             await publishCredentialIdentities()
             await sshAgentManager.refreshPublicIdentities()
 
-            return ImportOutcome(importedCount: parsed.items.count, createdFolderCount: folderRequests.count)
+            return ImportOutcome(importedCount: preparedImport.importedCount, createdFolderCount: preparedImport.createdFolderCount)
         }
     }
 

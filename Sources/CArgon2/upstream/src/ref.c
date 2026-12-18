@@ -41,15 +41,19 @@ static void fill_block(const block *prev_block, const block *ref_block,
     block blockR, block_tmp;
     unsigned i;
 
-    copy_block(&blockR, ref_block);
-    xor_block(&blockR, prev_block);
-    copy_block(&block_tmp, &blockR);
-    /* Now blockR = ref_block + prev_block and block_tmp = ref_block + prev_block */
+    /* Fused initial XOR + copy: avoids 2 extra 1 KiB block passes per block. */
     if (with_xor) {
-        /* Saving the next block contents for XOR over: */
-        xor_block(&block_tmp, next_block);
-        /* Now blockR = ref_block + prev_block and
-           block_tmp = ref_block + prev_block + next_block */
+        for (i = 0; i < ARGON2_QWORDS_IN_BLOCK; ++i) {
+            uint64_t x = ref_block->v[i] ^ prev_block->v[i];
+            blockR.v[i] = x;
+            block_tmp.v[i] = x ^ next_block->v[i];
+        }
+    } else {
+        for (i = 0; i < ARGON2_QWORDS_IN_BLOCK; ++i) {
+            uint64_t x = ref_block->v[i] ^ prev_block->v[i];
+            blockR.v[i] = x;
+            block_tmp.v[i] = x;
+        }
     }
 
     /* Apply Blake2 on columns of 64-bit words: (0,1,...,15) , then
@@ -76,8 +80,9 @@ static void fill_block(const block *prev_block, const block *ref_block,
             blockR.v[2 * i + 113]);
     }
 
-    copy_block(next_block, &block_tmp);
-    xor_block(next_block, &blockR);
+    for (i = 0; i < ARGON2_QWORDS_IN_BLOCK; ++i) {
+        next_block->v[i] = block_tmp.v[i] ^ blockR.v[i];
+    }
 }
 
 static void next_addresses(block *address_block, block *input_block,
