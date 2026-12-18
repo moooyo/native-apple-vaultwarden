@@ -394,7 +394,7 @@ struct MacDesignWalkthroughTests {
             let appearance = NSAppearance(named: appearanceName)
             app.appearance = appearance
 
-            func snap<V: View>(_ name: String, size: CGSize, waitMs: Int = 250, borderless: Bool = false, @ViewBuilder content: () -> V) async throws {
+            func snap<V: View>(_ name: String, size: CGSize, waitMs: Int = 250, borderless: Bool = false, captureWindowFrame: Bool = false, @ViewBuilder content: () -> V) async throws {
                 let rootView = content()
                     .environment(\.colorScheme, scheme)
                     .environment(\.locale, Locale(identifier: "zh-Hans"))
@@ -407,7 +407,7 @@ struct MacDesignWalkthroughTests {
 
                 let window = NSWindow(
                     contentRect: NSRect(origin: .zero, size: size),
-                    styleMask: borderless ? [.borderless] : [.titled, .fullSizeContentView],
+                    styleMask: borderless ? [.borderless] : [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                     backing: .buffered,
                     defer: false
                 )
@@ -422,11 +422,12 @@ struct MacDesignWalkthroughTests {
                 window.layoutIfNeeded()
                 hosting.layoutSubtreeIfNeeded()
 
-                guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                let targetView: NSView = (captureWindowFrame ? window.contentView?.superview : nil) ?? hosting
+                guard let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) else {
                     Issue.record("Failed to create bitmapImageRep for \(name)")
                     return
                 }
-                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                targetView.cacheDisplay(in: targetView.bounds, to: rep)
                 guard let png = rep.representation(using: .png, properties: [:]) else {
                     Issue.record("Failed to encode PNG for \(name)")
                     return
@@ -616,7 +617,147 @@ struct MacDesignWalkthroughTests {
                     onCancel: {}
                 )
             }
+
+            // Full 1280×800 3-column & 2-column workspace snapshots capturing real macOS NSToolbar
+            try await snap("Mac-W01-Workspace-Selected", size: CGSize(width: 1280, height: 800), waitMs: 450, captureWindowFrame: true) {
+                WalkthroughMacWorkspaceHarness(store: store, account: account, selectedID: "item-github")
+            }
+            try await snap("Mac-W02-Workspace-EmptyDetail", size: CGSize(width: 1280, height: 800), waitMs: 400, captureWindowFrame: true) {
+                WalkthroughMacWorkspaceHarness(store: store, account: account, selectedID: nil)
+            }
+            try await snap("Mac-W03-Workspace-Send", size: CGSize(width: 1280, height: 800), waitMs: 400, captureWindowFrame: true) {
+                NavigationSplitView {
+                    WalkthroughMacSidebarView(account: account)
+                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+                } detail: {
+                    SendScreen(store: store)
+                }
+            }
+            try await snap("Mac-W04-Workspace-Codes", size: CGSize(width: 1280, height: 800), waitMs: 400, captureWindowFrame: true) {
+                NavigationSplitView {
+                    WalkthroughMacSidebarView(account: account)
+                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+                } detail: {
+                    CodesScreen(store: store, onAddCodeLogin: {}, onOpenLoginItem: { _ in })
+                }
+            }
+            try await snap("Mac-W05-Workspace-Generator", size: CGSize(width: 1280, height: 800), waitMs: 400, captureWindowFrame: true) {
+                NavigationSplitView {
+                    WalkthroughMacSidebarView(account: account)
+                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+                } detail: {
+                    GeneratorScreen(store: store)
+                }
+            }
         }
     }
     #endif
 }
+
+#if os(macOS)
+private struct WalkthroughMacWorkspaceHarness: View {
+    let store: VaultStore
+    let account: AccountInfo
+    let selectedID: String?
+    @State private var searchQuery = ""
+    @State private var isSearchPresented = false
+
+    var body: some View {
+        let searchConfig = MacToolbarSearchConfig(
+            text: $searchQuery,
+            isPresented: $isSearchPresented,
+            prompt: Text("Search Vault", bundle: .vaultUI)
+        )
+        NavigationSplitView {
+            WalkthroughMacSidebarView(account: account)
+                .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+        } content: {
+            let items = store.items(matching: VaultQuery(scope: .active, sortOrder: .nameAscending))
+            List {
+                ForEach(items) { item in
+                    VaultItemRow(summary: item, showUsername: true, showWebsiteIcons: false)
+                        .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.inset)
+            .navigationTitle(Text("All Items", bundle: .vaultUI))
+            .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Menu {
+                        Text("Name", bundle: .vaultUI)
+                    } label: {
+                        Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
+                    }
+                    Button {} label: {
+                        Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                    }
+                }
+            }
+        } detail: {
+            if let selectedID {
+                ItemDetailScreen(store: store, cipherID: selectedID, macToolbarSearch: searchConfig)
+                    .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+            } else {
+                ContentUnavailableView {
+                    Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
+                }
+                .toolbar {
+                    ToolbarSpacer(.flexible, placement: .primaryAction)
+                    ToolbarItem(placement: .primaryAction) {
+                        MacToolbarSearchField(text: $searchQuery, isPresented: $isSearchPresented, prompt: Text("Search Vault", bundle: .vaultUI))
+                    }
+                }
+                .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+            }
+        }
+    }
+}
+
+private struct WalkthroughMacSidebarView: View {
+    let account: AccountInfo
+
+    var body: some View {
+        VStack(spacing: 0) {
+            List {
+                Section {
+                    Label { Text("All Items", bundle: .vaultUI) } icon: { Image(systemName: "tray.full.fill") }.badge(6)
+                    Label { Text("Pinned", bundle: .vaultUI) } icon: { Image(systemName: "star.fill").foregroundStyle(VaultTokens.Colors.pinned) }.badge(1)
+                    Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "clock.badge.checkmark.fill") }.badge(2)
+                }
+                Section {
+                    Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox.fill") }.badge(1)
+                    Label { Text("Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash.fill") }.badge(1)
+                } header: {
+                    Text("Hidden Items", bundle: .vaultUI)
+                }
+            }
+            .listStyle(.sidebar)
+
+            Divider()
+
+            HStack(spacing: 4) {
+                HStack(spacing: 9) {
+                    AccountInitialsAvatar(email: account.email, name: account.name, size: 26)
+                    Text(account.email)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 4)
+                .padding(.trailing, 6)
+                .frame(height: 34)
+
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+    }
+}
+#endif

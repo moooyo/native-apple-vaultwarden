@@ -71,17 +71,18 @@ public struct GeneratorScreen: View {
             }
             .background(VaultTokens.Colors.groupedBackground)
             .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { showHistoryInspector.toggle() } label: {
-                            Image(systemName: "sidebar.trailing")
-                        }
-                        .accessibilityLabel(
-                            showHistoryInspector
-                                ? Text("Hide Generation History", bundle: .module)
-                                : Text("Show Generation History", bundle: .module)
-                        )
+                ToolbarSpacer(.flexible, placement: .primaryAction)
+                ToolbarItem(placement: .primaryAction) {
+                    Button { showHistoryInspector.toggle() } label: {
+                        Image(systemName: "sidebar.trailing")
                     }
+                    .accessibilityLabel(
+                        showHistoryInspector
+                            ? Text("Hide Generation History", bundle: .module)
+                            : Text("Show Generation History", bundle: .module)
+                    )
                 }
+            }
             #else
             Group {
                 if isPadRegular {
