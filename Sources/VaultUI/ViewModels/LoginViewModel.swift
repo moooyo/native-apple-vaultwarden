@@ -197,7 +197,8 @@ public final class LoginViewModel {
                 customHeaders: headers,
                 twoFactor: twoFactorRequest
             )
-            preferences.set(trimmedServer, forKey: Self.lastServerURLKey)
+            serverURL = account.serverURL
+            preferences.set(account.serverURL, forKey: Self.lastServerURLKey)
             pendingTwoFactorPassword = nil
             pendingCustomHeaders = [:]
             twoFactorChallenge = nil
