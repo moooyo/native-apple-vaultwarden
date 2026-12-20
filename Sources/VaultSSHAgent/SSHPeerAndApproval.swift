@@ -200,32 +200,73 @@ public struct SSHApprovalDecision: Sendable {
 
 public typealias SSHApprovalHandler = @Sendable (SSHApprovalRequest) async -> SSHApprovalDecision
 
+/// Outcome of a macOS hardware-presence check for SSH signing approval.
+public enum SSHPresenceAuthResult: Sendable, Equatable {
+    case approved
+    case cancelled
+    case embeddedPresentationUnavailable
+    case failed
+}
+
 /// Hardware-presence authentication helper (Touch ID, Apple Watch, or macOS login password).
 public enum SSHDeviceOwnerAuth {
     private final class ContextBox: @unchecked Sendable {
         let raw: LAContext
-        init() {
-            let ctx = LAContext()
-            ctx.touchIDAuthenticationAllowableReuseDuration = 0
-            self.raw = ctx
+        init(_ context: LAContext = LAContext()) {
+            context.touchIDAuthenticationAllowableReuseDuration = 0
+            self.raw = context
         }
     }
 
+    /// Returns whether Touch ID or Apple Watch is available for an embedded `LAAuthenticationView`.
+    public static func canEvaluateEmbeddedBiometrics() -> Bool {
+        let ctx = LAContext()
+        var error: NSError?
+        return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrCompanion, error: &error)
+    }
+
     public static func evaluatePresence(reason: String) async -> Bool {
-        let box = ContextBox()
+        await evaluatePresence(reason: reason, context: nil) == .approved
+    }
+
+    public static func evaluatePresence(
+        reason: String,
+        context externalContext: BiometricContextBox?
+    ) async -> SSHPresenceAuthResult {
+        let box = ContextBox(externalContext?.context ?? LAContext())
         var error: NSError?
         let policy: LAPolicy
-        if box.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+
+        if externalContext != nil {
+            guard box.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrCompanion, error: &error) else {
+                return .embeddedPresentationUnavailable
+            }
+            policy = .deviceOwnerAuthenticationWithBiometricsOrCompanion
+        } else if box.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
             policy = .deviceOwnerAuthentication
         } else if box.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
             policy = .deviceOwnerAuthenticationWithBiometrics
         } else {
-            return false
+            return .failed
         }
 
         return await withTaskCancellationHandler {
-            do { return try await box.raw.evaluatePolicy(policy, localizedReason: reason) }
-            catch { return false }
+            do {
+                let ok = try await box.raw.evaluatePolicy(policy, localizedReason: reason)
+                return ok ? .approved : .failed
+            } catch let laError as LAError {
+                if externalContext != nil && (laError.code == .invalidDimensions || laError.code.rawValue == -1007) {
+                    return .embeddedPresentationUnavailable
+                }
+                switch laError.code {
+                case .userCancel, .appCancel, .systemCancel, .userFallback:
+                    return .cancelled
+                default:
+                    return .failed
+                }
+            } catch {
+                return .failed
+            }
         } onCancel: {
             box.raw.invalidate()
         }

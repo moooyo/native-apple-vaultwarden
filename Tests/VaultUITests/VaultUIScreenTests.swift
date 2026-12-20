@@ -330,6 +330,28 @@ struct VaultUIScreenTests {
 
         let mapped = VaultCoreError.map(SecurityBridgeError.embeddedPresentationUnavailable)
         #expect(mapped == .securityBridge(.embeddedPresentationUnavailable))
+
+        let prompt = MacSSHApprovalPrompt(
+            callingAppName: "Terminal",
+            callingAppBundlePath: nil,
+            commandDescription: "git push",
+            keyName: "GitHub",
+            keyAlgorithm: "ed25519",
+            fingerprint: "SHA256:test",
+            isVaultLocked: false,
+            defaultPolicy: .askEveryTime
+        )
+        _ = MacSSHApprovalPanelContent(
+            prompt: prompt,
+            canUseBiometrics: true,
+            autoPromptBiometrics: false,
+            onAuthenticateUnlocked: { _ in .embeddedPresentationUnavailable },
+            onUnlockWithBiometrics: { _ in .approved },
+            onUnlockWithPassword: { _ in nil },
+            onApprove: { _ in },
+            onCancel: {}
+        )
+        #expect(MacSSHApprovalAuthResult.approved != .embeddedPresentationUnavailable)
     }
     #endif
 }
