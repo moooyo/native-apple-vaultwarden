@@ -333,7 +333,15 @@ private struct MacRootSceneView: View {
 
 private struct MacSettingsHostView: View {
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     let store: VaultStore
+    @State private var hostWindow: NSWindow?
+
+    private func closeSettingsWindow() {
+        dismiss()
+        hostWindow?.close()
+    }
 
     var body: some View {
         Group {
@@ -341,7 +349,13 @@ private struct MacSettingsHostView: View {
                 SettingsScreen(
                     store: store,
                     onLock: { Task { await store.lock() } },
-                    onSignOut: { Task { await store.signOut() } }
+                    onSignOut: {
+                        Task {
+                            await store.signOut()
+                            closeSettingsWindow()
+                            openWindow(id: "main")
+                        }
+                    }
                 )
                 .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
             } else {
@@ -352,6 +366,28 @@ private struct MacSettingsHostView: View {
                 }
                 .frame(width: 480, height: 280)
             }
+        }
+        .background(MacWindowAccessor { window in
+            if hostWindow !== window {
+                hostWindow = window
+            }
+        })
+        .onChange(of: store.phase) { oldPhase, newPhase in
+            if oldPhase != .signedOut && newPhase == .signedOut {
+                closeSettingsWindow()
+            }
+        }
+    }
+}
+
+private struct MacWindowAccessor: NSViewRepresentable {
+    let onWindowChange: @MainActor (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onWindowChange(nsView.window)
         }
     }
 }
