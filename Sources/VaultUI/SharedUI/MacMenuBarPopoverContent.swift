@@ -7,8 +7,10 @@ import VaultCore
 /// Reusable macOS Menu Bar popover UI aligned with `Mac-MenuBar.dc.html` and `CHANGES-2026-12-18.md §5`.
 public struct MacMenuBarPopoverContent: View {
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.controlActiveState) private var controlActiveState
 
     private let store: VaultStore
+    private let autoPromptBiometrics: Bool
     private let onNavigateToCipher: (String) -> Void
     private let onGenerateAndCopyPassword: () -> Bool
     private let onOpenMainWindow: () -> Void
@@ -27,14 +29,23 @@ public struct MacMenuBarPopoverContent: View {
     @State private var isPopoverVisible = false
     @State private var isUnlockingWithBiometrics = false
     @State private var unlockError: String?
+    @State private var biometricBox: BiometricContextBox?
+    @State private var biometricTask: Task<Void, Never>?
+    @State private var rearmTask: Task<Void, Never>?
+    @State private var activeBiometricAttemptID: UUID?
+    @State private var embeddedFallbackActive = false
+    @State private var embeddedRetryCount = 0
+    @State private var shakeTrigger = 0
 
     public init(
         store: VaultStore,
+        autoPromptBiometrics: Bool = true,
         onNavigateToCipher: @escaping (String) -> Void,
         onGenerateAndCopyPassword: @escaping () -> Bool,
         onOpenMainWindow: @escaping () -> Void
     ) {
         self.store = store
+        self.autoPromptBiometrics = autoPromptBiometrics
         self.onNavigateToCipher = onNavigateToCipher
         self.onGenerateAndCopyPassword = onGenerateAndCopyPassword
         self.onOpenMainWindow = onOpenMainWindow
@@ -91,14 +102,47 @@ public struct MacMenuBarPopoverContent: View {
         }
         .frame(width: 380)
         .background(VaultTokens.Colors.groupedBackground)
-        .onAppear { isPopoverVisible = true }
+        .onAppear {
+            isPopoverVisible = true
+            embeddedRetryCount = 0
+            armBiometricsIfForeground()
+        }
         .onDisappear {
             isPopoverVisible = false
+            cancelBiometricAttempt(onlyIfEmbedded: true)
             resetTransientState()
+        }
+        .onChange(of: controlActiveState) { _, newState in
+            if newState == .key {
+                if !embeddedFallbackActive {
+                    embeddedRetryCount = 0
+                    armBiometricsIfForeground()
+                }
+            } else if !embeddedFallbackActive {
+                cancelBiometricAttempt(onlyIfEmbedded: true)
+            }
+        }
+        .onChange(of: store.phase) { _, newPhase in
+            if case .unlocked = newPhase {
+                cancelBiometricAttempt()
+            }
         }
         .onChange(of: store.contentGeneration) { _, _ in
             resetTransientState()
         }
+    }
+
+    private var isWindowForeground: Bool {
+        controlActiveState == .key
+    }
+
+    private func isShowingEmbeddedTouchID(for account: AccountInfo) -> Bool {
+        isPopoverVisible
+            && isWindowForeground
+            && account.biometricUnlockEnabled
+            && store.biometricAvailable
+            && !embeddedFallbackActive
+            && biometricBox != nil
     }
 
     private func resetTransientState() {
@@ -111,6 +155,129 @@ public struct MacMenuBarPopoverContent: View {
         unlockError = nil
     }
 
+    private func armBiometricsIfForeground() {
+        guard autoPromptBiometrics,
+              isPopoverVisible,
+              isWindowForeground,
+              !embeddedFallbackActive,
+              !isUnlockingWithBiometrics,
+              biometricTask == nil,
+              case .locked(let account) = store.phase,
+              account.biometricUnlockEnabled && store.biometricAvailable else {
+            return
+        }
+        startBiometricUnlock(for: account, automatic: true)
+    }
+
+    private func cancelBiometricAttempt(onlyIfEmbedded: Bool = false) {
+        if onlyIfEmbedded && biometricBox == nil {
+            rearmTask?.cancel()
+            rearmTask = nil
+            return
+        }
+        rearmTask?.cancel()
+        rearmTask = nil
+        activeBiometricAttemptID = nil
+        biometricTask?.cancel()
+        biometricTask = nil
+        biometricBox?.invalidate()
+        biometricBox = nil
+        isUnlockingWithBiometrics = false
+    }
+
+    private func startBiometricUnlock(for account: AccountInfo, automatic: Bool, preserveError: Bool = false) {
+        guard account.biometricUnlockEnabled && store.biometricAvailable, !isUnlockingWithBiometrics else { return }
+        cancelBiometricAttempt()
+        isUnlockingWithBiometrics = true
+        if !preserveError {
+            unlockError = nil
+        }
+
+        let attemptID = UUID()
+        activeBiometricAttemptID = attemptID
+
+        let useEmbeddedView = !embeddedFallbackActive && isPopoverVisible && isWindowForeground
+        let box: BiometricContextBox? = useEmbeddedView ? BiometricContextBox() : nil
+        biometricBox = box
+
+        biometricTask = Task {
+            var shouldRetryWithSystemDialog = false
+            defer {
+                if activeBiometricAttemptID == attemptID {
+                    activeBiometricAttemptID = nil
+                    isUnlockingWithBiometrics = false
+                    biometricTask = nil
+                    if let box, biometricBox === box {
+                        biometricBox = nil
+                    }
+                }
+            }
+
+            if useEmbeddedView {
+                // Wait one main RunLoop turn so LAAuthenticationView attaches to the MenuBarExtra window
+                // before LocalAuthentication evaluates the paired LAContext.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
+                }
+                guard !Task.isCancelled else { return }
+            }
+
+            do {
+                try await store.unlockWithBiometrics(
+                    reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .module),
+                    context: box
+                )
+            } catch let error as VaultCoreError {
+                guard !Task.isCancelled else { return }
+                switch error {
+                case .securityBridge(.embeddedPresentationUnavailable):
+                    embeddedFallbackActive = true
+                    if !automatic {
+                        shouldRetryWithSystemDialog = true
+                    }
+                case .cancelled, .securityBridge(.userCancelled):
+                    // User cancelled: keep popover calm without an error banner.
+                    break
+                case .securityBridge(.authenticationFailed):
+                    unlockError = String(localized: "Touch ID not recognized", bundle: .module)
+                    shakeTrigger &+= 1
+                    if useEmbeddedView && isPopoverVisible && isWindowForeground && embeddedRetryCount < 3 {
+                        embeddedRetryCount += 1
+                        rearmTask = Task {
+                            try? await Task.sleep(for: .milliseconds(350))
+                            guard !Task.isCancelled,
+                                  isPopoverVisible,
+                                  isWindowForeground,
+                                  !embeddedFallbackActive,
+                                  !isUnlockingWithBiometrics,
+                                  case .locked(let currentAccount) = store.phase else { return }
+                            startBiometricUnlock(for: currentAccount, automatic: true, preserveError: true)
+                        }
+                    }
+                default:
+                    unlockError = error.localizedDescription
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                unlockError = VaultCoreError.map(error).localizedDescription
+            }
+
+            if shouldRetryWithSystemDialog {
+                if activeBiometricAttemptID == attemptID {
+                    activeBiometricAttemptID = nil
+                    isUnlockingWithBiometrics = false
+                    biometricTask = nil
+                    if let box, biometricBox === box {
+                        biometricBox = nil
+                    }
+                }
+                startBiometricUnlock(for: account, automatic: false)
+            }
+        }
+    }
+
     private func lockedMenuContent(account: AccountInfo) -> some View {
         VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
             Text(account.email)
@@ -119,37 +286,45 @@ public struct MacMenuBarPopoverContent: View {
             if let error = unlockError { ErrorBannerView(message: error) }
 
             if account.biometricUnlockEnabled && store.biometricAvailable {
-                Button {
-                    guard !isUnlockingWithBiometrics else { return }
-                    isUnlockingWithBiometrics = true
-                    unlockError = nil
-                    Task {
-                        defer { isUnlockingWithBiometrics = false }
-                        do {
-                            try await store.unlockWithBiometrics(
-                                reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .module)
-                            )
-                        } catch {
-                            unlockError = VaultCoreError.map(error).localizedDescription
-                        }
-                    }
-                } label: {
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        if isUnlockingWithBiometrics {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "touchid")
-                        }
+                if isShowingEmbeddedTouchID(for: account), let box = biometricBox {
+                    VStack(spacing: 8) {
+                        MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
+                            .id(ObjectIdentifier(box.context))
+                            .frame(width: 64, height: 64)
+                            .vaultShake(trigger: shakeTrigger)
+                            .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
+
                         Text("Unlock with Touch ID", bundle: .module)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                } else {
+                    Button {
+                        embeddedRetryCount = 0
+                        startBiometricUnlock(for: account, automatic: false)
+                    } label: {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            if isUnlockingWithBiometrics {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "touchid")
+                            }
+                            Text("Unlock with Touch ID", bundle: .module)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .disabled(isUnlockingWithBiometrics)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .disabled(isUnlockingWithBiometrics)
 
-                Button(action: onOpenMainWindow) {
+                Button {
+                    cancelBiometricAttempt()
+                    onOpenMainWindow()
+                } label: {
                     Text("Open OpenVault", bundle: .module).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
