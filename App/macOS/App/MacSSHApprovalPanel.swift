@@ -48,39 +48,56 @@ final class MacSSHApprovalCoordinator {
                     isVaultLocked: request.isVaultLocked,
                     defaultPolicy: request.defaultPolicy
                 )
-                let canBioUnlock = !request.isVaultLocked || (store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable)
+                let canBioUnlock = request.isVaultLocked
+                    ? (store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable)
+                    : SSHDeviceOwnerAuth.canEvaluateEmbeddedBiometrics()
 
                 let rootView = MacSSHApprovalPanelContent(
                     prompt: prompt,
                     canUseBiometrics: canBioUnlock,
-                    onAuthenticateUnlocked: { ttl in
+                    onAuthenticateUnlocked: { context in
                         let reason = String(localized: "Allow \(prompt.callingAppName) to sign with \(prompt.keyName)", bundle: .vaultUI)
-                        let ok = await SSHDeviceOwnerAuth.evaluatePresence(reason: reason)
-                        if ok {
-                            finish(SSHApprovalDecision(approved: true, ttl: ttl))
-                            return nil
+                        switch await SSHDeviceOwnerAuth.evaluatePresence(reason: reason, context: context) {
+                        case .approved:
+                            return .approved
+                        case .cancelled:
+                            return .cancelled
+                        case .embeddedPresentationUnavailable:
+                            return .embeddedPresentationUnavailable
+                        case .failed:
+                            return .failed("Touch ID not recognized")
                         }
-                        return "Authentication canceled."
                     },
-                    onUnlockWithBiometrics: { ttl in
+                    onUnlockWithBiometrics: { context in
                         do {
                             try await store.unlockWithBiometrics(
-                                reason: String(localized: "Unlock OpenVault to sign with \(prompt.keyName)", bundle: .vaultUI)
+                                reason: String(localized: "Unlock OpenVault to sign with \(prompt.keyName)", bundle: .vaultUI),
+                                context: context
                             )
-                            finish(SSHApprovalDecision(approved: true, ttl: ttl))
+                            return .approved
+                        } catch let error as VaultCoreError {
+                            switch error {
+                            case .securityBridge(.embeddedPresentationUnavailable):
+                                return .embeddedPresentationUnavailable
+                            case .cancelled, .securityBridge(.userCancelled):
+                                return .cancelled
+                            default:
+                                return .failed(error.localizedDescription)
+                            }
+                        } catch {
+                            return .failed(VaultCoreError.map(error).localizedDescription)
+                        }
+                    },
+                    onUnlockWithPassword: { pw in
+                        do {
+                            try await store.unlockWithPassword(pw)
                             return nil
                         } catch {
                             return VaultCoreError.map(error).localizedDescription
                         }
                     },
-                    onUnlockWithPassword: { pw, ttl in
-                        do {
-                            try await store.unlockWithPassword(pw)
-                            finish(SSHApprovalDecision(approved: true, ttl: ttl))
-                            return nil
-                        } catch {
-                            return VaultCoreError.map(error).localizedDescription
-                        }
+                    onApprove: { ttl in
+                        finish(SSHApprovalDecision(approved: true, ttl: ttl))
                     },
                     onCancel: {
                         finish(SSHApprovalDecision(approved: false))

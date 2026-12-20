@@ -585,9 +585,10 @@ struct MacDesignWalkthroughTests {
                     canUseBiometrics: true,
                     autoPromptBiometrics: false,
                     forceActiveAppearance: true,
-                    onAuthenticateUnlocked: { _ in nil },
-                    onUnlockWithBiometrics: { _ in nil },
-                    onUnlockWithPassword: { _, _ in nil },
+                    onAuthenticateUnlocked: { _ in .approved },
+                    onUnlockWithBiometrics: { _ in .approved },
+                    onUnlockWithPassword: { _ in nil },
+                    onApprove: { _ in },
                     onCancel: {}
                 )
             }
@@ -598,9 +599,10 @@ struct MacDesignWalkthroughTests {
                     initialShowPasswordField: false,
                     autoPromptBiometrics: false,
                     forceActiveAppearance: true,
-                    onAuthenticateUnlocked: { _ in nil },
-                    onUnlockWithBiometrics: { _ in nil },
-                    onUnlockWithPassword: { _, _ in nil },
+                    onAuthenticateUnlocked: { _ in .approved },
+                    onUnlockWithBiometrics: { _ in .approved },
+                    onUnlockWithPassword: { _ in nil },
+                    onApprove: { _ in },
                     onCancel: {}
                 )
             }
@@ -611,9 +613,10 @@ struct MacDesignWalkthroughTests {
                     initialShowPasswordField: true,
                     autoPromptBiometrics: false,
                     forceActiveAppearance: true,
-                    onAuthenticateUnlocked: { _ in nil },
-                    onUnlockWithBiometrics: { _ in nil },
-                    onUnlockWithPassword: { _, _ in nil },
+                    onAuthenticateUnlocked: { _ in .approved },
+                    onUnlockWithBiometrics: { _ in .approved },
+                    onUnlockWithPassword: { _ in nil },
+                    onApprove: { _ in },
                     onCancel: {}
                 )
             }
