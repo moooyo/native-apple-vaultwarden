@@ -100,6 +100,7 @@ private struct MacSidebarColumnView: View {
     let store: VaultStore
     let account: AccountInfo
     @State private var isAccountMenuOpen = false
+    @State private var showSignOutAlert = false
     @State private var isHoveringAccount = false
     @State private var isHoveringLock = false
 
@@ -234,6 +235,16 @@ private struct MacSidebarColumnView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
         }
+        .alert(Text("Sign Out?", bundle: .vaultUI), isPresented: $showSignOutAlert) {
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .vaultUI) }
+            Button(role: .destructive) {
+                Task { await store.signOut() }
+            } label: {
+                Text("Sign Out", bundle: .vaultUI)
+            }
+        } message: {
+            Text("The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .vaultUI)
+        }
     }
 
     private var accountPopoverContent: some View {
@@ -278,6 +289,14 @@ private struct MacSidebarColumnView: View {
                 isAccountMenuOpen = false
                 Task { await store.lock() }
             }
+            accountMenuButton(
+                title: "Sign Out…",
+                systemImage: "rectangle.portrait.and.arrow.right",
+                isDestructive: true
+            ) {
+                isAccountMenuOpen = false
+                showSignOutAlert = true
+            }
         }
         .padding(6)
         .frame(width: 224)
@@ -287,9 +306,16 @@ private struct MacSidebarColumnView: View {
         title: LocalizedStringKey,
         systemImage: String,
         shortcut: String? = nil,
+        isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        SidebarAccountMenuRow(title: title, systemImage: systemImage, shortcut: shortcut, action: action)
+        SidebarAccountMenuRow(
+            title: title,
+            systemImage: systemImage,
+            shortcut: shortcut,
+            isDestructive: isDestructive,
+            action: action
+        )
     }
 }
 
@@ -297,6 +323,7 @@ private struct SidebarAccountMenuRow: View {
     let title: LocalizedStringKey
     let systemImage: String
     let shortcut: String?
+    let isDestructive: Bool
     let action: () -> Void
 
     @State private var isHovering = false
@@ -306,11 +333,11 @@ private struct SidebarAccountMenuRow: View {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .font(.system(size: 12))
-                    .foregroundStyle(isHovering ? Color.white : Color.secondary)
+                    .foregroundStyle(isHovering ? Color.white : (isDestructive ? Color.red : Color.secondary))
                     .frame(width: 16)
                 Text(title, bundle: .vaultUI)
                     .font(.system(size: 13))
-                    .foregroundStyle(isHovering ? Color.white : Color.primary)
+                    .foregroundStyle(isHovering ? Color.white : (isDestructive ? Color.red : Color.primary))
                 Spacer()
                 if let shortcut {
                     Text(shortcut)
@@ -321,7 +348,7 @@ private struct SidebarAccountMenuRow: View {
             .padding(.horizontal, 8)
             .frame(height: 28)
             .background(
-                isHovering ? Color.accentColor : Color.clear,
+                isHovering ? (isDestructive ? Color.red : Color.accentColor) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contentShape(Rectangle())
