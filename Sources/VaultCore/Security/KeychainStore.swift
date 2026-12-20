@@ -10,6 +10,7 @@ public enum SecurityBridgeError: Error, LocalizedError, Sendable, Equatable {
     case biometricInvalidated
     case userCancelled
     case authenticationFailed
+    case embeddedPresentationUnavailable
     case invalidUserKey
     case invalidEnvelope
     case keychainFailure(Int32)
@@ -26,6 +27,8 @@ public enum SecurityBridgeError: Error, LocalizedError, Sendable, Equatable {
             return "Biometric authentication was cancelled."
         case .authenticationFailed:
             return "Biometric authentication failed."
+        case .embeddedPresentationUnavailable:
+            return "Embedded biometric authentication view is unavailable."
         case .invalidUserKey:
             return "Invalid vault key material."
         case .invalidEnvelope:
@@ -318,10 +321,13 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
             }
             guard ok else { throw SecurityBridgeError.authenticationFailed }
         } catch let laError as LAError {
-            // macOS 27 early-beta workaround noted in handoff: if attaching LAAuthenticationView yields -1007, retry with a fresh context.
-            if externalContext != nil && laError.code.rawValue == -1007 {
-                return try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: fallbackTitle, using: nil)
+            #if os(macOS)
+            // If attaching an embedded LAAuthenticationView fails with invalidDimensions or -1007,
+            // surface a dedicated error so the UI can cleanly switch to the standard system dialog.
+            if externalContext != nil && (laError.code == .invalidDimensions || laError.code.rawValue == -1007) {
+                throw SecurityBridgeError.embeddedPresentationUnavailable
             }
+            #endif
             switch laError.code {
             case .userCancel, .appCancel, .systemCancel, .userFallback:
                 throw SecurityBridgeError.userCancelled
