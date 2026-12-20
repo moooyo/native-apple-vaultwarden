@@ -289,11 +289,7 @@ private struct MacSidebarColumnView: View {
                 isAccountMenuOpen = false
                 Task { await store.lock() }
             }
-            accountMenuButton(
-                title: "Sign Out…",
-                systemImage: "rectangle.portrait.and.arrow.right",
-                isDestructive: true
-            ) {
+            accountMenuButton(title: "Sign Out…", systemImage: "power") {
                 isAccountMenuOpen = false
                 showSignOutAlert = true
             }
@@ -306,16 +302,9 @@ private struct MacSidebarColumnView: View {
         title: LocalizedStringKey,
         systemImage: String,
         shortcut: String? = nil,
-        isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        SidebarAccountMenuRow(
-            title: title,
-            systemImage: systemImage,
-            shortcut: shortcut,
-            isDestructive: isDestructive,
-            action: action
-        )
+        SidebarAccountMenuRow(title: title, systemImage: systemImage, shortcut: shortcut, action: action)
     }
 }
 
@@ -323,7 +312,6 @@ private struct SidebarAccountMenuRow: View {
     let title: LocalizedStringKey
     let systemImage: String
     let shortcut: String?
-    let isDestructive: Bool
     let action: () -> Void
 
     @State private var isHovering = false
@@ -333,11 +321,11 @@ private struct SidebarAccountMenuRow: View {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .font(.system(size: 12))
-                    .foregroundStyle(isHovering ? Color.white : (isDestructive ? Color.red : Color.secondary))
+                    .foregroundStyle(isHovering ? Color.white : Color.secondary)
                     .frame(width: 16)
                 Text(title, bundle: .vaultUI)
                     .font(.system(size: 13))
-                    .foregroundStyle(isHovering ? Color.white : (isDestructive ? Color.red : Color.primary))
+                    .foregroundStyle(isHovering ? Color.white : Color.primary)
                 Spacer()
                 if let shortcut {
                     Text(shortcut)
@@ -348,7 +336,7 @@ private struct SidebarAccountMenuRow: View {
             .padding(.horizontal, 8)
             .frame(height: 28)
             .background(
-                isHovering ? (isDestructive ? Color.red : Color.accentColor) : Color.clear,
+                isHovering ? Color.accentColor : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contentShape(Rectangle())
