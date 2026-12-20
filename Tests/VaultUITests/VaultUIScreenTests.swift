@@ -249,6 +249,15 @@ struct VaultUIScreenTests {
 
         _ = LoginScreen(viewModel: loginVM, onAuthenticated: {})
         _ = UnlockScreen(store: store, account: sampleAccount, onSignOut: {})
+        #if os(macOS)
+        _ = MacMenuBarPopoverContent(
+            store: store,
+            autoPromptBiometrics: false,
+            onNavigateToCipher: { _ in },
+            onGenerateAndCopyPassword: { false },
+            onOpenMainWindow: {}
+        )
+        #endif
         _ = CodesScreen(store: store)
         _ = GeneratorScreen(viewModel: generatorVM, clipboardLifetime: 30)
         _ = SyncStatusScreen(store: store)
