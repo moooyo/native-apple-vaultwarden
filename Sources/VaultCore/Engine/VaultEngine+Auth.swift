@@ -10,7 +10,7 @@ extension VaultEngine {
         customHeaders: [String: String],
         _ body: (ServerEnvironment, BitwardenAPIClient) async throws -> T
     ) async throws -> T {
-        guard let baseURL = URL(string: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let baseURL = ServerEnvironment.parseServerURL(serverURL) else {
             throw VaultCoreError.invalidInput("Enter a valid HTTPS server URL.")
         }
         let sanitizedHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
