@@ -1,4 +1,9 @@
 import Foundation
+#if os(macOS)
+import AppKit
+import LocalAuthentication
+import LocalAuthenticationEmbeddedUI
+#endif
 import SwiftUI
 import Testing
 import VaultBase
@@ -307,4 +312,24 @@ struct VaultUIScreenTests {
         gen.clear()
         #expect(gen.generatedValue.isEmpty)
     }
+
+    #if os(macOS)
+    @Test("MacEmbeddedTouchIDView pairs LAContext with regular-sized LAAuthenticationView and error maps cleanly")
+    func macEmbeddedTouchIDViewConfiguration() {
+        let context = LAContext()
+        defer { context.invalidate() }
+
+        let bridge = MacEmbeddedTouchIDView(context: context, controlSize: .regular)
+        #expect(bridge.context === context)
+        #expect(bridge.controlSize == .regular)
+
+        let nativeView = LAAuthenticationView(context: context, controlSize: .regular)
+        #expect(nativeView.context === context)
+        #expect(nativeView.controlSize == .regular)
+        #expect(nativeView.fittingSize == NSSize(width: 64, height: 64))
+
+        let mapped = VaultCoreError.map(SecurityBridgeError.embeddedPresentationUnavailable)
+        #expect(mapped == .securityBridge(.embeddedPresentationUnavailable))
+    }
+    #endif
 }
