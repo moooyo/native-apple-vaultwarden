@@ -345,6 +345,7 @@ extension VaultEngine {
         _ = try? await database.savePolicy({
             var p = (try? await database.loadPolicy()) ?? CorePolicySnapshot()
             p.sshAgentEnabled = false
+            p.sshAgentBitwardenCompatEnabled = false
             return p
         }())
         await keychain.disableBiometricUnlock()

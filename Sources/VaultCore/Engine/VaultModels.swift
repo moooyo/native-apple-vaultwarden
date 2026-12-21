@@ -290,6 +290,10 @@ public struct SSHAgentStatus: Sendable, Equatable {
     public let enabled: Bool
     public let running: Bool
     public let socketPath: String
+    public let bitwardenCompatEnabled: Bool
+    public let bitwardenCompatRunning: Bool
+    public let bitwardenCompatSocketPath: String
+    public let bitwardenCompatConflict: Bool
     public let identityCount: Int
     public let approvalPolicy: SSHApprovalPolicyPreference
     public let errorMessage: String?
@@ -298,6 +302,10 @@ public struct SSHAgentStatus: Sendable, Equatable {
         enabled: Bool = false,
         running: Bool = false,
         socketPath: String = "",
+        bitwardenCompatEnabled: Bool = false,
+        bitwardenCompatRunning: Bool = false,
+        bitwardenCompatSocketPath: String = "",
+        bitwardenCompatConflict: Bool = false,
         identityCount: Int = 0,
         approvalPolicy: SSHApprovalPolicyPreference = .cache15Minutes,
         errorMessage: String? = nil
@@ -305,6 +313,10 @@ public struct SSHAgentStatus: Sendable, Equatable {
         self.enabled = enabled
         self.running = running
         self.socketPath = socketPath
+        self.bitwardenCompatEnabled = bitwardenCompatEnabled
+        self.bitwardenCompatRunning = bitwardenCompatRunning
+        self.bitwardenCompatSocketPath = bitwardenCompatSocketPath
+        self.bitwardenCompatConflict = bitwardenCompatConflict
         self.identityCount = identityCount
         self.approvalPolicy = approvalPolicy
         self.errorMessage = errorMessage

@@ -221,7 +221,21 @@ public actor VaultEngine {
     @discardableResult
     public func setSSHAgentEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
         let updated = try await updatePolicy { $0.sshAgentEnabled = enabled }
-        return try await sshAgentManager.applyEnabled(enabled, approvalPolicy: updated.sshApprovalPolicy)
+        return try await sshAgentManager.applyEnabled(
+            enabled,
+            bitwardenCompatEnabled: updated.sshAgentBitwardenCompatEnabled,
+            approvalPolicy: updated.sshApprovalPolicy
+        )
+    }
+
+    @discardableResult
+    public func setSSHAgentBitwardenCompatEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
+        let updated = try await updatePolicy { $0.sshAgentBitwardenCompatEnabled = enabled }
+        return try await sshAgentManager.applyEnabled(
+            updated.sshAgentEnabled,
+            bitwardenCompatEnabled: enabled,
+            approvalPolicy: updated.sshApprovalPolicy
+        )
     }
 
     public func updateSSHApprovalPolicy(_ preference: SSHApprovalPolicyPreference) async throws {
@@ -236,7 +250,11 @@ public actor VaultEngine {
     public func restoreSSHAgentIfPersisted() async {
         let currentPolicy = await policy()
         guard currentPolicy.sshAgentEnabled else { return }
-        _ = try? await sshAgentManager.applyEnabled(true, approvalPolicy: currentPolicy.sshApprovalPolicy)
+        _ = try? await sshAgentManager.applyEnabled(
+            true,
+            bitwardenCompatEnabled: currentPolicy.sshAgentBitwardenCompatEnabled,
+            approvalPolicy: currentPolicy.sshApprovalPolicy
+        )
     }
 
     public func stopSSHAgentForTeardown() async {

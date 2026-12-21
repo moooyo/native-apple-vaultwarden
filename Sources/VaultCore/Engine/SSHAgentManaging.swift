@@ -6,6 +6,7 @@ public protocol SSHAgentManaging: Sendable {
     func status(approvalPolicy: SSHApprovalPolicyPreference) async -> SSHAgentStatus
     func applyEnabled(
         _ enabled: Bool,
+        bitwardenCompatEnabled: Bool,
         approvalPolicy: SSHApprovalPolicyPreference
     ) async throws -> SSHAgentStatus
     func updateApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async
@@ -24,6 +25,7 @@ public struct NoopSSHAgentManager: SSHAgentManaging, Sendable {
 
     public func applyEnabled(
         _ enabled: Bool,
+        bitwardenCompatEnabled: Bool,
         approvalPolicy: SSHApprovalPolicyPreference
     ) async throws -> SSHAgentStatus {
         SSHAgentStatus(approvalPolicy: approvalPolicy)

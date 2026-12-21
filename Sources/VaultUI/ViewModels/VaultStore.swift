@@ -899,6 +899,15 @@ public final class VaultStore {
         }
     }
 
+    public func setSSHAgentBitwardenCompatEnabled(_ enabled: Bool) async {
+        do {
+            sshAgentStatus = try await engine.setSSHAgentBitwardenCompatEnabled(enabled)
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+            sshAgentStatus = await engine.sshAgentStatus()
+        }
+    }
+
     public func setSSHApprovalPolicy(_ preference: SSHApprovalPolicyPreference) async {
         do {
             try await engine.updateSSHApprovalPolicy(preference)

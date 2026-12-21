@@ -616,5 +616,124 @@ struct SSHAgentTests {
         // Second request immediately succeeds (promptInFlight was properly released).
         #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
     }
+
+    @Test("Bitwarden compatibility listens on both sockets, replaces dangling symlinks, and skips active listeners")
+    func bitwardenCompatDualListenAndProbeConflict() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ov-ssh-bw-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let primaryPath = dir.appendingPathComponent("agent.sock").path
+        let compatPath = dir.appendingPathComponent("bitwarden.sock").path
+
+        let db = VaultDatabase(directoryURL: dir)
+        let email = "compat@example.com"
+        let password = "MasterPassword123!"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let masterKey = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
+        let userKey = try SymmetricCryptoKey.random()
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        defer { masterKey.erase(); stretched.erase(); userKey.erase() }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-compat",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "compat-key")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "Compat Key"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-bw-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date()))
+
+        let engine = VaultEngine(
+            database: db,
+            configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false)
+        )
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: primaryPath, bitwardenCompatSocketPath: compatPath),
+            database: db,
+            engine: engine,
+            approvalPolicy: .untilVaultLocks,
+            authorizeUnlockedOverride: { _ in true }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        // 1. Place a dangling symlink at compatPath; OpenVault should detect no active listener and take over.
+        try FileManager.default.createSymbolicLink(atPath: compatPath, withDestinationPath: dir.appendingPathComponent("missing.sock").path)
+
+        _ = try await engine.setSSHAgentEnabled(true)
+        let bothStatus = try await engine.setSSHAgentBitwardenCompatEnabled(true)
+        #expect(bothStatus.running == true)
+        #expect(bothStatus.bitwardenCompatRunning == true)
+        #expect(bothStatus.bitwardenCompatConflict == false)
+
+        // Both sockets serve identities simultaneously.
+        let fdPrimary = try Self.connectUnixSocket(at: primaryPath)
+        let fdCompat = try Self.connectUnixSocket(at: compatPath)
+        defer { Darwin.close(fdPrimary); Darwin.close(fdCompat) }
+
+        let respPrimary = try Self.sendFrame(fd: fdPrimary, payload: Data([SSHAgentMessageType.requestIdentities]))
+        let respCompat = try Self.sendFrame(fd: fdCompat, payload: Data([SSHAgentMessageType.requestIdentities]))
+        #expect(respPrimary.first == SSHAgentMessageType.identitiesAnswer)
+        #expect(respCompat.first == SSHAgentMessageType.identitiesAnswer)
+
+        // Disabling compat stops only compatPath while keeping primaryPath active.
+        let primaryOnly = try await engine.setSSHAgentBitwardenCompatEnabled(false)
+        #expect(primaryOnly.running == true)
+        #expect(primaryOnly.bitwardenCompatRunning == false)
+        #expect(!FileManager.default.fileExists(atPath: compatPath))
+        let stillAlive = try Self.sendFrame(fd: fdPrimary, payload: Data([SSHAgentMessageType.requestIdentities]))
+        #expect(stillAlive.first == SSHAgentMessageType.identitiesAnswer)
+
+        // 2. Bind an external active listener on compatPath; OpenVault must detect it and refuse to clobber it.
+        let externalFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(externalFD >= 0)
+        var extAddr = sockaddr_un()
+        extAddr.sun_family = sa_family_t(AF_UNIX)
+        let compatBytes = Array(compatPath.utf8)
+        withUnsafeMutableBytes(of: &extAddr.sun_path) { raw in
+            for (i, b) in compatBytes.enumerated() { raw[i] = b }
+            raw[compatBytes.count] = 0
+        }
+        let bindRC = withUnsafePointer(to: &extAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(externalFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(externalFD, 4) == 0)
+
+        let conflictStatus = try await engine.setSSHAgentBitwardenCompatEnabled(true)
+        #expect(conflictStatus.running == true)
+        #expect(conflictStatus.bitwardenCompatRunning == false)
+        #expect(conflictStatus.bitwardenCompatConflict == true)
+
+        // External listener is still intact and accepting connections.
+        let verifyExt = try Self.connectUnixSocket(at: compatPath)
+        Darwin.close(verifyExt)
+
+        // Once the external listener shuts down, re-enabling compat cleanly takes over.
+        Darwin.close(externalFD)
+        let recovered = try await engine.setSSHAgentBitwardenCompatEnabled(true)
+        #expect(recovered.bitwardenCompatRunning == true)
+        #expect(recovered.bitwardenCompatConflict == false)
+
+        await engine.stopSSHAgentForTeardown()
+        #expect(!FileManager.default.fileExists(atPath: primaryPath))
+        #expect(!FileManager.default.fileExists(atPath: compatPath))
+    }
 }
 #endif

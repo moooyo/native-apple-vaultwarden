@@ -856,6 +856,14 @@ public struct SettingsScreen: View {
                         Text("Enable SSH Agent", bundle: .module)
                     }
 
+                    Toggle(isOn: Binding(
+                        get: { store.policy.sshAgentBitwardenCompatEnabled },
+                        set: { val in Task { await store.setSSHAgentBitwardenCompatEnabled(val) } }
+                    )) {
+                        Text("Also Listen on Bitwarden Path", bundle: .module)
+                    }
+                    .disabled(!store.policy.sshAgentEnabled)
+
                     Picker(selection: Binding(
                         get: { store.policy.sshApprovalPolicy },
                         set: { val in Task { await store.setSSHApprovalPolicy(val) } }
@@ -869,7 +877,17 @@ public struct SettingsScreen: View {
                     .disabled(!store.policy.sshAgentEnabled)
                 } footer: {
                     let count = store.sshAgentStatus.identityCount
-                    Text("Loaded \(count) SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.", bundle: .module)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatRunning {
+                            Text("Loaded \(count) SSH keys. Listening on `~/.openvault/agent.sock` and `~/.bitwarden-ssh-agent.sock`.", bundle: .module)
+                        } else {
+                            Text("Loaded \(count) SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.", bundle: .module)
+                        }
+                        if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatConflict {
+                            Text("Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict.", bundle: .module)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)

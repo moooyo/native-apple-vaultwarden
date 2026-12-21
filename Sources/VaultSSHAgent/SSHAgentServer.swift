@@ -7,15 +7,18 @@ import VaultCore
 
 public struct SSHAgentConfiguration: Sendable, Equatable {
     public let socketPath: String
+    public let bitwardenCompatSocketPath: String?
     public let approvalTimeout: Duration
     public let maxConcurrentConnections: Int
 
     public init(
         socketPath: String = OpenVaultConstants.defaultSSHAgentSocketPath(),
+        bitwardenCompatSocketPath: String? = OpenVaultConstants.defaultBitwardenSSHAgentSocketPath(),
         approvalTimeout: Duration = .seconds(30),
         maxConcurrentConnections: Int = 16
     ) {
         self.socketPath = socketPath
+        self.bitwardenCompatSocketPath = bitwardenCompatSocketPath
         self.approvalTimeout = approvalTimeout
         self.maxConcurrentConnections = max(1, maxConcurrentConnections)
     }
@@ -49,6 +52,11 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var listenFD: Int32 = -1
     private var didBindSocket = false
     private var acceptSource: (any DispatchSourceRead)?
+    private var compatListenFD: Int32 = -1
+    private var didBindCompatSocket = false
+    private var compatAcceptSource: (any DispatchSourceRead)?
+    private var bitwardenCompatEnabled = false
+    private var bitwardenCompatConflict = false
     private var connections: [Int32: Task<Void, Never>] = [:]
     private var approvals: [ApprovalKey: ContinuousClock.Instant?] = [:]
     private var promptInFlight = false
@@ -58,6 +66,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var cachedIdentityByBlob: [Data: SSHPublicIdentityRecord] = [:]
 
     public var isRunning: Bool { listenFD >= 0 }
+    public var isBitwardenCompatRunning: Bool { compatListenFD >= 0 }
 
     public init(
         configuration: SSHAgentConfiguration = SSHAgentConfiguration(),
@@ -95,6 +104,10 @@ public actor SSHAgentServer: SSHAgentManaging {
             enabled: running,
             running: running,
             socketPath: configuration.socketPath,
+            bitwardenCompatEnabled: bitwardenCompatEnabled,
+            bitwardenCompatRunning: isBitwardenCompatRunning,
+            bitwardenCompatSocketPath: configuration.bitwardenCompatSocketPath ?? "",
+            bitwardenCompatConflict: bitwardenCompatConflict,
             identityCount: count,
             approvalPolicy: approvalPolicy,
             errorMessage: lastErrorMessage
@@ -102,8 +115,13 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     @discardableResult
-    public func applyEnabled(_ enabled: Bool, approvalPolicy: SSHApprovalPolicyPreference) async throws -> SSHAgentStatus {
+    public func applyEnabled(
+        _ enabled: Bool,
+        bitwardenCompatEnabled: Bool = false,
+        approvalPolicy: SSHApprovalPolicyPreference
+    ) async throws -> SSHAgentStatus {
         self.approvalPolicy = approvalPolicy
+        self.bitwardenCompatEnabled = bitwardenCompatEnabled
         if !enabled {
             await stop()
             lastErrorMessage = nil
@@ -111,6 +129,11 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
         do {
             try await start()
+            if bitwardenCompatEnabled {
+                startBitwardenCompatListenerIfAvailable()
+            } else {
+                stopBitwardenCompatListener()
+            }
             if let engine, await engine.isUnlocked {
                 let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
                 setCachedIdentities(indexed)
@@ -156,10 +179,60 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func start() async throws {
         guard listenFD < 0 else { return }
-        let fd = try createListeningSocket(at: configuration.socketPath)
+        let fd = try createListeningSocket(at: configuration.socketPath, restrictParentDirectoryPermissions: true)
         listenFD = fd
         didBindSocket = true
+        acceptSource = makeAcceptSource(for: fd)
+        acceptSource?.resume()
+    }
 
+    private func startBitwardenCompatListenerIfAvailable() {
+        guard compatListenFD < 0 else {
+            bitwardenCompatConflict = false
+            return
+        }
+        guard let compatPath = configuration.bitwardenCompatSocketPath,
+              !compatPath.isEmpty,
+              compatPath != configuration.socketPath else {
+            bitwardenCompatConflict = false
+            return
+        }
+
+        switch Self.probeExistingSocketPath(compatPath) {
+        case .activeListener, .occupiedByOther:
+            // Respect any active listener (e.g. official Bitwarden Desktop) or non-socket file.
+            bitwardenCompatConflict = true
+            return
+        case .absent, .staleRemovable:
+            break
+        }
+
+        do {
+            let fd = try createListeningSocket(at: compatPath, restrictParentDirectoryPermissions: false)
+            compatListenFD = fd
+            didBindCompatSocket = true
+            bitwardenCompatConflict = false
+            compatAcceptSource = makeAcceptSource(for: fd)
+            compatAcceptSource?.resume()
+        } catch {
+            bitwardenCompatConflict = true
+        }
+    }
+
+    private func stopBitwardenCompatListener() {
+        let shouldUnlink = didBindCompatSocket
+        didBindCompatSocket = false
+        bitwardenCompatConflict = false
+        let source = compatAcceptSource
+        compatAcceptSource = nil
+        compatListenFD = -1
+        source?.cancel()
+        if shouldUnlink, let compatPath = configuration.bitwardenCompatSocketPath {
+            _ = Darwin.unlink(compatPath)
+        }
+    }
+
+    private func makeAcceptSource(for fd: Int32) -> any DispatchSourceRead {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
         source.setEventHandler { [weak self] in
             guard let self else { return }
@@ -192,11 +265,12 @@ public actor SSHAgentServer: SSHAgentManaging {
             }
         }
         source.setCancelHandler { Darwin.close(fd) }
-        acceptSource = source
-        source.resume()
+        return source
     }
 
     public func stop() async {
+        stopBitwardenCompatListener()
+
         let shouldUnlink = didBindSocket
         didBindSocket = false
         let source = acceptSource
@@ -720,10 +794,70 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     // MARK: - Socket Setup
 
-    private func createListeningSocket(at path: String) throws -> Int32 {
+    private enum ExistingSocketPathState {
+        case absent
+        case staleRemovable
+        case activeListener
+        case occupiedByOther
+    }
+
+    private static func probeExistingSocketPath(_ path: String) -> ExistingSocketPathState {
+        var st = stat()
+        if Darwin.lstat(path, &st) != 0 {
+            return errno == ENOENT ? .absent : .occupiedByOther
+        }
+        let fileType = st.st_mode & S_IFMT
+        guard fileType == S_IFSOCK || fileType == S_IFLNK else {
+            return .occupiedByOther
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathUTF8 = Array(path.utf8)
+        guard pathUTF8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            return .occupiedByOther
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
+            raw[pathUTF8.count] = 0
+        }
+
+        let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probeFD >= 0 else { return .occupiedByOther }
+        defer { Darwin.close(probeFD) }
+        _ = fcntl(probeFD, F_SETFD, FD_CLOEXEC)
+        let flags = fcntl(probeFD, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(probeFD, F_SETFL, flags | O_NONBLOCK) }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(probeFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc == 0 {
+            return .activeListener
+        }
+        switch errno {
+        case EINPROGRESS, EAGAIN, EISCONN:
+            return .activeListener
+        case ECONNREFUSED, ENOENT, ENOTSOCK:
+            return .staleRemovable
+        default:
+            return .occupiedByOther
+        }
+    }
+
+    private func createListeningSocket(
+        at path: String,
+        restrictParentDirectoryPermissions: Bool
+    ) throws -> Int32 {
         let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        _ = Darwin.chmod(dir.path, 0o700)
+        if restrictParentDirectoryPermissions {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            _ = Darwin.chmod(dir.path, 0o700)
+        } else {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
