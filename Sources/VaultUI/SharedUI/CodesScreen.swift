@@ -105,6 +105,10 @@ public struct CodesScreen: View {
         return next.timeIntervalSinceReferenceDate
     }
 
+    private var standard30SecondEntry: TOTPEntry? {
+        entries.first(where: { $0.snapshot.period == 30 })
+    }
+
     private var displayedEntries: [TOTPEntry] {
         let tokens = VaultStore.searchTokens(from: searchQuery)
         let filtered: [TOTPEntry]
@@ -190,6 +194,14 @@ public struct CodesScreen: View {
         .toolbar {
             #if os(macOS)
             ToolbarSpacer(.flexible, placement: .primaryAction)
+            if let standardEntry = standard30SecondEntry {
+                ToolbarItem(placement: .primaryAction) {
+                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
+                    }
+                }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 sortMenuButton
                 if let onAddCodeLogin {
@@ -197,6 +209,14 @@ public struct CodesScreen: View {
                 }
             }
             #else
+            if !isCompactPhone, let standardEntry = standard30SecondEntry {
+                ToolbarItem(placement: .topBarTrailing) {
+                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
+                    }
+                }
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 sortMenuButton
                 if let onAddCodeLogin {
@@ -296,6 +316,65 @@ public struct CodesScreen: View {
         .help(Text("Add login with verification code", bundle: .module))
     }
 
+    // MARK: - Unified 30s Countdown Capsule
+
+    @ViewBuilder
+    private func unifiedCountdownCapsule(
+        entry: TOTPEntry,
+        at now: Date,
+        compact: Bool,
+        inToolbar: Bool = false
+    ) -> some View {
+        let remaining = liveRemaining(for: entry, at: now)
+        let wholeSeconds = max(0, Int(ceil(remaining)))
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+
+        let content = HStack(spacing: 6) {
+            OTPRingCountdown(
+                secondsRemaining: remaining,
+                period: 30,
+                size: 15,
+                lineWidth: 1.8,
+                showsLabel: false
+            )
+
+            Group {
+                if compact {
+                    Text("\(wholeSeconds)s", bundle: .module)
+                        .font(.system(size: 13, weight: expiring ? .semibold : .medium))
+                } else {
+                    Text("Refreshes in \(wholeSeconds)s", bundle: .module)
+                        .font(.system(size: 12, weight: expiring ? .semibold : .medium))
+                }
+            }
+            .monospacedDigit()
+            .foregroundStyle(expiring ? AnyShapeStyle(VaultTokens.Colors.expiring) : AnyShapeStyle(.primary))
+            .fixedSize()
+        }
+        .padding(.leading, compact ? 8 : (inToolbar ? 6 : 9))
+        .padding(.trailing, compact ? 11 : (inToolbar ? 9 : 12))
+        .frame(height: compact ? 28 : (inToolbar ? 26 : 30))
+
+        Group {
+            if inToolbar {
+                content
+                    .background(
+                        expiring ? Color.orange.opacity(0.15) : Color.clear,
+                        in: Capsule()
+                    )
+            } else {
+                content
+                    .glassEffect(
+                        expiring ? .regular.tint(.orange.opacity(0.15)) : .regular,
+                        in: Capsule()
+                    )
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
     // MARK: - Unified Card Wall (`HANDOFF.md §3`)
 
     @ViewBuilder
@@ -303,8 +382,8 @@ public struct CodesScreen: View {
         let pinned = displayed.filter { $0.item.favorite }
         let unpinned = displayed.filter { !$0.item.favorite }
         let cardStyle: CodeCardStyle = isCompactPhone ? .compact : .regular
-        let gridSpacing: CGFloat = isCompactPhone ? 10 : 14
-        let horizontalPadding: CGFloat = isCompactPhone ? 16 : 28
+        let gridSpacing: CGFloat = isCompactPhone ? 9 : 11
+        let horizontalPadding: CGFloat = isCompactPhone ? 14 : 24
 
         let columns: [GridItem] = {
             if isCompactPhone {
@@ -316,15 +395,15 @@ public struct CodesScreen: View {
                     GridItem(.flexible()),
                 ]
             }
-            return [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: gridSpacing)]
+            return [GridItem(.adaptive(minimum: 168, maximum: 215), spacing: gridSpacing)]
         }()
 
         let wallScroll = ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 9) {
                 #if !os(macOS)
                 if isCompactPhone {
-                    phoneSubheader(count: displayed.count)
-                        .padding(.bottom, 6)
+                    phoneSubheader(count: displayed.count, at: now)
+                        .padding(.bottom, 4)
                 }
                 #endif
 
@@ -370,7 +449,7 @@ public struct CodesScreen: View {
     }
 
     #if !os(macOS)
-    private func phoneSubheader(count: Int) -> some View {
+    private func phoneSubheader(count: Int, at now: Date) -> some View {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(alignment: .center) {
             Group {
@@ -380,10 +459,14 @@ public struct CodesScreen: View {
                     Text("\(count) results", bundle: .module)
                 }
             }
-            .font(.system(size: 15))
+            .font(.system(size: 14))
             .foregroundStyle(.secondary)
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+
+            if let standardEntry = standard30SecondEntry {
+                unifiedCountdownCapsule(entry: standardEntry, at: now, compact: true)
+            }
         }
     }
     #endif
@@ -441,8 +524,8 @@ public struct CodesScreen: View {
     #if os(macOS)
     private var macEstimatedColumnCount: Int {
         guard macGridWidth > 0 else { return 1 }
-        // Matches GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 14)
-        return max(1, Int((macGridWidth + 14) / (200 + 14)))
+        // Matches GridItem(.adaptive(minimum: 168, maximum: 215), spacing: 11)
+        return max(1, Int((macGridWidth + 11) / (168 + 11)))
     }
 
     private func handleMacKeyPress(
