@@ -639,6 +639,14 @@ struct SSHAgentTests {
         _ = try await engine.unlockWithPassword(password)
         #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 2)
+
+        // Timed approval options map to expected cache durations.
+        #expect(SSHApprovalPolicyPreference.askEveryTime.cacheDurationSeconds == nil)
+        #expect(SSHApprovalPolicyPreference.cache15Minutes.cacheDurationSeconds == 15 * 60)
+        #expect(SSHApprovalPolicyPreference.cache30Minutes.cacheDurationSeconds == 30 * 60)
+        #expect(SSHApprovalPolicyPreference.cache1Hour.cacheDurationSeconds == 60 * 60)
+        #expect(SSHApprovalPolicyPreference.cache6Hours.cacheDurationSeconds == 6 * 60 * 60)
+        #expect(SSHApprovalPolicyPreference.untilVaultLocks.cacheDurationSeconds == nil)
     }
 
     @Test("Approval panel timeout cancels handler and frees promptInFlight for subsequent requests")

@@ -97,7 +97,12 @@ final class MacSSHApprovalCoordinator {
                         }
                     },
                     onApprove: { ttl in
-                        finish(SSHApprovalDecision(approved: true, ttl: ttl))
+                        Task { @MainActor in
+                            if ttl != request.defaultPolicy {
+                                await store.setSSHApprovalPolicy(ttl)
+                            }
+                            finish(SSHApprovalDecision(approved: true, ttl: ttl))
+                        }
                     },
                     onCancel: {
                         finish(SSHApprovalDecision(approved: false))

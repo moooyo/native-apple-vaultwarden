@@ -281,9 +281,9 @@ public struct MacSSHApprovalPanelContent: View {
                     .foregroundStyle(.primary)
                 Spacer(minLength: 0)
                 Picker("", selection: $selectedTTL) {
-                    Text("Once", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
-                    Text("15 Minutes", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
-                    Text("Until Vault Locks", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
+                    ForEach(SSHApprovalPolicyPreference.allCases, id: \.self) { option in
+                        option.labelText.tag(option)
+                    }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)

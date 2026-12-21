@@ -731,8 +731,10 @@ public actor SSHAgentServer: SSHAgentManaging {
         switch policy {
         case .askEveryTime:
             break
-        case .cache15Minutes:
-            approvals[key] = .until(ContinuousClock.now + .seconds(15 * 60))
+        case .cache15Minutes, .cache30Minutes, .cache1Hour, .cache6Hours:
+            if let seconds = policy.cacheDurationSeconds {
+                approvals[key] = .until(ContinuousClock.now + .seconds(seconds))
+            }
         case .untilVaultLocks:
             approvals[key] = .untilVaultLocks
         }

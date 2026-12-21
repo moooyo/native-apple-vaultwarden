@@ -37,7 +37,21 @@ public enum VaultAppearanceMode: String, Codable, Sendable, Equatable, Hashable,
 public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case askEveryTime
     case cache15Minutes
+    case cache30Minutes
+    case cache1Hour
+    case cache6Hours
     case untilVaultLocks
+
+    /// Duration in seconds for timed approval caches, or `nil` for `.askEveryTime` / `.untilVaultLocks`.
+    public var cacheDurationSeconds: Int? {
+        switch self {
+        case .askEveryTime, .untilVaultLocks: return nil
+        case .cache15Minutes: return 15 * 60
+        case .cache30Minutes: return 30 * 60
+        case .cache1Hour: return 60 * 60
+        case .cache6Hours: return 6 * 60 * 60
+        }
+    }
 }
 
 /// Persisted global user preferences stored in SQLite `kv`.
