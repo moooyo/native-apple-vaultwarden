@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import LocalAuthentication
 import SwiftUI
 import VaultBase
@@ -37,6 +40,8 @@ public struct UnlockScreen: View {
     @State private var embeddedBiometricsFallbackActive = false
     @State private var macEmbeddedRetryCount = 0
     @State private var macRearmTask: Task<Void, Never>?
+    @State private var macHostWindow: NSWindow?
+    @State private var macWindowIsKey: Bool?
     #endif
     @FocusState private var isPasswordFieldFocused: Bool
     @FocusState private var isMacKeyCaptureFocused: Bool
@@ -322,7 +327,7 @@ public struct UnlockScreen: View {
 
     #if os(macOS)
     private var isWindowForeground: Bool {
-        controlActiveState == .key
+        macWindowIsKey ?? (controlActiveState == .key)
     }
 
     private var isShowingEmbeddedTouchID: Bool {
@@ -529,8 +534,9 @@ public struct UnlockScreen: View {
                 armMacTouchIDIfForeground()
             }
         }
-        .onChange(of: controlActiveState) { _, newState in
-            if newState == .key {
+        .macWindowKeyFocusObserver(window: $macHostWindow, isKey: $macWindowIsKey)
+        .onChange(of: isWindowForeground) { _, isForeground in
+            if isForeground {
                 if canUseBiometrics && !passwordVisible { isMacKeyCaptureFocused = true }
                 if !embeddedBiometricsFallbackActive {
                     macEmbeddedRetryCount = 0
@@ -560,7 +566,12 @@ public struct UnlockScreen: View {
                         }
                     }
                     macEmbeddedRetryCount = 0
-                    startBiometricUnlock(automatic: false)
+                    if !isWindowForeground, let window = macHostWindow {
+                        NSApp.activate(ignoringOtherApps: true)
+                        window.makeKeyAndOrderFront(nil)
+                    } else {
+                        startBiometricUnlock(automatic: false)
+                    }
                 } label: {
                     ZStack {
                         if didUnlock {
