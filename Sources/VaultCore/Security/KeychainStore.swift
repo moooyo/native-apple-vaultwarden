@@ -1,6 +1,7 @@
 import Foundation
 import LocalAuthentication
 import Security
+import Synchronization
 import VaultBase
 
 /// Errors thrown by the Keychain and Secure Enclave biometric key store.
@@ -193,12 +194,16 @@ public final class DataProtectionKeychainItemStore: KeychainItemStore, Sendable 
 /// Sendable wrapper around `LAContext` so UI layers can share an embedded `LAAuthenticationView` context with `KeychainStore`.
 public final class BiometricContextBox: @unchecked Sendable {
     public let context: LAContext
+    private let didInvalidate = Atomic<Bool>(false)
 
     public init(_ context: LAContext = LAContext()) {
         self.context = context
     }
 
     public func invalidate() {
+        guard didInvalidate.exchange(true, ordering: .acquiringAndReleasing) == false else {
+            return
+        }
         context.invalidate()
     }
 }

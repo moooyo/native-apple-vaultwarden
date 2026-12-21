@@ -354,6 +354,8 @@ struct VaultUIScreenTests {
             prompt: prompt,
             canUseBiometrics: true,
             autoPromptBiometrics: false,
+            isPanelKey: true,
+            onRequestFocus: {},
             onAuthenticateUnlocked: { _ in .embeddedPresentationUnavailable },
             onUnlockWithBiometrics: { _ in .approved },
             onUnlockWithPassword: { _ in nil },
@@ -361,6 +363,22 @@ struct VaultUIScreenTests {
             onCancel: {}
         )
         #expect(MacSSHApprovalAuthResult.approved != .embeddedPresentationUnavailable)
+    }
+
+    @Test("BiometricContextBox invalidates underlying LAContext at most once")
+    func biometricContextBoxInvalidateIsIdempotent() {
+        final class CountingLAContext: LAContext {
+            var invalidateCount = 0
+            override func invalidate() {
+                invalidateCount += 1
+                super.invalidate()
+            }
+        }
+        let context = CountingLAContext()
+        let box = BiometricContextBox(context)
+        box.invalidate()
+        box.invalidate()
+        #expect(context.invalidateCount == 1)
     }
     #endif
 }
