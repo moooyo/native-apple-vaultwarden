@@ -46,8 +46,8 @@ public enum VaultTokens: Sendable {
         #endif
     }
 
-    /// Unified verification code wall card corner radius (20 pt).
-    public static let codeCardCornerRadius: CGFloat = 20
+    /// Unified verification code wall card corner radius (16 pt for concentric alignment with 30 pt tiles).
+    public static let codeCardCornerRadius: CGFloat = 16
     /// Verification code wall card height on macOS and iPadOS (104 pt).
     public static let codeCardHeightRegular: CGFloat = 104
     /// Verification code wall card minimum height on iPhone (88 pt).

@@ -130,24 +130,24 @@ public struct CodeCardView: View {
                 maxHeight: isCompact ? nil : VaultTokens.codeCardHeightRegular,
                 alignment: .topLeading
             )
-            .background(VaultTokens.Colors.codeWallCardBackground(colorScheme: colorScheme), in: cardShape)
+            .background(cardSurfaceColor, in: cardShape)
             .overlay {
                 if isCopied {
                     cardShape.strokeBorder(
-                        Color.green.opacity(contrast == .increased ? 0.9 : 0.55),
+                        accessibleGreen.opacity(contrast == .increased ? 0.9 : 0.55),
                         lineWidth: 1.5
                     )
                 } else {
                     cardShape.strokeBorder(
-                        VaultTokens.Colors.separator,
+                        VaultTokens.Colors.separator.opacity(colorScheme == .dark ? 0.9 : 0.75),
                         lineWidth: contrast == .increased ? 1 : 0.5
                     )
                 }
             }
             .shadow(
                 color: shadowColor,
-                radius: showHoverActions ? 12 : 3,
-                y: showHoverActions ? 6 : 1
+                radius: showHoverActions ? 10 : 2,
+                y: showHoverActions ? 5 : 1
             )
             .contentShape(cardShape)
         }
@@ -194,11 +194,29 @@ public struct CodeCardView: View {
         }
     }
 
+    private var cardSurfaceColor: Color {
+        #if os(macOS)
+        if colorScheme == .dark {
+            let base = Color(nsColor: .windowBackgroundColor)
+            return base.mix(with: .white, by: showHoverActions ? 0.105 : 0.068)
+        }
+        #endif
+        return VaultTokens.Colors.codeWallCardBackground(colorScheme: colorScheme)
+    }
+
+    private var accessibleGreen: Color {
+        colorScheme == .light ? Color.green.mix(with: .black, by: 0.28) : Color.green
+    }
+
+    private var accessibleExpiring: Color {
+        colorScheme == .light ? VaultTokens.Colors.expiring.mix(with: .black, by: 0.16) : VaultTokens.Colors.expiring
+    }
+
     private var shadowColor: Color {
         if showHoverActions {
-            return Color.black.opacity(colorScheme == .dark ? 0.36 : 0.13)
+            return Color.black.opacity(colorScheme == .dark ? 0.36 : 0.11)
         }
-        return Color.black.opacity(colorScheme == .dark ? 0.18 : 0.04)
+        return Color.black.opacity(colorScheme == .dark ? 0.22 : 0.035)
     }
 
     // MARK: - Header Row
@@ -220,14 +238,14 @@ public struct CodeCardView: View {
                 subtitleSlot
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.trailing, showHoverActions ? 62 : 0)
+            .padding(.trailing, showHoverActions ? 54 : 0)
 
             if showNonStandardPeriodRing {
                 OTPRingCountdown(
                     secondsRemaining: remainingSeconds,
                     period: TimeInterval(entry.snapshot.period),
-                    size: isCompact ? 22 : 26,
-                    lineWidth: 2,
+                    size: isCompact ? 20 : 22,
+                    lineWidth: 1.8,
                     centerLabel: "\(entry.snapshot.period)",
                     accessibilityLabel: Text("Period \(entry.snapshot.period) seconds", bundle: .module)
                 )
@@ -246,12 +264,12 @@ public struct CodeCardView: View {
                 Text("Copied", bundle: .module)
                     .font(isCompact ? .caption2.weight(.semibold) : .system(size: 11, weight: .semibold))
             }
-            .foregroundStyle(Color.green)
+            .foregroundStyle(accessibleGreen)
             .lineLimit(1)
         } else if isLocked {
             HStack(spacing: 3) {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 9.5, weight: .semibold))
+                Image(systemName: "lock")
+                    .font(.system(size: 9.5, weight: .medium))
                 Text("Master password required", bundle: .module)
                     .font(isCompact ? .caption2 : .system(size: 11))
             }
@@ -281,37 +299,25 @@ public struct CodeCardView: View {
 
     // MARK: - Hover Liquid Glass Controls (Mac / iPad pointer)
 
-    private func hoverGlassCircleGlyph(_ systemName: String, fontSize: CGFloat, weight: Font.Weight = .semibold) -> some View {
+    private func hoverGlassCircleGlyph(_ systemName: String, fontSize: CGFloat) -> some View {
         Image(systemName: systemName)
-            .font(.system(size: fontSize, weight: weight))
+            .font(.system(size: fontSize, weight: .medium))
             .foregroundStyle(.primary)
-            .frame(width: 26, height: 26)
-            .background(VaultTokens.Colors.subtleFill, in: Circle())
-            .overlay(
-                Circle().strokeBorder(
-                    VaultTokens.Colors.separator,
-                    lineWidth: contrast == .increased ? 1 : 0.5
-                )
-            )
+            .frame(width: 24, height: 24)
             .contentShape(Circle())
             .glassEffect(.regular.interactive(), in: Circle())
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
-                radius: 4,
-                y: 2
-            )
-            .frame(width: 26, height: 26)
+            .frame(width: 24, height: 24)
     }
 
     private var hoverGlassButtons: some View {
-        GlassEffectContainer(spacing: 5) {
-            HStack(alignment: .center, spacing: 5) {
+        GlassEffectContainer(spacing: 4) {
+            HStack(alignment: .center, spacing: 4) {
                 if let onOpenLoginItem {
                     Button(action: onOpenLoginItem) {
-                        hoverGlassCircleGlyph("arrow.up.right", fontSize: 11.5, weight: .semibold)
+                        hoverGlassCircleGlyph("arrow.up.right", fontSize: 10.5)
                     }
                     .buttonStyle(.plain)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 24, height: 24)
                     .help(Text("Open Login Item", bundle: .module))
                     .accessibilityLabel(Text("Open Login Item", bundle: .module))
                 }
@@ -319,12 +325,12 @@ public struct CodeCardView: View {
                 Menu {
                     cardMenuItems
                 } label: {
-                    hoverGlassCircleGlyph("ellipsis", fontSize: 12, weight: .semibold)
+                    hoverGlassCircleGlyph("ellipsis", fontSize: 11)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
-                .frame(width: 26, height: 26)
+                .frame(width: 24, height: 24)
                 .accessibilityLabel(Text("More", bundle: .module))
             }
         }
@@ -335,15 +341,15 @@ public struct CodeCardView: View {
     @ViewBuilder
     private var codeRow: some View {
         if isLocked {
-            let dotSize: CGFloat = isCompact ? 7 : 9
-            let dotSpacing: CGFloat = isCompact ? 5 : 7
+            let dotSize: CGFloat = isCompact ? 6.5 : 7.5
+            let dotSpacing: CGFloat = isCompact ? 4.5 : 5.5
             HStack(spacing: dotSpacing) {
                 ForEach(0..<3, id: \.self) { _ in
                     Circle()
                         .fill(Color.secondary.opacity(0.42))
                         .frame(width: dotSize, height: dotSize)
                 }
-                Spacer().frame(width: isCompact ? 4 : 7)
+                Spacer().frame(width: isCompact ? 5 : 7)
                 ForEach(0..<3, id: \.self) { _ in
                     Circle()
                         .fill(Color.secondary.opacity(0.42))
@@ -354,27 +360,40 @@ public struct CodeCardView: View {
             .accessibilityHidden(true)
         } else {
             let rawCode = entry.snapshot.code ?? ""
-            let formatted = rawCode.isEmpty ? "••• •••" : OTPRingMath.formattedCode(rawCode)
-            let isLongCode = rawCode.filter { !$0.isWhitespace }.count > 6
+            let compactDigits = rawCode.filter { !$0.isWhitespace }
+            let isLongCode = compactDigits.count > 6
             let fontSize: CGFloat = isCompact
                 ? (isLongCode ? 20 : 24)
-                : (isLongCode ? 25 : 30)
+                : (isLongCode ? 24 : 29)
+            let digitColor: Color = rawCode.isEmpty
+                ? .secondary
+                : (isExpiring ? accessibleExpiring : .primary)
 
-            Text(formatted)
-                .font(.system(size: fontSize, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .tracking(isCompact ? 0.5 : 1.0)
-                .foregroundStyle(
-                    rawCode.isEmpty
-                        ? Color.secondary
-                        : (isExpiring ? VaultTokens.Colors.expiring : Color.primary)
-                )
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .contentTransition(reduceMotion ? .identity : .numericText())
-                .environment(\.layoutDirection, .leftToRight)
-                .privacySensitive()
-                .frame(height: isCompact ? 28 : 34, alignment: .leading)
+            Group {
+                if rawCode.isEmpty {
+                    Text("••• •••")
+                } else if compactDigits.count >= 6, compactDigits.allSatisfy(\.isASCII) {
+                    let mid = compactDigits.count / 2
+                    let firstHalf = String(compactDigits.prefix(mid))
+                    let secondHalf = String(compactDigits.dropFirst(mid))
+                    HStack(spacing: isCompact ? 7 : 9) {
+                        Text(firstHalf)
+                        Text(secondHalf)
+                    }
+                } else {
+                    Text(OTPRingMath.formattedCode(rawCode))
+                }
+            }
+            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+            .monospacedDigit()
+            .tracking(0.2)
+            .foregroundStyle(digitColor)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .environment(\.layoutDirection, .leftToRight)
+            .privacySensitive()
+            .frame(height: isCompact ? 28 : 34, alignment: .leading)
         }
     }
 
