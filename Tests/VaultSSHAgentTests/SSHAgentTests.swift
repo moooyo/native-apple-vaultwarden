@@ -296,7 +296,7 @@ struct SSHAgentTests {
             name: "Prod Bastion"
         )
         let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
-        let sshCipher = CipherResponse(id: "ssh-c1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date())
+        let sshCipher = CipherResponse(id: "ssh-c1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date())
         _ = try await db.upsertCipher(sshCipher)
 
         final class Counter: @unchecked Sendable {
@@ -473,7 +473,7 @@ struct SSHAgentTests {
             name: "GitHub"
         )
         let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
-        _ = try await db.upsertCipher(CipherResponse(id: "ssh-ttl-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date()))
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-ttl-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date()))
 
         final class Counter: @unchecked Sendable {
             private let lock = NSLock()
@@ -564,7 +564,7 @@ struct SSHAgentTests {
             name: "Timeout Key"
         )
         let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
-        _ = try await db.upsertCipher(CipherResponse(id: "ssh-to-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, revisionDate: Date()))
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-to-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date()))
 
         final class State: @unchecked Sendable {
             private let lock = NSLock()

@@ -99,8 +99,8 @@ struct VaultEngineTests {
         )
         let r1 = try VaultCrypto.encryptCipher(normalDraft, using: userKey)
         let r2 = try VaultCrypto.encryptCipher(protectedDraft, using: userKey)
-        let c1 = CipherResponse(id: "c-normal", type: .login, name: r1.name, reprompt: 0, login: r1.login, revisionDate: Date())
-        let c2 = CipherResponse(id: "c-reprompt", type: .login, name: r2.name, reprompt: 1, login: r2.login, revisionDate: Date())
+        let c1 = CipherResponse(id: "c-normal", type: .login, name: r1.name, reprompt: 0, login: r1.login, key: r1.key, revisionDate: Date())
+        let c2 = CipherResponse(id: "c-reprompt", type: .login, name: r2.name, reprompt: 1, login: r2.login, key: r2.key, revisionDate: Date())
         try await engine.database.saveVaultSync(
             ciphers: [c1, c2],
             folders: [],

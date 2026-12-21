@@ -54,6 +54,10 @@ struct OpenVaultMacApp: App {
     @NSApplicationDelegateAdaptor(OpenVaultAppDelegate.self) private var appDelegate
     @State private var appState = MacAppState()
 
+    init() {
+        ProcessHardening.disableCoreDumps()
+    }
+
     private var menuBarBinding: Binding<Bool> {
         Binding(
             get: { appState.store?.policy.showInMenuBar ?? true },

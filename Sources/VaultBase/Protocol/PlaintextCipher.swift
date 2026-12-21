@@ -100,7 +100,7 @@ public struct PlaintextCipher: Sendable, Equatable {
         folderID: String? = nil,
         favorite: Bool = false,
         reprompt: Int = 0,
-        usesPerItemKey: Bool = false,
+        usesPerItemKey: Bool = true,
         fields: [PlaintextField] = [],
         attachments: [PlaintextAttachment] = [],
         passwordHistory: [PlaintextPasswordHistory] = [],
