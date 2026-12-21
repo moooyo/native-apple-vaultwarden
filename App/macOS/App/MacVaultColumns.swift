@@ -273,7 +273,8 @@ struct MacVaultDetailColumnView: View {
             CodesScreen(
                 store: store,
                 onAddCodeLogin: { appState.beginCreatingNewItem() },
-                onOpenLoginItem: { cipherID in appState.navigateToCipher(id: cipherID) }
+                onOpenLoginItem: { cipherID in appState.navigateToCipher(id: cipherID) },
+                onEditLoginItem: { cipher, pw in appState.beginEditing(cipher: cipher, repromptPassword: pw) }
             )
         case .generator:
             GeneratorScreen(store: store)

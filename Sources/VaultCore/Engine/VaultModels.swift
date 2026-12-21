@@ -233,9 +233,11 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
     public let primaryWebsiteURL: String?
     public let reprompt: Int
     public let code: String?
+    public let nextCode: String?
     public let period: Int
     public let remainingSeconds: Int
     public let expirationDate: Date
+    public let lastUsedDate: Date?
 
     public init(
         cipherID: String,
@@ -245,9 +247,11 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
         primaryWebsiteURL: String? = nil,
         reprompt: Int,
         code: String?,
+        nextCode: String? = nil,
         period: Int,
         remainingSeconds: Int,
-        expirationDate: Date
+        expirationDate: Date,
+        lastUsedDate: Date? = nil
     ) {
         self.cipherID = cipherID
         self.name = name
@@ -256,9 +260,11 @@ public struct TOTPCodeSnapshot: Identifiable, Sendable, Equatable, Hashable {
         self.primaryWebsiteURL = primaryWebsiteURL
         self.reprompt = reprompt
         self.code = code
+        self.nextCode = nextCode
         self.period = period
         self.remainingSeconds = remainingSeconds
         self.expirationDate = expirationDate
+        self.lastUsedDate = lastUsedDate
     }
 }
 

@@ -109,18 +109,24 @@ struct VaultEngineTests {
 
         _ = try await engine.unlockWithPassword("MasterPassword123!")
 
-        let list = try await engine.totpCodes()
+        let sampleDate = Date(timeIntervalSince1970: 1_700_000_026) // 4s before rollover
+        let list = try await engine.totpCodes(at: sampleDate)
         let normalSnap = try #require(list.first(where: { $0.cipherID == "c-normal" }))
         let protectedSnap = try #require(list.first(where: { $0.cipherID == "c-reprompt" }))
-        #expect(normalSnap.code != nil)
+        let expectedCfg = try TOTP.parse("JBSWY3DPEHPK3PXP")
+        #expect(normalSnap.code == TOTP.code(for: expectedCfg, at: sampleDate))
+        #expect(normalSnap.nextCode == TOTP.code(for: expectedCfg, at: normalSnap.expirationDate))
+        #expect(normalSnap.code != normalSnap.nextCode)
         #expect(protectedSnap.reprompt == 1)
         #expect(protectedSnap.code == nil)
+        #expect(protectedSnap.nextCode == nil)
 
         await #expect(throws: VaultCoreError.repromptRequired) {
-            _ = try await engine.totpCode(cipherID: "c-reprompt")
+            _ = try await engine.totpCode(cipherID: "c-reprompt", at: sampleDate)
         }
-        let verified = try await engine.totpCode(cipherID: "c-reprompt", repromptPassword: "MasterPassword123!")
-        #expect(verified?.code != nil)
+        let verified = try await engine.totpCode(cipherID: "c-reprompt", at: sampleDate, repromptPassword: "MasterPassword123!")
+        #expect(verified?.code == TOTP.code(for: expectedCfg, at: sampleDate))
+        #expect(verified?.nextCode == TOTP.code(for: expectedCfg, at: verified!.expirationDate))
     }
 
     @Test("downloadAttachmentToFile preserves existing destination file when HMAC verification fails")

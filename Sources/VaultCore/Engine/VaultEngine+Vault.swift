@@ -335,14 +335,15 @@ extension VaultEngine {
         for item in eligible {
             let primaryHost = item.uris.first?.host ?? item.domains.first
             let primaryURL = item.uris.first?.rawURI
+            let lastUsed = recentUseCache[item.id]
             if item.reprompt != 0 {
                 let rem = 30 - (Int(floor(date.timeIntervalSince1970)) % 30)
                 let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
                 results.append(TOTPCodeSnapshot(
                     cipherID: item.id, name: item.name, subtitle: item.subtitle,
                     primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
-                    reprompt: item.reprompt, code: nil, period: 30,
-                    remainingSeconds: rem, expirationDate: exp
+                    reprompt: item.reprompt, code: nil, nextCode: nil, period: 30,
+                    remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
                 ))
                 continue
             }
@@ -352,11 +353,12 @@ extension VaultEngine {
             let code = TOTP.code(for: cfg, at: date)
             let rem = TOTP.secondsRemaining(for: cfg, at: date)
             let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
+            let nextCode = TOTP.code(for: cfg, at: exp)
             results.append(TOTPCodeSnapshot(
                 cipherID: item.id, name: item.name, subtitle: item.subtitle,
                 primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
-                reprompt: 0, code: code, period: cfg.period,
-                remainingSeconds: rem, expirationDate: exp
+                reprompt: 0, code: code, nextCode: nextCode, period: cfg.period,
+                remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
             ))
         }
         return results
@@ -377,13 +379,14 @@ extension VaultEngine {
         let code = TOTP.code(for: cfg, at: date)
         let rem = TOTP.secondsRemaining(for: cfg, at: date)
         let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
+        let nextCode = TOTP.code(for: cfg, at: exp)
         let item = cachedItemsByID[cipherID]
         return TOTPCodeSnapshot(
             cipherID: cipherID, name: item?.name ?? "Untitled", subtitle: item?.subtitle,
             primaryWebsiteHost: item?.uris.first?.host ?? item?.domains.first,
             primaryWebsiteURL: item?.uris.first?.rawURI,
-            reprompt: raw.reprompt, code: code, period: cfg.period,
-            remainingSeconds: rem, expirationDate: exp
+            reprompt: raw.reprompt, code: code, nextCode: nextCode, period: cfg.period,
+            remainingSeconds: rem, expirationDate: exp, lastUsedDate: recentUseCache[cipherID]
         )
     }
 

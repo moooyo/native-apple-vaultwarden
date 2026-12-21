@@ -79,15 +79,27 @@ public struct OTPRingCountdown: View {
     private let secondsRemaining: TimeInterval
     private let period: TimeInterval
     private let size: CGFloat
+    private let lineWidthOverride: CGFloat?
+    private let showsLabel: Bool
+    private let centerLabel: String?
+    private let accessibilityLabelOverride: Text?
 
     public init(
         secondsRemaining: TimeInterval,
         period: TimeInterval = 30,
-        size: CGFloat = 28
+        size: CGFloat = 28,
+        lineWidth: CGFloat? = nil,
+        showsLabel: Bool = true,
+        centerLabel: String? = nil,
+        accessibilityLabel: Text? = nil
     ) {
         self.secondsRemaining = secondsRemaining
         self.period = period
         self.size = size
+        self.lineWidthOverride = lineWidth
+        self.showsLabel = showsLabel
+        self.centerLabel = centerLabel
+        self.accessibilityLabelOverride = accessibilityLabel
     }
 
     public var body: some View {
@@ -97,13 +109,13 @@ public struct OTPRingCountdown: View {
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
         let isResetting = period > 1 && wholeSeconds >= Int(period)
-        let resolvedSize = max(size, size * min(scaleFactor, 1.35))
-        let lineWidth = max(2.2, resolvedSize * 0.085)
+        let resolvedSize = showsLabel ? max(size, size * min(scaleFactor, 1.35)) : size
+        let lineWidth = lineWidthOverride ?? max(2.0, resolvedSize * 0.085)
 
         ZStack {
             Circle()
                 .inset(by: lineWidth / 2)
-                .stroke(VaultTokens.Colors.subtleFill, lineWidth: lineWidth)
+                .stroke(Color.primary.opacity(0.10), lineWidth: lineWidth)
 
             Circle()
                 .inset(by: lineWidth / 2)
@@ -115,15 +127,20 @@ public struct OTPRingCountdown: View {
                     value: fraction
                 )
 
-            Text("\(wholeSeconds)")
-                .font(.system(size: max(10, resolvedSize * 0.36), weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
-                .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
+            if showsLabel {
+                let labelText = centerLabel ?? "\(wholeSeconds)"
+                Text(labelText)
+                    .font(.system(size: max(9, resolvedSize * 0.35), weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : (centerLabel != nil ? .primary : .secondary))
+                    .contentTransition(
+                        (reduceMotion || centerLabel != nil) ? .identity : .numericText(countsDown: true)
+                    )
+            }
         }
         .frame(width: resolvedSize, height: resolvedSize)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Time remaining", bundle: .module))
+        .accessibilityLabel(accessibilityLabelOverride ?? Text("Time remaining", bundle: .module))
         .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
     }
 }

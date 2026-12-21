@@ -70,8 +70,9 @@ struct MacMainWorkspaceView: View {
         }
         .vaultToastHost(coordinator: store.toastCoordinator)
         .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
-        .vaultItemEditSheet(token: $appState.editSheetToken, store: store) { _ in
-            if appState.sidebarSelection?.isWorkspaceOnly == true {
+        .vaultItemEditSheet(token: $appState.editSheetToken, store: store) { saved in
+            if appState.sidebarSelection?.isWorkspaceOnly == true,
+               !(appState.sidebarSelection == .codes && saved.login?.totp?.isEmpty == false) {
                 appState.sidebarSelection = .allItems
             }
         }
