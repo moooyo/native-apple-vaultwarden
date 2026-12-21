@@ -76,5 +76,10 @@ public enum OpenVaultConstants {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return "\(home)/.openvault/agent.sock"
     }
+
+    public static func defaultBitwardenSSHAgentSocketPath() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.bitwarden-ssh-agent.sock"
+    }
     #endif
 }

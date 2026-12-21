@@ -1020,6 +1020,38 @@
         }
       }
     },
+    "Also Listen on Bitwarden Path": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also Listen on Bitwarden Path"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时监听 Bitwarden 路径"
+          }
+        }
+      }
+    },
+    "Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到已有其他进程正在监听 `~/.bitwarden-ssh-agent.sock`，已自动跳过以免冲突。"
+          }
+        }
+      }
+    },
     "Appearance": {
       "localizations": {
         "en": {
@@ -1281,6 +1313,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "每次询问"
+          }
+        }
+      }
+    },
+    "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址可以向管理员索取，例如 %@。主密码无法找回，忘记时可以请求密码提示。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten."
           }
         }
       }
@@ -1626,6 +1674,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "基础名称"
+          }
+        }
+      }
+    },
+    "Base32 or otpauth://": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base32 或 otpauth://"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base32 or otpauth://"
           }
         }
       }
@@ -4967,6 +5031,22 @@
         }
       }
     },
+    "Incorrect email or master password.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮箱地址或主密码不正确。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incorrect email or master password."
+          }
+        }
+      }
+    },
     "Incorrect master password": {
       "localizations": {
         "zh-Hans": {
@@ -5288,6 +5368,22 @@
         }
       }
     },
+    "Loaded %lld SSH keys. Listening on `~/.openvault/agent.sock` and `~/.bitwarden-ssh-agent.sock`.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loaded %lld SSH keys. Listening on `~/.openvault/agent.sock` and `~/.bitwarden-ssh-agent.sock`."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加载 %lld 个 SSH 密钥，同时监听 `~/.openvault/agent.sock` 与 `~/.bitwarden-ssh-agent.sock`。"
+          }
+        }
+      }
+    },
     "Loaded %lld SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.": {
       "localizations": {
         "zh-Hans": {
@@ -5598,6 +5694,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "需要验证主密码"
+          }
+        }
+      }
+    },
+    "Master password confirmation is required for this item.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看或操作此条目需要重新验证主密码。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Master password confirmation is required for this item."
           }
         }
       }
@@ -6031,6 +6143,22 @@
         }
       }
     },
+    "Never synced": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从未"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never synced"
+          }
+        }
+      }
+    },
     "New \"Imported Items\"": {
       "localizations": {
         "zh-Hans": {
@@ -6383,6 +6511,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无验证码"
+          }
+        }
+      }
+    },
+    "No account is signed in.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未登录任何账户。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No account is signed in."
           }
         }
       }
@@ -8391,6 +8535,22 @@
         }
       }
     },
+    "Server address, e.g.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器地址，例如"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server address, e.g."
+          }
+        }
+      }
+    },
     "Server address, e.g. https://vault.example.com": {
       "localizations": {
         "zh-Hans": {
@@ -9304,6 +9464,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "链接将立即失效，接收者将无法继续打开。"
+          }
+        }
+      }
+    },
+    "The operation was cancelled.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作已取消。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The operation was cancelled."
+          }
+        }
+      }
+    },
+    "The requested vault item could not be found.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "找不到请求的保险库条目。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The requested vault item could not be found."
           }
         }
       }
@@ -10344,6 +10536,22 @@
         }
       }
     },
+    "Vault is locked. Unlock it to continue.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库已锁定，请先解锁后再继续。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault is locked. Unlock it to continue."
+          }
+        }
+      }
+    },
     "Vault locked: %@": {
       "localizations": {
         "zh-Hans": {
@@ -10711,6 +10919,38 @@
         }
       }
     },
+    "You appear to be offline. Connect to your server to make changes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前似乎处于离线状态，请连接服务器后再进行更改。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You appear to be offline. Connect to your server to make changes."
+          }
+        }
+      }
+    },
+    "Your session expired. Sign in again to reconnect.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录会话已过期，请重新登录。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your session expired. Sign in again to reconnect."
+          }
+        }
+      }
+    },
     "YubiKey": {
       "localizations": {
         "en": {
@@ -10845,198 +11085,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "· %lld 位"
-          }
-        }
-      }
-    },
-    "Base32 or otpauth://": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Base32 或 otpauth://"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Base32 or otpauth://"
-          }
-        }
-      }
-    },
-    "Server address, e.g.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务器地址，例如"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Server address, e.g."
-          }
-        }
-      }
-    },
-    "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务器地址可以向管理员索取，例如 %@。主密码无法找回，忘记时可以请求密码提示。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ask your administrator for the server address, for example %@. Your master password cannot be recovered; you can request a password hint if forgotten."
-          }
-        }
-      }
-    },
-    "Never synced": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "从未"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Never synced"
-          }
-        }
-      }
-    },
-    "No account is signed in.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚未登录任何账户。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No account is signed in."
-          }
-        }
-      }
-    },
-    "Vault is locked. Unlock it to continue.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保险库已锁定，请先解锁后再继续。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vault is locked. Unlock it to continue."
-          }
-        }
-      }
-    },
-    "Incorrect email or master password.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "邮箱地址或主密码不正确。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Incorrect email or master password."
-          }
-        }
-      }
-    },
-    "Your session expired. Sign in again to reconnect.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登录会话已过期，请重新登录。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your session expired. Sign in again to reconnect."
-          }
-        }
-      }
-    },
-    "Master password confirmation is required for this item.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查看或操作此条目需要重新验证主密码。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Master password confirmation is required for this item."
-          }
-        }
-      }
-    },
-    "The requested vault item could not be found.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "找不到请求的保险库条目。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The requested vault item could not be found."
-          }
-        }
-      }
-    },
-    "You appear to be offline. Connect to your server to make changes.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当前似乎处于离线状态，请连接服务器后再进行更改。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You appear to be offline. Connect to your server to make changes."
-          }
-        }
-      }
-    },
-    "The operation was cancelled.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "操作已取消。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The operation was cancelled."
           }
         }
       }

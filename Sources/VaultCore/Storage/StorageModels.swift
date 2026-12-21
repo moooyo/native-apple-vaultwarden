@@ -50,6 +50,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var appearanceMode: VaultAppearanceMode
     public var syncIntervalSeconds: Int
     public var sshAgentEnabled: Bool
+    public var sshAgentBitwardenCompatEnabled: Bool
     public var sshApprovalPolicy: SSHApprovalPolicyPreference
     public var autoCopyTOTPOnFill: Bool
     public var globalLockHotKeyEnabled: Bool
@@ -66,6 +67,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         appearanceMode: VaultAppearanceMode = .system,
         syncIntervalSeconds: Int = 300,
         sshAgentEnabled: Bool = false,
+        sshAgentBitwardenCompatEnabled: Bool = false,
         sshApprovalPolicy: SSHApprovalPolicyPreference = .cache15Minutes,
         autoCopyTOTPOnFill: Bool = true,
         globalLockHotKeyEnabled: Bool = false,
@@ -81,6 +83,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.appearanceMode = appearanceMode
         self.syncIntervalSeconds = max(30, syncIntervalSeconds)
         self.sshAgentEnabled = sshAgentEnabled
+        self.sshAgentBitwardenCompatEnabled = sshAgentBitwardenCompatEnabled
         self.sshApprovalPolicy = sshApprovalPolicy
         self.autoCopyTOTPOnFill = autoCopyTOTPOnFill
         self.globalLockHotKeyEnabled = globalLockHotKeyEnabled
@@ -100,6 +103,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.appearanceMode = try c.decodeIfPresent(VaultAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
         self.syncIntervalSeconds = max(30, try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds)
         self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
+        self.sshAgentBitwardenCompatEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentBitwardenCompatEnabled) ?? d.sshAgentBitwardenCompatEnabled
         self.sshApprovalPolicy = try c.decodeIfPresent(SSHApprovalPolicyPreference.self, forKey: .sshApprovalPolicy) ?? d.sshApprovalPolicy
         self.autoCopyTOTPOnFill = try c.decodeIfPresent(Bool.self, forKey: .autoCopyTOTPOnFill) ?? d.autoCopyTOTPOnFill
         self.globalLockHotKeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalLockHotKeyEnabled) ?? d.globalLockHotKeyEnabled
