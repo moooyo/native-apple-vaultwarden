@@ -319,6 +319,20 @@ extension TimeoutAction {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
+extension SSHApprovalPolicyPreference {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .askEveryTime: "Once"
+        case .cache15Minutes: "15 Minutes"
+        case .cache30Minutes: "30 Minutes"
+        case .cache1Hour: "1 Hour"
+        case .cache6Hours: "6 Hours"
+        case .untilVaultLocks: "Until Vault Locks"
+        }
+    }
+    var labelText: Text { Text(localizationKey, bundle: .module) }
+}
+
 extension AutoLockPolicy {
     static let standardPresets: [AutoLockPolicy] = [
         .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(30), .minutes(60),

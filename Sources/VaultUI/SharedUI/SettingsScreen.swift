@@ -868,11 +868,11 @@ public struct SettingsScreen: View {
                         get: { store.policy.sshApprovalPolicy },
                         set: { val in Task { await store.setSSHApprovalPolicy(val) } }
                     )) {
-                        Text("Ask Every Time", bundle: .module).tag(SSHApprovalPolicyPreference.askEveryTime)
-                        Text("Don't ask again for 15 minutes per app", bundle: .module).tag(SSHApprovalPolicyPreference.cache15Minutes)
-                        Text("Don't ask again while vault is unlocked", bundle: .module).tag(SSHApprovalPolicyPreference.untilVaultLocks)
+                        ForEach(SSHApprovalPolicyPreference.allCases, id: \.self) { option in
+                            option.labelText.tag(option)
+                        }
                     } label: {
-                        Text("Before Using Key", bundle: .module)
+                        Text("Default Approval Duration", bundle: .module)
                     }
                     .disabled(!store.policy.sshAgentEnabled)
                 } footer: {
