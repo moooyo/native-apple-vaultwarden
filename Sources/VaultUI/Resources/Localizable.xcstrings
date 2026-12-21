@@ -349,6 +349,22 @@
         }
       }
     },
+    "%llds": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%llds"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 秒"
+          }
+        }
+      }
+    },
     "-": {
       "localizations": {
         "en": {
@@ -1022,6 +1038,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "回收站里的 %lld 个条目会从服务器上永久删除，无法撤销。"
+          }
+        }
+      }
+    },
+    "All 30-second codes refresh in %lld seconds": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All 30-second codes refresh in %lld seconds"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有 30 秒验证码将在 %lld 秒后刷新"
           }
         }
       }
@@ -7636,6 +7668,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Recipients must tap to reveal"
+          }
+        }
+      }
+    },
+    "Refreshes in %llds": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshes in %llds"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 秒后刷新"
           }
         }
       }

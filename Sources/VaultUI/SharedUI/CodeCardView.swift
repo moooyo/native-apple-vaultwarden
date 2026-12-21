@@ -114,13 +114,13 @@ public struct CodeCardView: View {
 
     public var body: some View {
         let cardPadding: EdgeInsets = isCompact
-            ? EdgeInsets(top: 12, leading: 13, bottom: 11, trailing: 12)
-            : EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 14)
+            ? EdgeInsets(top: 10, leading: 11, bottom: 9, trailing: 11)
+            : EdgeInsets(top: 11, leading: 13, bottom: 11, trailing: 12)
 
         Button(action: onCopyPrimary) {
             VStack(alignment: .leading, spacing: 0) {
                 headerRow
-                Spacer(minLength: isCompact ? 8 : 10)
+                Spacer(minLength: isCompact ? 6 : 8)
                 codeRow
             }
             .padding(cardPadding)
@@ -213,15 +213,15 @@ public struct CodeCardView: View {
     // MARK: - Header Row
 
     private var headerRow: some View {
-        let tileSize: CGFloat = isCompact ? 24 : 30
-        let tileSpacing: CGFloat = isCompact ? 8 : 9
+        let tileSize: CGFloat = isCompact ? 22 : 26
+        let tileSpacing: CGFloat = isCompact ? 7 : 8
 
         return HStack(alignment: .center, spacing: tileSpacing) {
             entry.item.tileBadge(size: tileSize, showWebsiteIcons: showWebsiteIcons)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.item.name)
-                    .font(isCompact ? .footnote.weight(.semibold) : .system(size: 13, weight: .semibold))
+                    .font(isCompact ? .caption.weight(.semibold) : .system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -234,14 +234,14 @@ public struct CodeCardView: View {
                 OTPRingCountdown(
                     secondsRemaining: remainingSeconds,
                     period: TimeInterval(entry.snapshot.period),
-                    size: isCompact ? 20 : 22,
-                    lineWidth: 1.8,
+                    size: isCompact ? 18 : 20,
+                    lineWidth: 1.6,
                     centerLabel: "\(entry.snapshot.period)",
                     accessibilityLabel: Text("Period \(entry.snapshot.period) seconds", bundle: .module)
                 )
             }
         }
-        .frame(minHeight: isCompact ? 28 : 30, alignment: .center)
+        .frame(minHeight: isCompact ? 24 : 26, alignment: .center)
     }
 
     /// Status priority: Copied > Master password required > Last 5 seconds > Default account.
@@ -250,18 +250,18 @@ public struct CodeCardView: View {
         if isCopied {
             HStack(spacing: 3) {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                 Text("Copied", bundle: .module)
-                    .font(isCompact ? .caption2.weight(.semibold) : .system(size: 11, weight: .semibold))
+                    .font(isCompact ? .caption2.weight(.semibold) : .system(size: 10.5, weight: .semibold))
             }
             .foregroundStyle(accessibleGreen)
             .lineLimit(1)
         } else if isLocked {
             HStack(spacing: 3) {
                 Image(systemName: "lock")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                 Text("Master password required", bundle: .module)
-                    .font(isCompact ? .caption2 : .system(size: 11))
+                    .font(isCompact ? .caption2 : .system(size: 10.5))
             }
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -269,17 +269,17 @@ public struct CodeCardView: View {
         } else if isExpiring, let next = entry.snapshot.nextCode {
             let formattedNext = OTPRingMath.formattedCode(next)
             let codeSegment = Text(formattedNext)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.primary)
             Text("Next \(codeSegment)", bundle: .module)
-                .font(isCompact ? .caption2 : .system(size: 11))
+                .font(isCompact ? .caption2 : .system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .privacySensitive()
         } else {
             Text(accountSubtitle.isEmpty ? " " : accountSubtitle)
-                .font(isCompact ? .caption2 : .system(size: 11))
+                .font(isCompact ? .caption2 : .system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -292,30 +292,30 @@ public struct CodeCardView: View {
     @ViewBuilder
     private var codeRow: some View {
         if isLocked {
-            let dotSize: CGFloat = isCompact ? 6.5 : 7.5
-            let dotSpacing: CGFloat = isCompact ? 4.5 : 5.5
+            let dotSize: CGFloat = isCompact ? 5.5 : 6.5
+            let dotSpacing: CGFloat = isCompact ? 4 : 4.5
             HStack(spacing: dotSpacing) {
                 ForEach(0..<3, id: \.self) { _ in
                     Circle()
                         .fill(Color.secondary.opacity(0.42))
                         .frame(width: dotSize, height: dotSize)
                 }
-                Spacer().frame(width: isCompact ? 5 : 7)
+                Spacer().frame(width: isCompact ? 4 : 6)
                 ForEach(0..<3, id: \.self) { _ in
                     Circle()
                         .fill(Color.secondary.opacity(0.42))
                         .frame(width: dotSize, height: dotSize)
                 }
             }
-            .frame(height: isCompact ? 28 : 34, alignment: .leading)
+            .frame(height: isCompact ? 24 : 28, alignment: .leading)
             .accessibilityHidden(true)
         } else {
             let rawCode = entry.snapshot.code ?? ""
             let compactDigits = rawCode.filter { !$0.isWhitespace }
             let isLongCode = compactDigits.count > 6
             let fontSize: CGFloat = isCompact
-                ? (isLongCode ? 20 : 24)
-                : (isLongCode ? 24 : 29)
+                ? (isLongCode ? 18 : 21)
+                : (isLongCode ? 20 : 24)
             let digitColor: Color = rawCode.isEmpty
                 ? .secondary
                 : (isExpiring ? accessibleExpiring : .primary)
@@ -327,7 +327,7 @@ public struct CodeCardView: View {
                     let mid = compactDigits.count / 2
                     let firstHalf = String(compactDigits.prefix(mid))
                     let secondHalf = String(compactDigits.dropFirst(mid))
-                    HStack(spacing: isCompact ? 7 : 9) {
+                    HStack(spacing: isCompact ? 6 : 7) {
                         Text(firstHalf)
                         Text(secondHalf)
                     }
@@ -344,7 +344,7 @@ public struct CodeCardView: View {
             .contentTransition(reduceMotion ? .identity : .numericText())
             .environment(\.layoutDirection, .leftToRight)
             .privacySensitive()
-            .frame(height: isCompact ? 28 : 34, alignment: .leading)
+            .frame(height: isCompact ? 24 : 28, alignment: .leading)
         }
     }
 
