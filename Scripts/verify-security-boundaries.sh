@@ -70,7 +70,12 @@ for ent_path in sorted((repo / "Config/Entitlements").glob("*.entitlements")):
             fail(f"{ent_path.relative_to(repo)}: forbidden entitlement '{key}'")
 
 # 2. macOS host entitlements: Hardened Runtime with strict allowlist.
-allowed_mac_host = {"com.apple.security.application-groups", "keychain-access-groups"}
+provider_entitlement = "com.apple.developer.authentication-services.autofill-credential-provider"
+allowed_mac_host = {
+    provider_entitlement,
+    "com.apple.security.application-groups",
+    "keychain-access-groups",
+}
 mac_ent_rel = "Config/Entitlements/OpenVault-macOS.entitlements"
 mac_ent = load_plist(repo / mac_ent_rel)
 extra_mac = sorted(set(mac_ent.keys()) - allowed_mac_host)
@@ -83,13 +88,17 @@ if missing_mac:
 # 3. AutoFill entitlements.
 ios_host_rel = "Config/Entitlements/OpenVault-iOS.entitlements"
 ios_af_rel = "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements"
-provider_entitlement = "com.apple.developer.authentication-services.autofill-credential-provider"
 ios_af = load_plist(repo / ios_af_rel)
-for rel, entitlements in ((ios_host_rel, load_plist(repo / ios_host_rel)), (ios_af_rel, ios_af)):
-    if entitlements.get(provider_entitlement) is not True:
-        fail(f"{rel}: iOS AutoFill requires the provider entitlement on both the app and its extension")
 mac_af_rel = "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements"
 mac_af = load_plist(repo / mac_af_rel)
+for rel, entitlements in (
+    (ios_host_rel, load_plist(repo / ios_host_rel)),
+    (ios_af_rel, ios_af),
+    (mac_ent_rel, mac_ent),
+    (mac_af_rel, mac_af),
+):
+    if entitlements.get(provider_entitlement) is not True:
+        fail(f"{rel}: AutoFill requires the provider entitlement on both the app and its extension")
 if mac_af.get("com.apple.security.app-sandbox") is not True:
     fail(f"{mac_af_rel}: macOS AutoFill extension must enable com.apple.security.app-sandbox")
 if mac_af.get("com.apple.security.network.client") is not True:
