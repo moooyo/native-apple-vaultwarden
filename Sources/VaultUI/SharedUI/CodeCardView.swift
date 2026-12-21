@@ -82,12 +82,12 @@ public struct CodeCardView: View {
         !isLocked && OTPRingMath.isExpiring(secondsRemaining: remainingSeconds)
     }
 
-    private var showHoverActions: Bool {
+    private var showHoverHighlight: Bool {
         !isCompact && (isHovered || previewForceHover)
     }
 
     private var showNonStandardPeriodRing: Bool {
-        entry.snapshot.period != 30 && !showHoverActions
+        entry.snapshot.period != 30
     }
 
     private var websiteURL: URL? {
@@ -146,22 +146,13 @@ public struct CodeCardView: View {
             }
             .shadow(
                 color: shadowColor,
-                radius: showHoverActions ? 10 : 2,
-                y: showHoverActions ? 5 : 1
+                radius: showHoverHighlight ? 10 : 2,
+                y: showHoverHighlight ? 5 : 1
             )
             .contentShape(cardShape)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .topTrailing) {
-            if showHoverActions {
-                hoverGlassButtons
-                    .frame(height: 30, alignment: .center)
-                    .padding(.top, 14)
-                    .padding(.trailing, 14)
-                    .transition(.opacity)
-            }
-        }
-        .offset(y: (showHoverActions && !reduceMotion) ? -2 : 0)
+        .offset(y: (showHoverHighlight && !reduceMotion) ? -2 : 0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
         .onHover { hovering in
             guard !isCompact else { return }
@@ -198,7 +189,7 @@ public struct CodeCardView: View {
         #if os(macOS)
         if colorScheme == .dark {
             let base = Color(nsColor: .windowBackgroundColor)
-            return base.mix(with: .white, by: showHoverActions ? 0.105 : 0.068)
+            return base.mix(with: .white, by: showHoverHighlight ? 0.105 : 0.068)
         }
         #endif
         return VaultTokens.Colors.codeWallCardBackground(colorScheme: colorScheme)
@@ -213,7 +204,7 @@ public struct CodeCardView: View {
     }
 
     private var shadowColor: Color {
-        if showHoverActions {
+        if showHoverHighlight {
             return Color.black.opacity(colorScheme == .dark ? 0.36 : 0.11)
         }
         return Color.black.opacity(colorScheme == .dark ? 0.22 : 0.035)
@@ -238,7 +229,6 @@ public struct CodeCardView: View {
                 subtitleSlot
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.trailing, showHoverActions ? 54 : 0)
 
             if showNonStandardPeriodRing {
                 OTPRingCountdown(
@@ -294,45 +284,6 @@ public struct CodeCardView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .accessibilityHidden(accountSubtitle.isEmpty)
-        }
-    }
-
-    // MARK: - Hover Liquid Glass Controls (Mac / iPad pointer)
-
-    private func hoverGlassCircleGlyph(_ systemName: String, fontSize: CGFloat) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: fontSize, weight: .medium))
-            .foregroundStyle(.primary)
-            .frame(width: 24, height: 24)
-            .contentShape(Circle())
-            .glassEffect(.regular.interactive(), in: Circle())
-            .frame(width: 24, height: 24)
-    }
-
-    private var hoverGlassButtons: some View {
-        GlassEffectContainer(spacing: 4) {
-            HStack(alignment: .center, spacing: 4) {
-                if let onOpenLoginItem {
-                    Button(action: onOpenLoginItem) {
-                        hoverGlassCircleGlyph("arrow.up.right", fontSize: 10.5)
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: 24, height: 24)
-                    .help(Text("Open Login Item", bundle: .module))
-                    .accessibilityLabel(Text("Open Login Item", bundle: .module))
-                }
-
-                Menu {
-                    cardMenuItems
-                } label: {
-                    hoverGlassCircleGlyph("ellipsis", fontSize: 11)
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .frame(width: 24, height: 24)
-                .accessibilityLabel(Text("More", bundle: .module))
-            }
         }
     }
 

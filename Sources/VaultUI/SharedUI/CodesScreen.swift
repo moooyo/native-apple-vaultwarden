@@ -105,10 +105,6 @@ public struct CodesScreen: View {
         return next.timeIntervalSinceReferenceDate
     }
 
-    private var standard30SecondEntry: TOTPEntry? {
-        entries.first(where: { $0.snapshot.period == 30 })
-    }
-
     private var displayedEntries: [TOTPEntry] {
         let tokens = VaultStore.searchTokens(from: searchQuery)
         let filtered: [TOTPEntry]
@@ -194,14 +190,6 @@ public struct CodesScreen: View {
         .toolbar {
             #if os(macOS)
             ToolbarSpacer(.flexible, placement: .primaryAction)
-            if let standardEntry = standard30SecondEntry {
-                ToolbarItem(placement: .primaryAction) {
-                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
-                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
-                    }
-                }
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
             ToolbarItemGroup(placement: .primaryAction) {
                 sortMenuButton
                 if let onAddCodeLogin {
@@ -209,14 +197,6 @@ public struct CodesScreen: View {
                 }
             }
             #else
-            if !isCompactPhone, let standardEntry = standard30SecondEntry {
-                ToolbarItem(placement: .topBarTrailing) {
-                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
-                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
-                    }
-                }
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 sortMenuButton
                 if let onAddCodeLogin {
@@ -316,66 +296,6 @@ public struct CodesScreen: View {
         .help(Text("Add login with verification code", bundle: .module))
     }
 
-    // MARK: - Unified 30s Countdown Capsule (`HANDOFF.md §4`)
-
-    @ViewBuilder
-    private func unifiedCountdownCapsule(
-        entry: TOTPEntry,
-        at now: Date,
-        compact: Bool,
-        inToolbar: Bool = false
-    ) -> some View {
-        let remaining = liveRemaining(for: entry, at: now)
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-
-        let content = HStack(spacing: compact ? 6 : 6) {
-            OTPRingCountdown(
-                secondsRemaining: remaining,
-                period: 30,
-                size: compact ? 16 : 16,
-                lineWidth: 2.0,
-                showsLabel: false
-            )
-
-            Group {
-                if compact {
-                    Text("\(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 13.5, weight: expiring ? .semibold : .medium))
-                } else {
-                    Text("Refreshes in \(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 12.5, weight: expiring ? .semibold : .medium))
-                }
-            }
-            .monospacedDigit()
-            .foregroundStyle(expiring ? AnyShapeStyle(VaultTokens.Colors.expiring) : AnyShapeStyle(.primary))
-            .fixedSize()
-        }
-        .padding(.leading, compact ? 8 : (inToolbar ? 6 : 9))
-        .padding(.trailing, compact ? 11 : (inToolbar ? 9 : 13))
-        .frame(height: compact ? 30 : (inToolbar ? 26 : 32))
-
-        Group {
-            if inToolbar {
-                // System toolbar applies Liquid Glass automatically; only add subtle orange tint during <=5s.
-                content
-                    .background(
-                        expiring ? Color.orange.opacity(0.15) : Color.clear,
-                        in: Capsule()
-                    )
-            } else {
-                content
-                    .glassEffect(
-                        expiring ? .regular.tint(.orange.opacity(0.15)) : .regular,
-                        in: Capsule()
-                    )
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
-        .accessibilityAddTraits(.updatesFrequently)
-    }
-
     // MARK: - Unified Card Wall (`HANDOFF.md §3`)
 
     @ViewBuilder
@@ -403,7 +323,7 @@ public struct CodesScreen: View {
             LazyVStack(alignment: .leading, spacing: 10) {
                 #if !os(macOS)
                 if isCompactPhone {
-                    phoneSubheader(count: displayed.count, at: now)
+                    phoneSubheader(count: displayed.count)
                         .padding(.bottom, 6)
                 }
                 #endif
@@ -450,7 +370,7 @@ public struct CodesScreen: View {
     }
 
     #if !os(macOS)
-    private func phoneSubheader(count: Int, at now: Date) -> some View {
+    private func phoneSubheader(count: Int) -> some View {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(alignment: .center) {
             Group {
@@ -463,11 +383,7 @@ public struct CodesScreen: View {
             .font(.system(size: 15))
             .foregroundStyle(.secondary)
 
-            Spacer(minLength: 8)
-
-            if let standardEntry = standard30SecondEntry {
-                unifiedCountdownCapsule(entry: standardEntry, at: now, compact: true)
-            }
+            Spacer(minLength: 0)
         }
     }
     #endif
