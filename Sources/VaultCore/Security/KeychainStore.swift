@@ -305,13 +305,12 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         accessGroup: String,
         reason: String,
         fallbackTitle: String? = nil,
-        using externalContext: LAContext?
+        using externalContext: BiometricContextBox?
     ) async throws -> Data {
-        struct UncheckedLAContext: @unchecked Sendable { let value: LAContext }
-        let context = externalContext ?? LAContext()
+        let box = externalContext ?? BiometricContextBox()
+        let context = box.context
         context.touchIDAuthenticationAllowableReuseDuration = 0
         context.localizedFallbackTitle = fallbackTitle ?? ""
-        let boxedContext = UncheckedLAContext(value: context)
 
         var evalError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
@@ -320,9 +319,9 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
 
         do {
             let ok = try await withTaskCancellationHandler {
-                try await boxedContext.value.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+                try await box.context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
             } onCancel: {
-                boxedContext.value.invalidate()
+                box.invalidate()
             }
             guard ok else { throw SecurityBridgeError.authenticationFailed }
         } catch let laError as LAError {
@@ -346,10 +345,10 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         }
 
         context.interactionNotAllowed = true
-        defer { context.invalidate() }
+        defer { box.invalidate() }
 
         return try await runKeychainBlocking {
-            let privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: boxedContext.value)
+            let privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: box.context)
             var error: Unmanaged<CFError>?
             guard let decrypted = SecKeyCreateDecryptedData(
                 privateKey,
@@ -564,7 +563,7 @@ public final class KeychainStore: Sendable {
                     accessGroup: accessGroup,
                     reason: reason,
                     fallbackTitle: fallbackTitle,
-                    using: externalContext.context
+                    using: externalContext
                 )
             } else {
                 rawKey = try await secureEnclave.unwrap(

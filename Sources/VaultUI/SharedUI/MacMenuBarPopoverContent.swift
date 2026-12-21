@@ -36,6 +36,8 @@ public struct MacMenuBarPopoverContent: View {
     @State private var embeddedFallbackActive = false
     @State private var embeddedRetryCount = 0
     @State private var shakeTrigger = 0
+    @State private var hostWindow: NSWindow?
+    @State private var hostWindowIsKey: Bool?
 
     public init(
         store: VaultStore,
@@ -112,8 +114,9 @@ public struct MacMenuBarPopoverContent: View {
             cancelBiometricAttempt(onlyIfEmbedded: true)
             resetTransientState()
         }
-        .onChange(of: controlActiveState) { _, newState in
-            if newState == .key {
+        .macWindowKeyFocusObserver(window: $hostWindow, isKey: $hostWindowIsKey)
+        .onChange(of: isWindowForeground) { _, isForeground in
+            if isForeground {
                 if !embeddedFallbackActive {
                     embeddedRetryCount = 0
                     armBiometricsIfForeground()
@@ -123,8 +126,12 @@ public struct MacMenuBarPopoverContent: View {
             }
         }
         .onChange(of: store.phase) { _, newPhase in
-            if case .unlocked = newPhase {
+            switch newPhase {
+            case .unlocked, .signedOut:
                 cancelBiometricAttempt()
+            case .locked:
+                embeddedRetryCount = 0
+                armBiometricsIfForeground()
             }
         }
         .onChange(of: store.contentGeneration) { _, _ in
@@ -133,7 +140,7 @@ public struct MacMenuBarPopoverContent: View {
     }
 
     private var isWindowForeground: Bool {
-        controlActiveState == .key
+        hostWindowIsKey ?? (controlActiveState == .key)
     }
 
     private func isShowingEmbeddedTouchID(for account: AccountInfo) -> Bool {
@@ -303,7 +310,12 @@ public struct MacMenuBarPopoverContent: View {
                 } else {
                     Button {
                         embeddedRetryCount = 0
-                        startBiometricUnlock(for: account, automatic: false)
+                        if !isWindowForeground, let window = hostWindow {
+                            NSApp.activate(ignoringOtherApps: true)
+                            window.makeKeyAndOrderFront(nil)
+                        } else {
+                            startBiometricUnlock(for: account, automatic: false)
+                        }
                     } label: {
                         HStack(spacing: VaultTokens.Spacing.sm) {
                             if isUnlockingWithBiometrics {
