@@ -93,7 +93,7 @@ struct AutoFillEngineTests {
                 name: String(format: "AAA-%02d", i)
             )
             let req = try VaultCrypto.encryptCipher(p, using: userKey)
-            let resp = CipherResponse(id: "pk-\(i)", type: .login, name: req.name, login: req.login, revisionDate: Date())
+            let resp = CipherResponse(id: "pk-\(i)", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
             ciphers.append(resp)
         }
 
@@ -113,7 +113,7 @@ struct AutoFillEngineTests {
             name: "ZZZ-Target"
         )
         let targetReq = try VaultCrypto.encryptCipher(targetPlain, using: userKey)
-        let targetResp = CipherResponse(id: "target-1", type: .login, name: targetReq.name, login: targetReq.login, revisionDate: Date())
+        let targetResp = CipherResponse(id: "target-1", type: .login, name: targetReq.name, login: targetReq.login, key: targetReq.key, revisionDate: Date())
         ciphers.append(targetResp)
 
         try await db.saveVaultSync(ciphers: ciphers, folders: [], equivalentDomains: [])
@@ -145,7 +145,7 @@ struct AutoFillEngineTests {
             name: "Example"
         )
         let initReq = try VaultCrypto.encryptCipher(initial, using: userKey)
-        let initResp = CipherResponse(id: "c-1", type: .login, name: initReq.name, login: initReq.login, revisionDate: Date())
+        let initResp = CipherResponse(id: "c-1", type: .login, name: initReq.name, login: initReq.login, key: initReq.key, revisionDate: Date())
         try await db.upsertCipher(initResp)
 
         MockURLProtocol.lock.withLock {
@@ -209,7 +209,7 @@ struct AutoFillEngineTests {
             name: "Saved From AutoFill"
         )
         let req = try VaultCrypto.encryptCipher(draft, using: userKey)
-        let created = CipherResponse(id: "af-1", type: .login, name: req.name, login: req.login, revisionDate: Date())
+        let created = CipherResponse(id: "af-1", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
         _ = try await db.upsertCipher(created)
 
         let reloaded = await appEngine.reloadFromDatabaseIfStale()
@@ -406,7 +406,7 @@ struct AutoFillEngineTests {
             name: "Google"
         )
         let req = try VaultCrypto.encryptCipher(plain, using: userKey)
-        let resp = CipherResponse(id: "g-1", type: .login, name: req.name, login: req.login, revisionDate: Date())
+        let resp = CipherResponse(id: "g-1", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
         try await db.saveVaultSync(
             ciphers: [resp],
             folders: [],

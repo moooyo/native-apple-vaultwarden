@@ -9,6 +9,10 @@ import VaultUI
 struct OpenVaultIOSApp: App {
     @State private var root = IOSCompositionRoot()
 
+    init() {
+        ProcessHardening.disableCoreDumps()
+    }
+
     var body: some Scene {
         WindowGroup("OpenVault") {
             IOSRootView(root: root)

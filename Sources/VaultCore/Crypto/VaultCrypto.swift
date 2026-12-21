@@ -184,7 +184,10 @@ public enum VaultCrypto {
                 }
 
                 for uriModel in login.uris ?? [] {
-                    guard let rawURI = nonEmpty(try? decryptOptional(uriModel.uri, using: key)) else { continue }
+                    guard let rawURI = nonEmpty(try? decryptOptional(uriModel.uri, using: key)),
+                          isValidURIChecksum(uriModel, decryptedURI: rawURI, usesPerItemKey: resolved.ownsKey, using: key) else {
+                        continue
+                    }
                     let norm = DomainNormalizer.normalizeURI(rawURI)
                     indexedURIs.append(
                         IndexedURI(
@@ -419,7 +422,10 @@ public enum VaultCrypto {
         case .login:
             let l = cipher.login
             let uris: [PlaintextUri] = try (l?.uris ?? []).compactMap { u in
-                guard let uri = try dec(u.uri) else { return nil }
+                guard let uri = try dec(u.uri),
+                      isValidURIChecksum(u, decryptedURI: uri, usesPerItemKey: resolved.ownsKey, using: key) else {
+                    return nil
+                }
                 return PlaintextUri(uri: uri, match: u.match)
             }
             let passkeys: [PlaintextPasskey] = try (l?.fido2Credentials ?? []).map { try $0.mapFields(dec) }
@@ -477,6 +483,30 @@ public enum VaultCrypto {
             deletedDate: cipher.deletedDate,
             archivedDate: cipher.archivedDate
         )
+    }
+
+    private static func isValidURIChecksum(
+        _ uriModel: LoginUriModel,
+        decryptedURI: String,
+        usesPerItemKey: Bool,
+        using key: SymmetricCryptoKey
+    ) -> Bool {
+        guard let encChecksum = uriModel.uriChecksum else {
+            // Modern items using a per-item key must carry a valid URI checksum so a malicious server
+            // cannot strip checksums or swap an encrypted password into a plaintext URI field.
+            return !usesPerItemKey
+        }
+        guard let decryptedChecksum = try? SymmetricCrypto.decryptString(encChecksum, using: key) else {
+            return false
+        }
+        let expected = LoginURIChecksum.encoded(decryptedURI)
+        let actualBytes = Data(decryptedChecksum.utf8)
+        let expectedBytes = Data(expected.utf8)
+        return actualBytes.withUnsafeBytes { lhs in
+            expectedBytes.withUnsafeBytes { rhs in
+                SecureBytes.constantTimeEqual(lhs, rhs)
+            }
+        }
     }
 
     public static func decryptLoginTOTP(

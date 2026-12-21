@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import VaultBase
@@ -130,7 +131,7 @@ struct VaultDatabaseAndSecurityTests {
             name: "Example"
         )
         let req = try VaultCrypto.encryptCipher(draft, using: userKey)
-        let cipher = CipherResponse(id: "raw-cipher-uuid-42", type: .login, name: req.name, login: req.login, revisionDate: Date())
+        let cipher = CipherResponse(id: "raw-cipher-uuid-42", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
         let item = try #require(try VaultCrypto.buildItemIndex(from: cipher, using: userKey))
 
         let identities = SystemCredentialIdentityPublisher.buildIdentities(items: [item], recentUse: [:])
@@ -140,7 +141,7 @@ struct VaultDatabaseAndSecurityTests {
         #expect(identities.contains { $0.kind == .oneTimeCode && $0.serviceIdentifier == "example.com" })
 
         // Reprompt-protected items are excluded from QuickType so AutoFill never offers an unfillable entry.
-        let repromptCipher = CipherResponse(id: "reprompt-1", type: .login, name: req.name, reprompt: 1, login: req.login, revisionDate: Date())
+        let repromptCipher = CipherResponse(id: "reprompt-1", type: .login, name: req.name, reprompt: 1, login: req.login, key: req.key, revisionDate: Date())
         let repromptItem = try #require(try VaultCrypto.buildItemIndex(from: repromptCipher, using: userKey))
         #expect(SystemCredentialIdentityPublisher.buildIdentities(items: [repromptItem], recentUse: [:]).isEmpty)
     }
@@ -247,5 +248,80 @@ struct VaultDatabaseAndSecurityTests {
         #expect(throws: CryptoError.invalidEncString) {
             _ = try EncString(parsing: "2.AQ==|AQE= |AQ==")
         }
+    }
+
+    @Test("URI checksum verification blocks tampered/stripped URIs while preserving legacy items and default per-item keys")
+    func uriChecksumAndDefaultPerItemKey() throws {
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        // Newly created PlaintextCipher defaults to per-item key encryption with URI checksums.
+        let draft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice@example.com",
+                password: "SuperSecretPassword!",
+                uris: [PlaintextUri(uri: "https://github.com/login")]
+            )),
+            name: "GitHub"
+        )
+        #expect(draft.usesPerItemKey == true)
+        let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let wrappedKey = try #require(req.key)
+        let validURI = try #require(req.login?.uris?.first)
+        #expect(validURI.uriChecksum != nil)
+
+        // Attack 1: malicious server swaps encrypted password ciphertext into the URI slot.
+        let swappedURI = LoginUriModel(uri: req.login?.password, match: nil, uriChecksum: validURI.uriChecksum)
+        // Attack 2: malicious server strips uriChecksum from a per-item-key login.
+        let strippedURI = LoginUriModel(uri: validURI.uri, match: nil, uriChecksum: nil)
+
+        let perItemCipher = CipherResponse(
+            id: "c-per-item",
+            type: .login,
+            name: req.name,
+            login: LoginModel(
+                username: req.login?.username,
+                password: req.login?.password,
+                uris: [validURI, swappedURI, strippedURI]
+            ),
+            key: wrappedKey,
+            revisionDate: Date()
+        )
+
+        let decrypted = try VaultCrypto.decryptCipher(perItemCipher, using: userKey)
+        #expect(decrypted.usesPerItemKey == true)
+        #expect(decrypted.login?.uris.map(\.uri) == ["https://github.com/login"])
+
+        let indexed = try #require(try VaultCrypto.buildItemIndex(from: perItemCipher, using: userKey))
+        #expect(indexed.uris.map(\.rawURI) == ["https://github.com/login"])
+
+        // Legacy item without per-item key and without uriChecksum remains readable,
+        // while an explicitly mismatched checksum on a legacy item is still rejected.
+        let legacyValid = LoginUriModel(uri: try SymmetricCrypto.encrypt("https://legacy.example.com", using: userKey), uriChecksum: nil)
+        let legacyTampered = LoginUriModel(
+            uri: try SymmetricCrypto.encrypt("LeakedSecret!", using: userKey),
+            uriChecksum: try SymmetricCrypto.encrypt(LoginURIChecksum.encoded("https://other.example.com"), using: userKey)
+        )
+        let legacyCipher = CipherResponse(
+            id: "c-legacy",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Legacy", using: userKey),
+            login: LoginModel(uris: [legacyValid, legacyTampered]),
+            key: nil,
+            revisionDate: Date()
+        )
+        let decryptedLegacy = try VaultCrypto.decryptCipher(legacyCipher, using: userKey)
+        #expect(decryptedLegacy.login?.uris.map(\.uri) == ["https://legacy.example.com"])
+        let indexedLegacy = try #require(try VaultCrypto.buildItemIndex(from: legacyCipher, using: userKey))
+        #expect(indexedLegacy.uris.map(\.rawURI) == ["https://legacy.example.com"])
+    }
+
+    @Test("ProcessHardening disables core dumps via RLIMIT_CORE = 0")
+    func processHardeningDisablesCoreDumps() {
+        #expect(ProcessHardening.disableCoreDumps() == true)
+        var current = rlimit()
+        #expect(getrlimit(RLIMIT_CORE, &current) == 0)
+        #expect(current.rlim_cur == 0)
+        #expect(current.rlim_max == 0)
     }
 }

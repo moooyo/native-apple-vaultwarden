@@ -83,6 +83,7 @@ public actor VaultEngine {
         sshAgentManager: any SSHAgentManaging = NoopSSHAgentManager(),
         configuration: Configuration = Configuration()
     ) {
+        ProcessHardening.disableCoreDumps()
         self.database = database
         self.keychain = keychain
         self.identityPublisher = identityPublisher
