@@ -25,6 +25,7 @@ public struct CodeCardView: View {
     private let now: Date
     private let isCopied: Bool
     private let showWebsiteIcons: Bool
+    private let previewForceHover: Bool
     private let onCopyPrimary: () -> Void
     private let onCopyCurrent: () -> Void
     private let onCopyNext: () -> Void
@@ -40,6 +41,7 @@ public struct CodeCardView: View {
         now: Date,
         isCopied: Bool,
         showWebsiteIcons: Bool,
+        previewForceHover: Bool = false,
         onCopyPrimary: @escaping () -> Void,
         onCopyCurrent: @escaping () -> Void,
         onCopyNext: @escaping () -> Void,
@@ -52,6 +54,7 @@ public struct CodeCardView: View {
         self.now = now
         self.isCopied = isCopied
         self.showWebsiteIcons = showWebsiteIcons
+        self.previewForceHover = previewForceHover
         self.onCopyPrimary = onCopyPrimary
         self.onCopyCurrent = onCopyCurrent
         self.onCopyNext = onCopyNext
@@ -80,7 +83,7 @@ public struct CodeCardView: View {
     }
 
     private var showHoverActions: Bool {
-        !isCompact && isHovered
+        !isCompact && (isHovered || previewForceHover)
     }
 
     private var showNonStandardPeriodRing: Bool {
@@ -127,7 +130,7 @@ public struct CodeCardView: View {
                 maxHeight: isCompact ? nil : VaultTokens.codeCardHeightRegular,
                 alignment: .topLeading
             )
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
+            .background(VaultTokens.Colors.codeWallCardBackground(colorScheme: colorScheme), in: cardShape)
             .overlay {
                 if isCopied {
                     cardShape.strokeBorder(
@@ -152,7 +155,8 @@ public struct CodeCardView: View {
         .overlay(alignment: .topTrailing) {
             if showHoverActions {
                 hoverGlassButtons
-                    .padding(.top, 16)
+                    .frame(height: 30, alignment: .center)
+                    .padding(.top, 14)
                     .padding(.trailing, 14)
                     .transition(.opacity)
             }
@@ -216,7 +220,7 @@ public struct CodeCardView: View {
                 subtitleSlot
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.trailing, showHoverActions ? 60 : 0)
+            .padding(.trailing, showHoverActions ? 62 : 0)
 
             if showNonStandardPeriodRing {
                 OTPRingCountdown(
@@ -255,7 +259,13 @@ public struct CodeCardView: View {
             .lineLimit(1)
             .truncationMode(.tail)
         } else if isExpiring, let next = entry.snapshot.nextCode {
-            Text(nextCodeAttributedText(OTPRingMath.formattedCode(next)))
+            let formattedNext = OTPRingMath.formattedCode(next)
+            let codeSegment = Text(formattedNext)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.primary)
+            Text("Next \(codeSegment)", bundle: .module)
+                .font(isCompact ? .caption2 : .system(size: 11))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .privacySensitive()
@@ -269,33 +279,39 @@ public struct CodeCardView: View {
         }
     }
 
-    private func nextCodeAttributedText(_ formattedNext: String) -> AttributedString {
-        let full = String(localized: "Next \(formattedNext)", bundle: .module)
-        var attributed = AttributedString(full)
-        attributed.font = isCompact ? .caption2 : .system(size: 11)
-        attributed.foregroundColor = .secondary
-        if let range = attributed.range(of: formattedNext) {
-            attributed[range].font = .system(size: 11, weight: .semibold, design: .monospaced)
-            attributed[range].foregroundColor = .primary
-        }
-        return attributed
-    }
-
     // MARK: - Hover Liquid Glass Controls (Mac / iPad pointer)
+
+    private func hoverGlassCircleGlyph(_ systemName: String, fontSize: CGFloat, weight: Font.Weight = .semibold) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: fontSize, weight: weight))
+            .foregroundStyle(.primary)
+            .frame(width: 26, height: 26)
+            .background(VaultTokens.Colors.subtleFill, in: Circle())
+            .overlay(
+                Circle().strokeBorder(
+                    VaultTokens.Colors.separator,
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            )
+            .contentShape(Circle())
+            .glassEffect(.regular.interactive(), in: Circle())
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                radius: 4,
+                y: 2
+            )
+            .frame(width: 26, height: 26)
+    }
 
     private var hoverGlassButtons: some View {
         GlassEffectContainer(spacing: 5) {
-            HStack(spacing: 5) {
+            HStack(alignment: .center, spacing: 5) {
                 if let onOpenLoginItem {
                     Button(action: onOpenLoginItem) {
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Circle())
+                        hoverGlassCircleGlyph("arrow.up.right", fontSize: 11.5, weight: .semibold)
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Circle())
+                    .frame(width: 26, height: 26)
                     .help(Text("Open Login Item", bundle: .module))
                     .accessibilityLabel(Text("Open Login Item", bundle: .module))
                 }
@@ -303,15 +319,12 @@ public struct CodeCardView: View {
                 Menu {
                     cardMenuItems
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Circle())
+                    hoverGlassCircleGlyph("ellipsis", fontSize: 12, weight: .semibold)
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .frame(width: 26, height: 26)
                 .accessibilityLabel(Text("More", bundle: .module))
             }
         }
@@ -348,9 +361,9 @@ public struct CodeCardView: View {
                 : (isLongCode ? 25 : 30)
 
             Text(formatted)
-                .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+                .font(.system(size: fontSize, weight: .medium, design: .monospaced))
                 .monospacedDigit()
-                .tracking(0.3)
+                .tracking(isCompact ? 0.5 : 1.0)
                 .foregroundStyle(
                     rawCode.isEmpty
                         ? Color.secondary

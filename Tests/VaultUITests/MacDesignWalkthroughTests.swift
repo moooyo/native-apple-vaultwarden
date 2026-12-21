@@ -466,6 +466,77 @@ struct MacDesignWalkthroughTests {
             try await snap("Mac-09-Codes", size: CGSize(width: 1200, height: 760), waitMs: 400) {
                 NavigationStack { CodesScreen(store: store, onAddCodeLogin: {}, onOpenLoginItem: { _ in }) }
             }
+            try await snap("Mac-09b-Codes-States", size: CGSize(width: 820, height: 320)) {
+                let sampleNow = Date(timeIntervalSince1970: 1_700_000_012)
+                let mkItem: (String, String, String, Int) -> VaultItemIndex = { id, name, user, reprompt in
+                    VaultItemIndex(
+                        id: id, type: .login, name: name, subtitle: user, folderID: nil,
+                        favorite: false, reprompt: reprompt, username: user,
+                        uris: [], domains: [], hasPassword: true, hasTOTP: true,
+                        hasValidTOTP: true, revisionDate: sampleNow
+                    )
+                }
+                let defaultEntry = TOTPEntry(
+                    item: mkItem("s1", "GitHub", "moooyo", 0),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s1", name: "GitHub", subtitle: "moooyo",
+                        reprompt: 0, code: "482913", nextCode: "130552",
+                        period: 30, remainingSeconds: 18, expirationDate: sampleNow.addingTimeInterval(18)
+                    )
+                )
+                let hoverEntry = TOTPEntry(
+                    item: mkItem("s2", "backpack.exchange", "alex@example.com", 0),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s2", name: "backpack.exchange", subtitle: "alex@example.com",
+                        reprompt: 0, code: "824878", nextCode: "910244",
+                        period: 30, remainingSeconds: 18, expirationDate: sampleNow.addingTimeInterval(18)
+                    )
+                )
+                let copiedEntry = TOTPEntry(
+                    item: mkItem("s3", "Google", "alex@gmail.com", 0),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s3", name: "Google", subtitle: "alex@gmail.com",
+                        reprompt: 0, code: "071554", nextCode: "332198",
+                        period: 30, remainingSeconds: 18, expirationDate: sampleNow.addingTimeInterval(18)
+                    )
+                )
+                let expiringEntry = TOTPEntry(
+                    item: mkItem("s4", "Cloudflare", "ops@studio.dev", 0),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s4", name: "Cloudflare", subtitle: "ops@studio.dev",
+                        reprompt: 0, code: "930228", nextCode: "130552",
+                        period: 30, remainingSeconds: 4, expirationDate: sampleNow.addingTimeInterval(4)
+                    )
+                )
+                let lockedEntry = TOTPEntry(
+                    item: mkItem("s5", "Brokerage", "****6620", 1),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s5", name: "Brokerage", subtitle: "****6620",
+                        reprompt: 1, code: nil, nextCode: nil,
+                        period: 30, remainingSeconds: 18, expirationDate: sampleNow.addingTimeInterval(18)
+                    )
+                )
+                let vpn60Entry = TOTPEntry(
+                    item: mkItem("s6", "Corporate VPN", "zhang.wei", 0),
+                    snapshot: TOTPCodeSnapshot(
+                        cipherID: "s6", name: "Corporate VPN", subtitle: "zhang.wei",
+                        reprompt: 0, code: "88412905", nextCode: "11904421",
+                        period: 60, remainingSeconds: 45, expirationDate: sampleNow.addingTimeInterval(45)
+                    )
+                )
+                let cols = [GridItem(.adaptive(minimum: 220, maximum: 250), spacing: 14)]
+                LazyVGrid(columns: cols, spacing: 14) {
+                    CodeCardView(entry: defaultEntry, style: .regular, now: sampleNow, isCopied: false, showWebsiteIcons: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                    CodeCardView(entry: hoverEntry, style: .regular, now: sampleNow, isCopied: false, showWebsiteIcons: true, previewForceHover: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                    CodeCardView(entry: copiedEntry, style: .regular, now: sampleNow, isCopied: true, showWebsiteIcons: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                    CodeCardView(entry: expiringEntry, style: .regular, now: sampleNow, isCopied: false, showWebsiteIcons: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                    CodeCardView(entry: lockedEntry, style: .regular, now: sampleNow, isCopied: false, showWebsiteIcons: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                    CodeCardView(entry: vpn60Entry, style: .regular, now: sampleNow, isCopied: false, showWebsiteIcons: true, onCopyPrimary: {}, onCopyCurrent: {}, onCopyNext: {}, onOpenLoginItem: {}, onTogglePin: {}, onEditLoginItem: {})
+                }
+                .padding(28)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: scheme))
+            }
             try await snap("Mac-10-Send", size: CGSize(width: 920, height: 660), waitMs: 350) {
                 NavigationStack { SendScreen(store: store) }
             }
