@@ -462,6 +462,7 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
 
 public enum SSHAgentMessageType {
     public static let failure: UInt8 = 5
+    public static let success: UInt8 = 6
     public static let requestIdentities: UInt8 = 11
     public static let identitiesAnswer: UInt8 = 12
     public static let signRequest: UInt8 = 13
@@ -489,6 +490,7 @@ public enum SSHAgentRequest: Sendable, Equatable {
 
 public enum SSHAgentResponse: Sendable, Equatable {
     case failure
+    case success
     case identitiesAnswer([SSHAgentIdentity])
     case signResponse(signature: Data)
     case extensionFailure
@@ -560,6 +562,7 @@ public enum SSHAgentProtocol {
         var writer = SSHWireWriter()
         switch response {
         case .failure: writer.writeByte(SSHAgentMessageType.failure)
+        case .success: writer.writeByte(SSHAgentMessageType.success)
         case .extensionFailure: writer.writeByte(SSHAgentMessageType.extensionFailure)
         case .identitiesAnswer(let identities):
             writer.writeByte(SSHAgentMessageType.identitiesAnswer)

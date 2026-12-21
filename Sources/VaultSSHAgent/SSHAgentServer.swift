@@ -29,7 +29,7 @@ public struct SSHAgentConfiguration: Sendable, Equatable {
 public actor SSHAgentServer: SSHAgentManaging {
     private struct ApprovalKey: Hashable, Sendable {
         let cipherID: String
-        let peerIdentityKey: String
+        let hostScope: String
     }
 
     private enum ApprovalExpiration: Sendable {
@@ -399,11 +399,14 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     private nonisolated func serveConnection(fd: Int32, peer: SSHPeerIdentity, queue: DispatchQueue) async {
         var resolvedSignPeer: SSHPeerIdentity?
+        var sessionBind = SSHSessionBindState()
         while !Task.isCancelled {
             guard let payload = await readFrameNonBlocking(fd: fd, queue: queue, timeoutSeconds: 60) else { break }
             let response: SSHAgentResponse
             if let req = try? SSHAgentProtocol.decodeRequestPayload(payload) {
                 switch req {
+                case .extensionRequest(let name, let contents) where name == SSHSessionBindState.extensionName:
+                    response = sessionBind.apply(payload: contents) ? .success : .failure
                 case .signRequest:
                     let signPeer: SSHPeerIdentity
                     if let existing = resolvedSignPeer {
@@ -413,9 +416,9 @@ public actor SSHAgentServer: SSHAgentManaging {
                         resolvedSignPeer = resolved
                         signPeer = resolved
                     }
-                    response = await handleRequest(req, peer: signPeer)
+                    response = await handleRequest(req, peer: signPeer, sessionBind: sessionBind)
                 default:
-                    response = await handleRequest(req, peer: peer)
+                    response = await handleRequest(req, peer: peer, sessionBind: sessionBind)
                 }
             } else {
                 response = .failure
@@ -605,7 +608,11 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     // MARK: - Protocol Handlers
 
-    private func handleRequest(_ request: SSHAgentRequest, peer: SSHPeerIdentity) async -> SSHAgentResponse {
+    private func handleRequest(
+        _ request: SSHAgentRequest,
+        peer: SSHPeerIdentity,
+        sessionBind: SSHSessionBindState
+    ) async -> SSHAgentResponse {
         switch request {
         case .requestIdentities:
             let entries = await loadCachedIdentities()
@@ -613,10 +620,10 @@ public actor SSHAgentServer: SSHAgentManaging {
             return .identitiesAnswer(identities)
 
         case .signRequest(let keyBlob, let data, _):
-            return await handleSignRequest(keyBlob: keyBlob, data: data, peer: peer)
+            return await handleSignRequest(keyBlob: keyBlob, data: data, peer: peer, sessionBind: sessionBind)
 
         case .extensionRequest:
-            // Standard OpenSSH PROTOCOL.agent response for unsupported extensions (including session-bind).
+            // Standard OpenSSH PROTOCOL.agent response for unsupported extensions.
             return .extensionFailure
 
         case .unsupported:
@@ -627,7 +634,8 @@ public actor SSHAgentServer: SSHAgentManaging {
     private func handleSignRequest(
         keyBlob: Data,
         data: Data,
-        peer: SSHPeerIdentity
+        peer: SSHPeerIdentity,
+        sessionBind: SSHSessionBindState
     ) async -> SSHAgentResponse {
         guard let engine else { return .failure }
         let wasLocked = !(await engine.isUnlocked)
@@ -638,8 +646,9 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
 
         let summary = SSHSignSummary.describe(data)
-        let approvalKey = ApprovalKey(cipherID: matched.cipherID, peerIdentityKey: peer.peerIdentityKey)
+        let approvalKey = ApprovalKey(cipherID: matched.cipherID, hostScope: sessionBind.authorizationScopeKey)
         let fingerprint = SSHPublicKey.sha256Fingerprint(for: keyBlob)
+        let operationLabel = sessionBind.isForwarding ? "\(summary.label) (Forwarded)" : summary.label
 
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
@@ -658,7 +667,7 @@ public actor SSHAgentServer: SSHAgentManaging {
                     keyName: matched.itemName,
                     keyAlgorithm: algorithmLabel,
                     fingerprint: fingerprint,
-                    operationSummary: summary.label,
+                    operationSummary: operationLabel,
                     isVaultLocked: wasLocked,
                     defaultPolicy: approvalPolicy
                 )
