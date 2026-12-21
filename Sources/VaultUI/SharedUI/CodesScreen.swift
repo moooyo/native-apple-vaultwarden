@@ -200,6 +200,7 @@ public struct CodesScreen: View {
                         unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
                     }
                 }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 sortMenuButton
@@ -214,6 +215,7 @@ public struct CodesScreen: View {
                         unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
                     }
                 }
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 sortMenuButton
@@ -327,22 +329,22 @@ public struct CodesScreen: View {
         let wholeSeconds = max(0, Int(ceil(remaining)))
         let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
 
-        let content = HStack(spacing: compact ? 7 : 8) {
+        let content = HStack(spacing: compact ? 6 : 6) {
             OTPRingCountdown(
                 secondsRemaining: remaining,
                 period: 30,
-                size: compact ? 18 : 20,
-                lineWidth: 2.5,
+                size: compact ? 16 : 16,
+                lineWidth: 2.0,
                 showsLabel: false
             )
 
             Group {
                 if compact {
                     Text("\(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 14, weight: expiring ? .semibold : .medium))
+                        .font(.system(size: 13.5, weight: expiring ? .semibold : .medium))
                 } else {
                     Text("Refreshes in \(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 13, weight: expiring ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: expiring ? .semibold : .medium))
                 }
             }
             .monospacedDigit()
@@ -350,8 +352,8 @@ public struct CodesScreen: View {
             .fixedSize()
         }
         .padding(.leading, compact ? 8 : (inToolbar ? 6 : 9))
-        .padding(.trailing, compact ? 12 : (inToolbar ? 10 : 14))
-        .frame(height: compact ? 32 : (inToolbar ? 28 : 34))
+        .padding(.trailing, compact ? 11 : (inToolbar ? 9 : 13))
+        .frame(height: compact ? 30 : (inToolbar ? 26 : 32))
 
         Group {
             if inToolbar {
