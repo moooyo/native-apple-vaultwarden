@@ -44,6 +44,7 @@ public struct CodesScreen: View {
         let cipherID: String
     }
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if !os(macOS)
@@ -189,7 +190,7 @@ public struct CodesScreen: View {
             prompt: Text("Search name, account, or website", bundle: .module)
         )
         #endif
-        .background(VaultTokens.Colors.groupedBackground)
+        .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
         .toolbar {
             #if os(macOS)
             ToolbarSpacer(.flexible, placement: .primaryAction)
@@ -429,7 +430,7 @@ public struct CodesScreen: View {
             .padding(.top, isCompactPhone ? 4 : 12)
             .padding(.bottom, 28)
         }
-        .background(VaultTokens.Colors.groupedBackground)
+        .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
 
         #if os(macOS)
         wallScroll

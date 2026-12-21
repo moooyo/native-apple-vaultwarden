@@ -125,6 +125,29 @@ public enum VaultTokens: Sendable {
             #endif
         }
 
+        /// Semantic canvas surface for the verification code card wall so solid cards stay cleanly
+        /// separated from the page background in both Light and Dark appearances on macOS 27+.
+        public static func codeWallCanvasBackground(colorScheme: ColorScheme) -> Color {
+            #if os(macOS)
+            colorScheme == .dark
+                ? Color(nsColor: .windowBackgroundColor)
+                : Color(nsColor: .underPageBackgroundColor)
+            #else
+            groupedBackground
+            #endif
+        }
+
+        /// Semantic opaque card surface for verification code cards (content layer — never glass).
+        public static func codeWallCardBackground(colorScheme: ColorScheme) -> Color {
+            #if os(macOS)
+            colorScheme == .dark
+                ? Color(nsColor: .underPageBackgroundColor)
+                : Color(nsColor: .controlBackgroundColor)
+            #else
+            cardBackground
+            #endif
+        }
+
         public static var subtleFill: Color {
             #if os(macOS)
             Color(nsColor: .tertiarySystemFill)
