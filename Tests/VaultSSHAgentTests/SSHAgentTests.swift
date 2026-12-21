@@ -430,6 +430,15 @@ struct SSHAgentTests {
             pid: 1003,
             executablePath: "/usr/bin/ssh"
         )
+        let terminalKeygen = SSHPeerIdentity(
+            uid: 501,
+            gid: 20,
+            pid: 1004,
+            executablePath: "/usr/bin/ssh-keygen",
+            callingAppName: "Terminal",
+            callingAppBundlePath: "/System/Applications/Utilities/Terminal.app"
+        )
+        #expect(terminal.peerIdentityKey == terminalKeygen.peerIdentityKey)
         #expect(terminal.peerIdentityKey != vscode.peerIdentityKey)
         #expect(terminal.peerIdentityKey != headless.peerIdentityKey)
         #expect(vscode.peerIdentityKey != headless.peerIdentityKey)
@@ -523,6 +532,112 @@ struct SSHAgentTests {
         await engine.lock()
         _ = try await engine.unlockWithPassword(password)
         #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 2)
+    }
+
+    @Test("Until-vault-locks approval caches across different SSH signing contexts until lock")
+    func untilVaultLocksApprovalCachesUntilLock() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ov-ssh-uvl-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+        let password = "MasterPassword123!"
+        let email = "uvl@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-ssh-uvl",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "github-uvl")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "GitHub UVL"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-uvl-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date()))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int { lock.withLock { value += 1; return value } }
+            var current: Int { lock.withLock { value } }
+        }
+        let promptCounter = Counter()
+
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath, bitwardenCompatSocketPath: nil, approvalTimeout: .milliseconds(250)),
+            database: db,
+            engine: engine,
+            approvalPolicy: .untilVaultLocks,
+            approvalHandler: { _ in
+                _ = promptCounter.increment()
+                return SSHApprovalDecision(approved: true, ttl: .untilVaultLocks)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        try await engine.updateSSHApprovalPolicy(.untilVaultLocks)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        let fd = try Self.connectUnixSocket(at: sockPath)
+        defer { Darwin.close(fd) }
+
+        func makeSignFrame(payload: Data) -> Data {
+            var w = SSHWireWriter()
+            w.writeByte(SSHAgentMessageType.signRequest)
+            w.writeLengthPrefixed(pubBlob)
+            w.writeLengthPrefixed(payload)
+            w.writeUInt32(0)
+            return w.data
+        }
+
+        // First userauth request as "git" prompts once and grants .untilVaultLocks.
+        var userauthGit = SSHWireWriter()
+        userauthGit.writeLengthPrefixed(Data(repeating: 0x11, count: 32))
+        userauthGit.writeByte(50)
+        userauthGit.writeString("git")
+        #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Subsequent userauth as "root" and SSHSIG git commit signing both hit the cached approval without re-prompting.
+        var userauthRoot = SSHWireWriter()
+        userauthRoot.writeLengthPrefixed(Data(repeating: 0x22, count: 32))
+        userauthRoot.writeByte(50)
+        userauthRoot.writeString("root")
+        #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthRoot.data)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        var sshsigBody = SSHWireWriter()
+        sshsigBody.writeString("git")
+        var sshsigPayload = Data("SSHSIG".utf8)
+        sshsigPayload.append(sshsigBody.data)
+        #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: sshsigPayload)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Locking and unlocking clears the .untilVaultLocks cache and prompts again.
+        await engine.lock()
+        _ = try await engine.unlockWithPassword(password)
+        #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 2)
     }
 

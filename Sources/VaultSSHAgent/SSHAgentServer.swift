@@ -30,7 +30,11 @@ public actor SSHAgentServer: SSHAgentManaging {
     private struct ApprovalKey: Hashable, Sendable {
         let cipherID: String
         let peerIdentityKey: String
-        let contextKey: String
+    }
+
+    private enum ApprovalExpiration: Sendable {
+        case until(ContinuousClock.Instant)
+        case untilVaultLocks
     }
 
     public let configuration: SSHAgentConfiguration
@@ -58,7 +62,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var bitwardenCompatEnabled = false
     private var bitwardenCompatConflict = false
     private var connections: [Int32: Task<Void, Never>] = [:]
-    private var approvals: [ApprovalKey: ContinuousClock.Instant?] = [:]
+    private var approvals: [ApprovalKey: ApprovalExpiration] = [:]
     private var promptInFlight = false
     private var didIndexEmptyVault = false
     /// In-memory cache of non-secret SSH public identities (private keys are NEVER cached).
@@ -634,7 +638,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
 
         let summary = SSHSignSummary.describe(data)
-        let approvalKey = ApprovalKey(cipherID: matched.cipherID, peerIdentityKey: peer.peerIdentityKey, contextKey: summary.cacheKey)
+        let approvalKey = ApprovalKey(cipherID: matched.cipherID, peerIdentityKey: peer.peerIdentityKey)
         let fingerprint = SSHPublicKey.sha256Fingerprint(for: keyBlob)
 
         var ephemeralUserKey: SymmetricCryptoKey?
@@ -711,18 +715,26 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     private func checkCachedApproval(for key: ApprovalKey) -> Bool {
         guard let entry = approvals[key] else { return false }
-        if let expiresAt = entry, expiresAt <= .now {
-            approvals.removeValue(forKey: key)
-            return false
+        switch entry {
+        case .until(let expiresAt):
+            if expiresAt <= .now {
+                approvals.removeValue(forKey: key)
+                return false
+            }
+            return true
+        case .untilVaultLocks:
+            return true
         }
-        return true
     }
 
     private func recordCachedApproval(for key: ApprovalKey, policy: SSHApprovalPolicyPreference) {
         switch policy {
-        case .askEveryTime: break
-        case .cache15Minutes: approvals[key] = ContinuousClock.now + .seconds(15 * 60)
-        case .untilVaultLocks: approvals[key] = nil
+        case .askEveryTime:
+            break
+        case .cache15Minutes:
+            approvals[key] = .until(ContinuousClock.now + .seconds(15 * 60))
+        case .untilVaultLocks:
+            approvals[key] = .untilVaultLocks
         }
     }
 

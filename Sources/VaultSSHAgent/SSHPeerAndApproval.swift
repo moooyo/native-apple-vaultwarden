@@ -46,10 +46,12 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     }
 
     public var peerIdentityKey: String {
-        let appPart = callingAppBundlePath.flatMap { $0.isEmpty ? nil : ":app:\($0)" } ?? ""
-        if let path = executablePath, !path.isEmpty { return "uid:\(uid)\(appPart):path:\(path)" }
-        if let pid { return "uid:\(uid)\(appPart):pid:\(pid)" }
-        return "uid:\(uid)\(appPart)"
+        if let app = callingAppBundlePath, !app.isEmpty {
+            return "uid:\(uid):app:\(app)"
+        }
+        if let path = executablePath, !path.isEmpty { return "uid:\(uid):path:\(path)" }
+        if let pid { return "uid:\(uid):pid:\(pid)" }
+        return "uid:\(uid)"
     }
 
     public static func inspect(socketFD: Int32) throws -> SSHPeerIdentity {
@@ -139,7 +141,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     /// Walks up the process tree to find the owning GUI application bundle (e.g. Terminal, iTerm2, VS Code).
     private static func resolveCallingGUIApp(startingAt pid: pid_t) -> (name: String?, bundlePath: String?) {
         var current: pid_t = pid
-        for _ in 0..<12 {
+        for _ in 0..<24 {
             if let app = NSRunningApplication(processIdentifier: current),
                let bundleURL = app.bundleURL,
                bundleURL.pathExtension == "app" {
