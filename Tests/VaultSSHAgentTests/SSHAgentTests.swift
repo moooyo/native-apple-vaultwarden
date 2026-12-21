@@ -2,6 +2,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 import Testing
 import VaultBase
 import VaultCore
@@ -371,7 +372,7 @@ struct SSHAgentTests {
         // 5. Unsupported extensions return SSH_AGENT_EXTENSION_FAILURE (28).
         var extW = SSHWireWriter()
         extW.writeByte(SSHAgentMessageType.extensionRequest)
-        extW.writeString("session-bind@openssh.com")
+        extW.writeString("unsupported-ext@example.com")
         let extResp = try Self.sendFrame(fd: fd, payload: extW.data)
         #expect(extResp.first == SSHAgentMessageType.extensionFailure)
 
@@ -599,7 +600,8 @@ struct SSHAgentTests {
         _ = try await engine.setSSHAgentEnabled(true)
         defer { Task { await engine.stopSSHAgentForTeardown() } }
 
-        let fd = try Self.connectUnixSocket(at: sockPath)
+        let fd = Self.connectUnixSocket(at: sockPath)
+        #expect(fd >= 0)
         defer { Darwin.close(fd) }
 
         func makeSignFrame(payload: Data) -> Data {
@@ -857,6 +859,237 @@ struct SSHAgentTests {
         await engine.stopSSHAgentForTeardown()
         #expect(!FileManager.default.fileExists(atPath: primaryPath))
         #expect(!FileManager.default.fileExists(atPath: compatPath))
+    }
+
+    @Test("session-bind@openssh.com verifies Ed25519/ECDSA/RSA host keys and scopes approvals by (key, host)")
+    func sessionBindVerificationAndHostScopedApprovals() async throws {
+        func buildEd25519HostBind(key: Curve25519.Signing.PrivateKey, sessionID: Data, forwarding: Bool) throws -> (payload: Data, fingerprint: String) {
+            var pubW = SSHWireWriter()
+            pubW.writeString("ssh-ed25519")
+            pubW.writeLengthPrefixed(key.publicKey.rawRepresentation)
+            let hostBlob = pubW.data
+
+            let rawSig = try key.signature(for: sessionID)
+            var sigW = SSHWireWriter()
+            sigW.writeString("ssh-ed25519")
+            sigW.writeLengthPrefixed(rawSig)
+
+            var bindW = SSHWireWriter()
+            bindW.writeLengthPrefixed(hostBlob)
+            bindW.writeLengthPrefixed(sessionID)
+            bindW.writeLengthPrefixed(sigW.data)
+            bindW.writeByte(forwarding ? 1 : 0)
+            return (bindW.data, SSHPublicKey.sha256Fingerprint(for: hostBlob))
+        }
+
+        // 1. Unit-verify Ed25519, ECDSA P-256, and RSA-2048 session-bind verification + tamper rejection.
+        let edKey = Curve25519.Signing.PrivateKey()
+        let sid = Data("session-id-32-bytes-0123456789ab".utf8)
+        let (edPayload, edFP) = try buildEd25519HostBind(key: edKey, sessionID: sid, forwarding: false)
+        var state = SSHSessionBindState()
+        #expect(state.apply(payload: edPayload) == true)
+        #expect(state.hostFingerprint == edFP)
+        #expect(state.isForwarding == false)
+        #expect(state.authorizationScopeKey == "local:\(edFP)")
+
+        // Tampered payload leaves state unchanged.
+        var tampered = edPayload
+        tampered[tampered.count - 5] ^= 0xFF
+        #expect(state.apply(payload: tampered) == false)
+        #expect(state.hostFingerprint == edFP)
+
+        func encodePositiveMPInt(_ raw: Data) -> Data {
+            let trimmed = raw.drop(while: { $0 == 0 })
+            var out = Data()
+            if let first = trimmed.first, (first & 0x80) != 0 { out.append(0x00) }
+            out.append(contentsOf: trimmed)
+            return out
+        }
+
+        // ECDSA P-256 host key verification.
+        let p256Key = P256.Signing.PrivateKey()
+        var p256PubW = SSHWireWriter()
+        p256PubW.writeString("ecdsa-sha2-nistp256")
+        p256PubW.writeString("nistp256")
+        p256PubW.writeLengthPrefixed(p256Key.publicKey.x963Representation)
+        let p256Sig = try p256Key.signature(for: sid).rawRepresentation
+        var p256Inner = SSHWireWriter()
+        p256Inner.writeLengthPrefixed(encodePositiveMPInt(Data(p256Sig.prefix(32))))
+        p256Inner.writeLengthPrefixed(encodePositiveMPInt(Data(p256Sig.suffix(32))))
+        var p256Outer = SSHWireWriter()
+        p256Outer.writeString("ecdsa-sha2-nistp256")
+        p256Outer.writeLengthPrefixed(p256Inner.data)
+        var p256Bind = SSHWireWriter()
+        p256Bind.writeLengthPrefixed(p256PubW.data)
+        p256Bind.writeLengthPrefixed(sid)
+        p256Bind.writeLengthPrefixed(p256Outer.data)
+        p256Bind.writeByte(1)
+        #expect(state.apply(payload: p256Bind.data) == true)
+        #expect(state.isForwarding == true)
+        #expect(state.authorizationScopeKey == "forwarded:\(SSHPublicKey.sha256Fingerprint(for: p256PubW.data))")
+
+        // Subsequent non-forwarding bind cannot clear isForwarding.
+        #expect(state.apply(payload: edPayload) == true)
+        #expect(state.isForwarding == true)
+        #expect(state.authorizationScopeKey == "forwarded:\(edFP)")
+
+        // RSA-2048 host key verification (rsa-sha2-256).
+        var rsaErr: Unmanaged<CFError>?
+        let rsaPriv = try #require(SecKeyCreateRandomKey([
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits as String: 2048,
+        ] as CFDictionary, &rsaErr))
+        let rsaPub = try #require(SecKeyCopyPublicKey(rsaPriv))
+        let rsaPKCS1 = try #require(SecKeyCopyExternalRepresentation(rsaPub, &rsaErr) as Data?)
+        // Parse minimal PKCS#1 SEQUENCE { INTEGER n, INTEGER e } to build OpenSSH ssh-rsa blob.
+        func readDERLength(_ data: Data, idx: inout Int) -> Int {
+            let first = Int(data[idx]); idx += 1
+            if first < 0x80 { return first }
+            let count = first & 0x7F
+            var len = 0
+            for _ in 0..<count { len = (len << 8) | Int(data[idx]); idx += 1 }
+            return len
+        }
+        var dIdx = 0
+        #expect(rsaPKCS1[dIdx] == 0x30); dIdx += 1; _ = readDERLength(rsaPKCS1, idx: &dIdx)
+        #expect(rsaPKCS1[dIdx] == 0x02); dIdx += 1; let nLen = readDERLength(rsaPKCS1, idx: &dIdx)
+        let nBytes = rsaPKCS1[dIdx..<(dIdx + nLen)]; dIdx += nLen
+        #expect(rsaPKCS1[dIdx] == 0x02); dIdx += 1; let eLen = readDERLength(rsaPKCS1, idx: &dIdx)
+        let eBytes = rsaPKCS1[dIdx..<(dIdx + eLen)]
+
+        var rsaBlobW = SSHWireWriter()
+        rsaBlobW.writeString("ssh-rsa")
+        rsaBlobW.writeLengthPrefixed(encodePositiveMPInt(Data(eBytes)))
+        rsaBlobW.writeLengthPrefixed(encodePositiveMPInt(Data(nBytes)))
+        let rsaRawSig = try #require(SecKeyCreateSignature(rsaPriv, .rsaSignatureMessagePKCS1v15SHA256, sid as CFData, &rsaErr) as Data?)
+        var rsaSigOuter = SSHWireWriter()
+        rsaSigOuter.writeString("rsa-sha2-256")
+        rsaSigOuter.writeLengthPrefixed(rsaRawSig)
+        var rsaBind = SSHWireWriter()
+        rsaBind.writeLengthPrefixed(rsaBlobW.data)
+        rsaBind.writeLengthPrefixed(sid)
+        rsaBind.writeLengthPrefixed(rsaSigOuter.data)
+        rsaBind.writeByte(0)
+        var rsaState = SSHSessionBindState()
+        #expect(rsaState.apply(payload: rsaBind.data) == true)
+        #expect(rsaState.authorizationScopeKey == "local:\(SSHPublicKey.sha256Fingerprint(for: rsaBlobW.data))")
+
+        // 2. End-to-end socket approval isolation by (key, host) across separate connections.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ov-ssh-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+        let password = "MasterPassword123!"
+        let email = "hostscope@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        let userKey = try SymmetricCryptoKey.random()
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        defer { mk.erase(); stretched.erase(); userKey.erase() }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-hostscope",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "deploy-key")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "Deploy Key"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(id: "ssh-host-1", type: .sshKey, name: encReq.name, sshKey: encReq.sshKey, key: encReq.key, revisionDate: Date()))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int { lock.withLock { value += 1; return value } }
+            var current: Int { lock.withLock { value } }
+        }
+        let promptCounter = Counter()
+
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath, bitwardenCompatSocketPath: nil, approvalTimeout: .milliseconds(250)),
+            database: db,
+            engine: engine,
+            approvalPolicy: .cache1Hour,
+            approvalHandler: { _ in
+                _ = promptCounter.increment()
+                return SSHApprovalDecision(approved: true, ttl: .cache1Hour)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        func sendSessionBind(fd: Int32, payload: Data) throws -> UInt8? {
+            var ext = SSHWireWriter()
+            ext.writeByte(SSHAgentMessageType.extensionRequest)
+            ext.writeString(SSHSessionBindState.extensionName)
+            var frame = ext.data
+            frame.append(payload)
+            return try Self.sendFrame(fd: fd, payload: frame).first
+        }
+
+        func makeSignPayload() -> Data {
+            var w = SSHWireWriter()
+            w.writeByte(SSHAgentMessageType.signRequest)
+            w.writeLengthPrefixed(pubBlob)
+            w.writeLengthPrefixed(Data("ssh-host-scope-test".utf8))
+            w.writeUInt32(0)
+            return w.data
+        }
+
+        let hostA = Curve25519.Signing.PrivateKey()
+        let hostB = Curve25519.Signing.PrivateKey()
+        let (bindA1, _) = try buildEd25519HostBind(key: hostA, sessionID: Data("sid-a-1".utf8), forwarding: false)
+        let (bindA2, _) = try buildEd25519HostBind(key: hostA, sessionID: Data("sid-a-2".utf8), forwarding: false)
+        let (bindB1, _) = try buildEd25519HostBind(key: hostB, sessionID: Data("sid-b-1".utf8), forwarding: false)
+        let (bindAFwd, _) = try buildEd25519HostBind(key: hostA, sessionID: Data("sid-a-fwd".utf8), forwarding: true)
+
+        // Connection 1 -> Host A (local): prompts once (count = 1).
+        let fd1 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd1 >= 0)
+        defer { Darwin.close(fd1) }
+        #expect(try sendSessionBind(fd: fd1, payload: bindA1) == SSHAgentMessageType.success)
+        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload()).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Connection 2 -> Same Host A (local, new connection): hits (key, hostA) cache without prompting (count = 1).
+        let fd2 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd2 >= 0)
+        defer { Darwin.close(fd2) }
+        #expect(try sendSessionBind(fd: fd2, payload: bindA2) == SSHAgentMessageType.success)
+        #expect(try Self.sendFrame(fd: fd2, payload: makeSignPayload()).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Connection 3 -> Different Host B (local): isolated host prompts again (count = 2).
+        let fd3 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd3 >= 0)
+        defer { Darwin.close(fd3) }
+        #expect(try sendSessionBind(fd: fd3, payload: bindB1) == SSHAgentMessageType.success)
+        #expect(try Self.sendFrame(fd: fd3, payload: makeSignPayload()).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 2)
+
+        // Connection 4 -> Host A via agent forwarding (`ssh -A`): isolated from local direct auth (count = 3).
+        let fd4 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd4 >= 0)
+        defer { Darwin.close(fd4) }
+        #expect(try sendSessionBind(fd: fd4, payload: bindAFwd) == SSHAgentMessageType.success)
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload()).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 3)
     }
 }
 #endif
