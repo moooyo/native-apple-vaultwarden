@@ -54,6 +54,8 @@ public struct MacSSHApprovalPanelContent: View {
     private let canUseBiometrics: Bool
     private let autoPromptBiometrics: Bool
     private let forceActiveAppearance: Bool
+    private let isPanelKey: Bool?
+    private let onRequestFocus: (@MainActor () -> Void)?
     private let onAuthenticateUnlocked: @MainActor (BiometricContextBox?) async -> MacSSHApprovalAuthResult
     private let onUnlockWithBiometrics: @MainActor (BiometricContextBox?) async -> MacSSHApprovalAuthResult
     private let onUnlockWithPassword: @MainActor (String) async -> String?
@@ -82,6 +84,8 @@ public struct MacSSHApprovalPanelContent: View {
         initialShowPasswordField: Bool? = nil,
         autoPromptBiometrics: Bool = true,
         forceActiveAppearance: Bool = false,
+        isPanelKey: Bool? = nil,
+        onRequestFocus: (@MainActor () -> Void)? = nil,
         onAuthenticateUnlocked: @escaping @MainActor (BiometricContextBox?) async -> MacSSHApprovalAuthResult,
         onUnlockWithBiometrics: @escaping @MainActor (BiometricContextBox?) async -> MacSSHApprovalAuthResult,
         onUnlockWithPassword: @escaping @MainActor (String) async -> String?,
@@ -92,6 +96,8 @@ public struct MacSSHApprovalPanelContent: View {
         self.canUseBiometrics = canUseBiometrics
         self.autoPromptBiometrics = autoPromptBiometrics
         self.forceActiveAppearance = forceActiveAppearance
+        self.isPanelKey = isPanelKey
+        self.onRequestFocus = onRequestFocus
         self.onAuthenticateUnlocked = onAuthenticateUnlocked
         self.onUnlockWithBiometrics = onUnlockWithBiometrics
         self.onUnlockWithPassword = onUnlockWithPassword
@@ -109,7 +115,7 @@ public struct MacSSHApprovalPanelContent: View {
     }
 
     private var isWindowForeground: Bool {
-        forceActiveAppearance || controlActiveState == .key
+        forceActiveAppearance || (isPanelKey ?? (controlActiveState == .key))
     }
 
     private var supportsEmbeddedBiometrics: Bool {
@@ -151,8 +157,8 @@ public struct MacSSHApprovalPanelContent: View {
         .onDisappear {
             cancelBiometricAttempt()
         }
-        .onChange(of: controlActiveState) { _, newState in
-            if newState == .key {
+        .onChange(of: isWindowForeground) { _, isForeground in
+            if isForeground {
                 if !showPasswordField { isKeyCaptureFocused = true }
                 if supportsEmbeddedBiometrics {
                     embeddedRetryCount = 0
@@ -391,7 +397,11 @@ public struct MacSSHApprovalPanelContent: View {
                     } else {
                         Button {
                             embeddedRetryCount = 0
-                            startBiometricAuth(automatic: false)
+                            if !isWindowForeground, let onRequestFocus {
+                                onRequestFocus()
+                            } else {
+                                startBiometricAuth(automatic: false)
+                            }
                         } label: {
                             VStack(spacing: 10) {
                                 ZStack {

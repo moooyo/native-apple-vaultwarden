@@ -212,14 +212,6 @@ public enum SSHPresenceAuthResult: Sendable, Equatable {
 
 /// Hardware-presence authentication helper (Touch ID, Apple Watch, or macOS login password).
 public enum SSHDeviceOwnerAuth {
-    private final class ContextBox: @unchecked Sendable {
-        let raw: LAContext
-        init(_ context: LAContext = LAContext()) {
-            context.touchIDAuthenticationAllowableReuseDuration = 0
-            self.raw = context
-        }
-    }
-
     /// Returns whether Touch ID or Apple Watch is available for an embedded `LAAuthenticationView`.
     public static func canEvaluateEmbeddedBiometrics() -> Bool {
         let ctx = LAContext()
@@ -235,18 +227,19 @@ public enum SSHDeviceOwnerAuth {
         reason: String,
         context externalContext: BiometricContextBox?
     ) async -> SSHPresenceAuthResult {
-        let box = ContextBox(externalContext?.context ?? LAContext())
+        let box = externalContext ?? BiometricContextBox()
+        box.context.touchIDAuthenticationAllowableReuseDuration = 0
         var error: NSError?
         let policy: LAPolicy
 
         if externalContext != nil {
-            guard box.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrCompanion, error: &error) else {
+            guard box.context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrCompanion, error: &error) else {
                 return .embeddedPresentationUnavailable
             }
             policy = .deviceOwnerAuthenticationWithBiometricsOrCompanion
-        } else if box.raw.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+        } else if box.context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
             policy = .deviceOwnerAuthentication
-        } else if box.raw.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+        } else if box.context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
             policy = .deviceOwnerAuthenticationWithBiometrics
         } else {
             return .failed
@@ -254,7 +247,7 @@ public enum SSHDeviceOwnerAuth {
 
         return await withTaskCancellationHandler {
             do {
-                let ok = try await box.raw.evaluatePolicy(policy, localizedReason: reason)
+                let ok = try await box.context.evaluatePolicy(policy, localizedReason: reason)
                 return ok ? .approved : .failed
             } catch let laError as LAError {
                 if externalContext != nil && (laError.code == .invalidDimensions || laError.code.rawValue == -1007) {
@@ -270,7 +263,7 @@ public enum SSHDeviceOwnerAuth {
                 return .failed
             }
         } onCancel: {
-            box.raw.invalidate()
+            box.invalidate()
         }
     }
 }
