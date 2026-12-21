@@ -291,7 +291,7 @@ public struct MacMenuBarPopoverContent: View {
                         MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
                             .id(ObjectIdentifier(box.context))
                             .frame(width: 64, height: 64)
-                            .vaultShake(trigger: shakeTrigger)
+                            .transaction { $0.animation = nil }
                             .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
 
                         Text("Unlock with Touch ID", bundle: .module)

@@ -362,9 +362,6 @@ public struct UnlockScreen: View {
                 if canUseBiometrics {
                     macTouchIDGlyph
                         .padding(.top, 44)
-                        .opacity(isWindowForeground ? 1.0 : 0.32)
-                        .saturation(isWindowForeground ? 1.0 : 0.0)
-                        .vaultShake(trigger: biometricFailed ? failCount : 0)
                 }
 
                 // Shared 40pt slot: status line when idle, drops in Master Password field on any keypress
@@ -551,6 +548,7 @@ public struct UnlockScreen: View {
                 MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
                     .id(ObjectIdentifier(box.context))
                     .frame(width: 64, height: 64)
+                    .transaction { $0.animation = nil }
                     .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
             } else {
                 Button {
@@ -589,6 +587,9 @@ public struct UnlockScreen: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isUnlocking || didUnlock)
+                .opacity(isWindowForeground ? 1.0 : 0.32)
+                .saturation(isWindowForeground ? 1.0 : 0.0)
+                .vaultShake(trigger: biometricFailed ? failCount : 0)
                 .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
             }
         }
