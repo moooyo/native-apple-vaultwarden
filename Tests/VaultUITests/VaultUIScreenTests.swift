@@ -272,6 +272,50 @@ struct VaultUIScreenTests {
             onSaved: { _ in },
             onCancel: {}
         )
+        let sampleItem = VaultItemIndex(
+            id: "totp-1",
+            type: .login,
+            name: "GitHub",
+            subtitle: "moooyo",
+            folderID: nil,
+            favorite: true,
+            reprompt: 0,
+            username: "moooyo",
+            uris: [],
+            domains: ["github.com"],
+            hasPassword: true,
+            hasTOTP: true,
+            hasValidTOTP: true,
+            revisionDate: Date()
+        )
+        let now = Date()
+        let sampleSnap = TOTPCodeSnapshot(
+            cipherID: "totp-1",
+            name: "GitHub",
+            subtitle: "moooyo",
+            reprompt: 0,
+            code: "482913",
+            nextCode: "130552",
+            period: 30,
+            remainingSeconds: 4,
+            expirationDate: now.addingTimeInterval(4)
+        )
+        let sampleEntry = TOTPEntry(item: sampleItem, snapshot: sampleSnap)
+        for style in [CodeCardStyle.regular, .compact] {
+            _ = CodeCardView(
+                entry: sampleEntry,
+                style: style,
+                now: now,
+                isCopied: false,
+                showWebsiteIcons: true,
+                onCopyPrimary: {},
+                onCopyCurrent: {},
+                onCopyNext: {},
+                onOpenLoginItem: {},
+                onTogglePin: {},
+                onEditLoginItem: {}
+            )
+        }
     }
 
     @Test("ItemEditViewModel dirty detection, LoginViewModel secret clearing, and hiddenSubtitle work cleanly")

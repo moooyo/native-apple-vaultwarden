@@ -100,6 +100,9 @@ struct IOSUnlockedWorkspace: View {
                         onOpenLoginItem: { cipherID in
                             store.selectedCipherID = cipherID
                             selectedTab = .vault
+                        },
+                        onEditLoginItem: { cipher, pw in
+                            presentEdit(.edit(cipher: cipher, repromptPassword: pw))
                         }
                     )
                     .vaultToastHost(coordinator: store.toastCoordinator)

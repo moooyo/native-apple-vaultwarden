@@ -463,7 +463,7 @@ struct MacDesignWalkthroughTests {
             try await snap("Mac-08-NewItem-Login", size: CGSize(width: 600, height: 614)) {
                 ItemEditSheet(viewModel: ItemEditViewModel(store: store, type: .login), onSaved: { _ in }, onCancel: {})
             }
-            try await snap("Mac-09-Codes", size: CGSize(width: 920, height: 660), waitMs: 400) {
+            try await snap("Mac-09-Codes", size: CGSize(width: 1200, height: 760), waitMs: 400) {
                 NavigationStack { CodesScreen(store: store, onAddCodeLogin: {}, onOpenLoginItem: { _ in }) }
             }
             try await snap("Mac-10-Send", size: CGSize(width: 920, height: 660), waitMs: 350) {

@@ -14,15 +14,38 @@ public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Store-first live RFC 6238 TOTP authenticator codes workspace aligned with `iPhone-Codes`, `iPad-Codes`, and `Mac-Codes`.
+/// Sort order for the verification codes card wall.
+public enum CodesSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case name
+    case recentlyUsed
+
+    public var id: String { rawValue }
+
+    var titleKey: LocalizedStringKey {
+        switch self {
+        case .name: "Name"
+        case .recentlyUsed: "Recently Used"
+        }
+    }
+}
+
+/// Store-first live RFC 6238 TOTP verification codes card wall unified across iPhone, iPad, and Mac.
 ///
-/// Enforces master-password reprompt for `reprompt != 0` items and clears live codes on backgrounding.
+/// Enforces master-password reprompt for `reprompt != 0` items and clears live codes (including `nextCode`)
+/// whenever the app moves to the background.
 public struct CodesScreen: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private enum CardSection: Hashable {
+        case pinned
+        case all
+    }
+
+    private struct CardFocusID: Hashable {
+        let section: CardSection
+        let cipherID: String
+    }
+
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.colorSchemeContrast) private var contrast
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -31,26 +54,41 @@ public struct CodesScreen: View {
     private let isActive: Bool
     private let onAddCodeLogin: (() -> Void)?
     private let onOpenLoginItem: ((String) -> Void)?
+    private let onEditLoginItem: ((PlaintextCipher, String?) -> Void)?
 
     @State private var searchQuery = ""
+    @State private var sortOrder: CodesSortOrder = .name
     @State private var entries: [TOTPEntry] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var copiedCipherID: String?
     @State private var copyBadgeTask: Task<Void, Never>?
     @State private var copyTrigger = 0
-    @State private var selectedEntryID: String?
+    #if os(macOS)
+    @State private var macGridWidth: CGFloat = 0
+    @FocusState private var focusedCard: CardFocusID?
+    #endif
 
     public init(
         store: VaultStore,
         isActive: Bool = true,
         onAddCodeLogin: (() -> Void)? = nil,
-        onOpenLoginItem: ((String) -> Void)? = nil
+        onOpenLoginItem: ((String) -> Void)? = nil,
+        onEditLoginItem: ((PlaintextCipher, String?) -> Void)? = nil
     ) {
         self.store = store
         self.isActive = isActive
         self.onAddCodeLogin = onAddCodeLogin
         self.onOpenLoginItem = onOpenLoginItem
+        self.onEditLoginItem = onEditLoginItem
+    }
+
+    private var isCompactPhone: Bool {
+        #if os(macOS)
+        return false
+        #else
+        return horizontalSizeClass != .regular
+        #endif
     }
 
     private var isLiveTicking: Bool {
@@ -66,14 +104,40 @@ public struct CodesScreen: View {
         return next.timeIntervalSinceReferenceDate
     }
 
-    private var filteredEntries: [TOTPEntry] {
+    private var standard30SecondEntry: TOTPEntry? {
+        entries.first(where: { $0.snapshot.period == 30 })
+    }
+
+    private var displayedEntries: [TOTPEntry] {
         let tokens = VaultStore.searchTokens(from: searchQuery)
-        guard !tokens.isEmpty else { return entries }
-        return entries.filter { VaultStore.matchesSearch($0.item, tokens: tokens) }
+        let filtered: [TOTPEntry]
+        if tokens.isEmpty {
+            filtered = entries
+        } else {
+            filtered = entries.filter { VaultStore.matchesSearch($0.item, tokens: tokens) }
+        }
+        return sortedEntries(filtered)
+    }
+
+    private func sortedEntries(_ list: [TOTPEntry]) -> [TOTPEntry] {
+        switch sortOrder {
+        case .name:
+            return list.sorted {
+                $0.item.name.localizedCaseInsensitiveCompare($1.item.name) == .orderedAscending
+            }
+        case .recentlyUsed:
+            return list.sorted { lhs, rhs in
+                let lt = lhs.snapshot.lastUsedDate ?? .distantPast
+                let rt = rhs.snapshot.lastUsedDate ?? .distantPast
+                if lt != rt { return lt > rt }
+                return lhs.item.name.localizedCaseInsensitiveCompare(rhs.item.name) == .orderedAscending
+            }
+        }
     }
 
     public var body: some View {
-        let displayed = filteredEntries
+        let displayed = displayedEntries
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Group {
             if isLoading && entries.isEmpty {
@@ -83,7 +147,7 @@ public struct CodesScreen: View {
                     .frame(maxWidth: 440)
                     .padding(VaultTokens.Spacing.lg)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if displayed.isEmpty && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if displayed.isEmpty && trimmedQuery.isEmpty {
                 ContentUnavailableView {
                     Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.fill") }
                 } description: {
@@ -97,33 +161,66 @@ public struct CodesScreen: View {
                         .buttonBorderShape(.capsule)
                     }
                 }
+            } else if displayed.isEmpty {
+                ContentUnavailableView.search(text: trimmedQuery)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
-                    codesContent(displayed: displayed, at: context.date)
+                    codesWall(displayed: displayed, at: context.date)
                 }
             }
         }
         .navigationTitle(Text("Codes", bundle: .module))
-        .background(VaultTokens.Colors.groupedBackground)
         #if os(macOS)
+        .navigationSubtitle(
+            trimmedQuery.isEmpty
+                ? Text("\(displayed.count) accounts", bundle: .module)
+                : Text("\(displayed.count) results", bundle: .module)
+        )
         .searchable(
             text: $searchQuery,
             placement: .toolbar,
-            prompt: Text("Filter verification codes", bundle: .module)
+            prompt: Text("Search name, account, or website", bundle: .module)
+        )
+        #else
+        .navigationBarTitleDisplayMode(isCompactPhone ? .large : .inline)
+        .searchable(
+            text: $searchQuery,
+            prompt: Text("Search name, account, or website", bundle: .module)
         )
         #endif
+        .background(VaultTokens.Colors.groupedBackground)
         .toolbar {
-            if let onAddCodeLogin {
-                #if os(macOS)
-                ToolbarSpacer(.flexible, placement: .primaryAction)
-                #endif
+            #if os(macOS)
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            if let standardEntry = standard30SecondEntry {
                 ToolbarItem(placement: .primaryAction) {
-                    Button(action: onAddCodeLogin) {
-                        Image(systemName: "plus")
+                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
                     }
-                    .accessibilityLabel(Text("Add login with verification code", bundle: .module))
                 }
             }
+            ToolbarItemGroup(placement: .primaryAction) {
+                sortMenuButton
+                if let onAddCodeLogin {
+                    addCodeButton(action: onAddCodeLogin)
+                }
+            }
+            #else
+            if !isCompactPhone, let standardEntry = standard30SecondEntry {
+                ToolbarItem(placement: .topBarTrailing) {
+                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                sortMenuButton
+                if let onAddCodeLogin {
+                    addCodeButton(action: onAddCodeLogin)
+                }
+            }
+            #endif
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
@@ -188,383 +285,288 @@ public struct CodesScreen: View {
         }
     }
 
-    @ViewBuilder
-    private func codesContent(displayed: [TOTPEntry], at now: Date) -> some View {
-        #if os(macOS)
-        macSplitView(displayed: displayed, at: now)
-        #else
-        if horizontalSizeClass == .regular {
-            padCardGrid(displayed: displayed, at: now)
-        } else {
-            phoneList(displayed: displayed, at: now)
+    // MARK: - Toolbar Controls
+
+    private var sortMenuButton: some View {
+        Menu {
+            Picker(selection: $sortOrder) {
+                ForEach(CodesSortOrder.allCases) { order in
+                    Text(order.titleKey, bundle: .module).tag(order)
+                }
+            } label: {
+                Text("Sort By", bundle: .module)
+            }
+        } label: {
+            Label { Text("Sort By", bundle: .module) } icon: { Image(systemName: "arrow.up.arrow.down") }
         }
+        #if os(macOS)
+        .menuIndicator(.hidden)
+        #endif
+        .help(Text("Sort By", bundle: .module))
+    }
+
+    private func addCodeButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "plus")
+        }
+        .accessibilityLabel(Text("Add login with verification code", bundle: .module))
+        .help(Text("Add login with verification code", bundle: .module))
+    }
+
+    // MARK: - Unified 30s Countdown Capsule (`HANDOFF.md §4`)
+
+    @ViewBuilder
+    private func unifiedCountdownCapsule(
+        entry: TOTPEntry,
+        at now: Date,
+        compact: Bool,
+        inToolbar: Bool = false
+    ) -> some View {
+        let remaining = liveRemaining(for: entry, at: now)
+        let wholeSeconds = max(0, Int(ceil(remaining)))
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+
+        let content = HStack(spacing: compact ? 7 : 8) {
+            OTPRingCountdown(
+                secondsRemaining: remaining,
+                period: 30,
+                size: compact ? 18 : 20,
+                lineWidth: 2.5,
+                showsLabel: false
+            )
+
+            Group {
+                if compact {
+                    Text("\(wholeSeconds)s", bundle: .module)
+                        .font(.system(size: 14, weight: expiring ? .semibold : .medium))
+                } else {
+                    Text("Refreshes in \(wholeSeconds)s", bundle: .module)
+                        .font(.system(size: 13, weight: expiring ? .semibold : .medium))
+                }
+            }
+            .monospacedDigit()
+            .foregroundStyle(expiring ? AnyShapeStyle(VaultTokens.Colors.expiring) : AnyShapeStyle(.primary))
+            .fixedSize()
+        }
+        .padding(.leading, compact ? 8 : (inToolbar ? 6 : 9))
+        .padding(.trailing, compact ? 12 : (inToolbar ? 10 : 14))
+        .frame(height: compact ? 32 : (inToolbar ? 28 : 34))
+
+        Group {
+            if inToolbar {
+                // System toolbar applies Liquid Glass automatically; only add subtle orange tint during <=5s.
+                content
+                    .background(
+                        expiring ? Color.orange.opacity(0.15) : Color.clear,
+                        in: Capsule()
+                    )
+            } else {
+                content
+                    .glassEffect(
+                        expiring ? .regular.tint(.orange.opacity(0.15)) : .regular,
+                        in: Capsule()
+                    )
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    // MARK: - Unified Card Wall (`HANDOFF.md §3`)
+
+    @ViewBuilder
+    private func codesWall(displayed: [TOTPEntry], at now: Date) -> some View {
+        let pinned = displayed.filter { $0.item.favorite }
+        let unpinned = displayed.filter { !$0.item.favorite }
+        let cardStyle: CodeCardStyle = isCompactPhone ? .compact : .regular
+        let gridSpacing: CGFloat = isCompactPhone ? 10 : 14
+        let horizontalPadding: CGFloat = isCompactPhone ? 16 : 28
+
+        let columns: [GridItem] = {
+            if isCompactPhone {
+                if dynamicTypeSize.isAccessibilitySize {
+                    return [GridItem(.flexible())]
+                }
+                return [
+                    GridItem(.flexible(), spacing: gridSpacing),
+                    GridItem(.flexible()),
+                ]
+            }
+            return [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: gridSpacing)]
+        }()
+
+        let wallScroll = ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                #if !os(macOS)
+                if isCompactPhone {
+                    phoneSubheader(count: displayed.count, at: now)
+                        .padding(.bottom, 6)
+                }
+                #endif
+
+                if !pinned.isEmpty {
+                    sectionHeader(Text("Pinned", bundle: .module))
+                    LazyVGrid(columns: columns, spacing: gridSpacing) {
+                        ForEach(pinned) { entry in
+                            cardItem(entry: entry, section: .pinned, style: cardStyle, at: now)
+                        }
+                    }
+                }
+
+                if !unpinned.isEmpty {
+                    sectionHeader(Text("All · \(unpinned.count)", bundle: .module))
+                        .padding(.top, pinned.isEmpty ? 0 : (isCompactPhone ? 12 : 18))
+
+                    LazyVGrid(columns: columns, spacing: gridSpacing) {
+                        ForEach(unpinned) { entry in
+                            cardItem(entry: entry, section: .all, style: cardStyle, at: now)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, isCompactPhone ? 4 : 12)
+            .padding(.bottom, 28)
+        }
+        .background(VaultTokens.Colors.groupedBackground)
+
+        #if os(macOS)
+        wallScroll
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                max(0, proxy.size.width - horizontalPadding * 2)
+            } action: { newWidth in
+                macGridWidth = newWidth
+            }
+            .onKeyPress { keyPress in
+                handleMacKeyPress(keyPress, pinned: pinned, all: unpinned, at: now)
+            }
+        #else
+        wallScroll
         #endif
     }
 
-    // MARK: - macOS (`Mac-Codes.dc.html` & `CHANGES-2026-12-18.md §2`)
-
-    #if os(macOS)
-    @ViewBuilder
-    private func macSplitView(displayed: [TOTPEntry], at now: Date) -> some View {
-        let activeEntry = displayed.first(where: { $0.id == selectedEntryID }) ?? displayed.first
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        HSplitView {
-            // Middle list column: NO per-row countdown display; orange digits at <= 5s; click selects & copies
-            VStack(alignment: .leading, spacing: 0) {
-                Group {
-                    if trimmedQuery.isEmpty {
-                        Text("\(displayed.count) accounts", bundle: .module)
-                    } else {
-                        Text("\(displayed.count) results", bundle: .module)
-                    }
-                }
-                .font(VaultTokens.Typography.macSubheadline)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 18)
-                .frame(height: 30, alignment: .leading)
-
-                if displayed.isEmpty {
-                    Text("No verification codes matching \"\(trimmedQuery)\"", bundle: .module)
-                        .font(VaultTokens.Typography.macBody)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(24)
+    #if !os(macOS)
+    private func phoneSubheader(count: Int, at now: Date) -> some View {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(alignment: .center) {
+            Group {
+                if trimmed.isEmpty {
+                    Text("\(count) accounts", bundle: .module)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(displayed) { entry in
-                                macCodeListRow(entry: entry, isSelected: entry.id == activeEntry?.id, at: now)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 16)
-                    }
+                    Text("\(count) results", bundle: .module)
                 }
             }
-            .frame(minWidth: 260, idealWidth: 316, maxWidth: 380)
+            .font(.system(size: 15))
+            .foregroundStyle(.secondary)
 
-            // Right detail pane
-            if let entry = activeEntry {
-                macCodeDetailPane(entry: entry, at: now)
-                    .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
-                ContentUnavailableView {
-                    Label { Text("Select a Code", bundle: .module) } icon: { Image(systemName: "clock") }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Spacer(minLength: 8)
+
+            if let standardEntry = standard30SecondEntry {
+                unifiedCountdownCapsule(entry: standardEntry, at: now, compact: true)
             }
-        }
-        .onAppear {
-            if selectedEntryID == nil { selectedEntryID = displayed.first?.id }
-        }
-    }
-
-    private func macCodeListRow(entry: TOTPEntry, isSelected: Bool, at now: Date) -> some View {
-        let remaining = max(0, entry.snapshot.expirationDate.timeIntervalSince(now))
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-        let codeStr = entry.snapshot.code.map(OTPRingMath.formattedCode) ?? "••• •••"
-
-        return Button {
-            selectedEntryID = entry.id
-            copyEntry(entry)
-        } label: {
-            HStack(spacing: 10) {
-                entry.item.tileBadge(size: 30, showWebsiteIcons: store.policy.showWebsiteIcons)
-                VStack(alignment: .leading, spacing: 1) {
-                    let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
-                    Text(entry.item.name)
-                        .font(VaultTokens.Typography.macBodySemibold)
-                        .foregroundStyle(isSelected ? onFill : Color.primary)
-                        .lineLimit(1)
-                    Text(codeStr)
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            isSelected
-                                ? onFill
-                                : (expiring ? VaultTokens.Colors.expiring : Color.primary)
-                        )
-                        .privacySensitive()
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 58)
-            .background(
-                isSelected ? VaultTokens.Colors.macSelectedContentBackground : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(
-            Text("\(entry.item.name) verification code, \(wholeSeconds) seconds remaining", bundle: .module)
-        )
-    }
-
-    private func macCodeDetailPane(entry: TOTPEntry, at now: Date) -> some View {
-        let remaining = max(0, entry.snapshot.expirationDate.timeIntervalSince(now))
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
-        let websiteHost = entry.snapshot.primaryWebsiteHost ?? entry.item.uris.first?.host ?? entry.item.domains.first
-        let websiteURL: URL? = {
-            if let raw = entry.snapshot.primaryWebsiteURL ?? entry.item.uris.first?.rawURI {
-                return URL(string: raw.contains("://") ? raw : "https://\(raw)")
-            }
-            if let host = websiteHost { return URL(string: "https://\(host)") }
-            return nil
-        }()
-
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                // Header: 64pt tile + 26pt title + single-line truncated account subtitle (CHANGES §2)
-                HStack(spacing: 16) {
-                    entry.item.tileBadge(size: 64, showWebsiteIcons: store.policy.showWebsiteIcons)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.item.name)
-                            .font(VaultTokens.Typography.macCodesDetailTitle)
-                            .lineLimit(1)
-                        if let account = entry.item.username ?? entry.snapshot.subtitle, !account.isEmpty {
-                            Text(account)
-                                .font(VaultTokens.Typography.macBody)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                // Full-width clickable large 44pt code card with bottom progress bar
-                Button {
-                    copyEntry(entry)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .center) {
-                            if let code = entry.snapshot.code {
-                                Text(OTPRingMath.formattedCode(code))
-                                    .font(.system(size: 44, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .tracking(1)
-                                    .foregroundStyle(.primary)
-                                    .privacySensitive()
-                            } else {
-                                Text("••• •••")
-                                    .font(.system(size: 44, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            InlineCopyBadge(
-                                isPresented: Binding(
-                                    get: { copiedCipherID == entry.id },
-                                    set: { if !$0 && copiedCipherID == entry.id { copiedCipherID = nil } }
-                                ),
-                                trigger: copyTrigger
-                            )
-                        }
-
-                        Text("Updates in \(wholeSeconds)s", bundle: .module)
-                            .font(VaultTokens.Typography.macSubheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 18)
-                    .padding(.bottom, 21)
-                    .padding(.leading, 22)
-                    .padding(.trailing, 18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .bottom) {
-                        OTPProgressBar(
-                            secondsRemaining: remaining,
-                            period: TimeInterval(entry.snapshot.period)
-                        )
-                    }
-                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
-                    .clipShape(cardShape)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Copy \(entry.item.name) verification code", bundle: .module))
-                .padding(.top, 24)
-
-                // 2-row info card: Website & Login Item ONLY — NO Account row (CHANGES §2)
-                VStack(spacing: 0) {
-                    if let host = websiteHost, let url = websiteURL {
-                        HStack(spacing: 12) {
-                            Text("Website", bundle: .module)
-                                .font(VaultTokens.Typography.macBody)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 88, alignment: .leading)
-                            Link(destination: url) {
-                                HStack(spacing: 4) {
-                                    Text(host)
-                                        .font(VaultTokens.Typography.macBody)
-                                        .lineLimit(1)
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 40)
-
-                        Divider().padding(.leading, 16)
-                    }
-
-                    HStack(spacing: 12) {
-                        Text("Login Item", bundle: .module)
-                            .font(VaultTokens.Typography.macBody)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 88, alignment: .leading)
-
-                        if let onOpenLoginItem {
-                            Button {
-                                onOpenLoginItem(entry.item.id)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(entry.item.name)
-                                        .font(VaultTokens.Typography.macBody)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .foregroundStyle(Color.accentColor)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Text(entry.item.name)
-                                .font(VaultTokens.Typography.macBody)
-                                .foregroundStyle(.primary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 40)
-                }
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
-                .padding(.top, 12)
-            }
-            .padding(.top, 32)
-            .padding(.horizontal, 40)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 640, alignment: .leading)
         }
     }
     #endif
 
-    // MARK: - iPhone (`iPhone-Codes.dc.html`)
-
-    #if !os(macOS)
-    private func phoneList(displayed: [TOTPEntry], at now: Date) -> some View {
-        let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
-
-        return ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(displayed) { entry in
-                    phoneCodeRow(entry: entry, at: now)
-                }
-            }
-            .background(VaultTokens.Colors.cardBackground, in: groupShape)
-            .overlay {
-                if contrast == .increased {
-                    groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                }
-            }
-            .clipShape(groupShape)
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
-        }
+    private func sectionHeader(_ title: Text) -> some View {
+        title
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 4)
     }
 
-    private func phoneCodeRow(entry: TOTPEntry, at now: Date) -> some View {
-        let remaining = max(0, entry.snapshot.expirationDate.timeIntervalSince(now))
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-        let codeStr = entry.snapshot.code.map(OTPRingMath.formattedCode) ?? "••• •••"
+    @ViewBuilder
+    private func cardItem(
+        entry: TOTPEntry,
+        section: CardSection,
+        style: CodeCardStyle,
+        at now: Date
+    ) -> some View {
+        let remaining = liveRemaining(for: entry, at: now)
+        let isExpiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
 
-        return Button {
-            copyEntry(entry)
-        } label: {
-            HStack(alignment: .center, spacing: 12) {
-                entry.item.tileBadge(size: 40, showWebsiteIcons: store.policy.showWebsiteIcons)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        Text(entry.item.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        if let account = entry.item.username ?? entry.snapshot.subtitle, !account.isEmpty {
-                            Text(account)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        HStack(spacing: 6) {
-                            Text(entry.item.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if let account = entry.item.username ?? entry.snapshot.subtitle, !account.isEmpty {
-                                Text(account)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-
-                    Text(codeStr)
-                        .font(.system(size: 30, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(entry.snapshot.code == nil ? .secondary : .primary)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .privacySensitive()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                InlineCopyBadge(
-                    isPresented: Binding(
-                        get: { copiedCipherID == entry.id },
-                        set: { if !$0 && copiedCipherID == entry.id { copiedCipherID = nil } }
-                    ),
-                    trigger: copyTrigger
-                )
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(minHeight: 82)
-            .overlay(alignment: .bottom) {
-                OTPProgressBar(
-                    secondsRemaining: remaining,
-                    period: TimeInterval(entry.snapshot.period)
-                )
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(
-            Text("Copy \(entry.item.name) verification code, \(wholeSeconds) seconds remaining", bundle: .module)
+        let card = CodeCardView(
+            entry: entry,
+            style: style,
+            now: now,
+            isCopied: copiedCipherID == entry.id,
+            showWebsiteIcons: store.policy.showWebsiteIcons,
+            onCopyPrimary: {
+                // During the final 5 seconds of a time step, copy the upcoming code so the user
+                // does not paste an already-expired token. Most RFC 6238 servers accept ±1 step;
+                // strict current-step-only servers may require waiting for the step rollover.
+                copyEntry(entry, preferNext: isExpiring)
+            },
+            onCopyCurrent: {
+                copyEntry(entry, preferNext: false)
+            },
+            onCopyNext: {
+                copyEntry(entry, preferNext: true)
+            },
+            onOpenLoginItem: onOpenLoginItem.map { open in { open(entry.item.id) } },
+            onTogglePin: {
+                Task { await store.toggleFavorite(id: entry.item.id) }
+            },
+            onEditLoginItem: onEditLoginItem != nil ? { editEntry(entry) } : nil
         )
+
+        #if os(macOS)
+        card
+            .focused($focusedCard, equals: CardFocusID(section: section, cipherID: entry.id))
+        #else
+        card
+        #endif
     }
 
-    // MARK: - iPad (`iPad-Codes.dc.html`)
+    #if os(macOS)
+    private var macEstimatedColumnCount: Int {
+        guard macGridWidth > 0 else { return 1 }
+        // Matches GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 14)
+        return max(1, Int((macGridWidth + 14) / (200 + 14)))
+    }
 
-    private func padCardGrid(displayed: [TOTPEntry], at now: Date) -> some View {
-        let columns = [GridItem(.adaptive(minimum: 240, maximum: 340), spacing: 16)]
+    private func handleMacKeyPress(
+        _ keyPress: KeyPress,
+        pinned: [TOTPEntry],
+        all: [TOTPEntry],
+        at now: Date
+    ) -> KeyPress.Result {
+        let ordered: [(focus: CardFocusID, entry: TOTPEntry)] =
+            pinned.map { (CardFocusID(section: .pinned, cipherID: $0.id), $0) }
+            + all.map { (CardFocusID(section: .all, cipherID: $0.id), $0) }
+        guard !ordered.isEmpty else { return .ignored }
 
-        return ScrollView {
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(displayed) { entry in
-                    padCodeCard(entry: entry, at: now)
-                }
+        if keyPress.modifiers == .command, keyPress.characters.lowercased() == "c" {
+            if let active = focusedCard, let match = ordered.first(where: { $0.focus == active }) {
+                let isExpiring = OTPRingMath.isExpiring(secondsRemaining: liveRemaining(for: match.entry, at: now))
+                copyEntry(match.entry, preferNext: isExpiring)
+                return .handled
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
+            return .ignored
         }
+
+        let delta: Int?
+        switch keyPress.key {
+        case .leftArrow: delta = -1
+        case .rightArrow: delta = 1
+        case .upArrow: delta = -macEstimatedColumnCount
+        case .downArrow: delta = macEstimatedColumnCount
+        default: delta = nil
+        }
+
+        guard let delta else { return .ignored }
+        if let current = focusedCard, let idx = ordered.firstIndex(where: { $0.focus == current }) {
+            let nextIdx = min(max(idx + delta, 0), ordered.count - 1)
+            focusedCard = ordered[nextIdx].focus
+        } else {
+            focusedCard = ordered.first?.focus
+        }
+        return .handled
     }
+    #endif
+
+    // MARK: - Helpers & Actions
 
     private func liveRemaining(for entry: TOTPEntry, at now: Date) -> TimeInterval {
         let period = Double(max(1, entry.snapshot.period))
@@ -573,79 +575,6 @@ public struct CodesScreen: View {
         let elapsed = now.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
         return max(0.01, period - (elapsed >= 0 ? elapsed : elapsed + period))
     }
-
-    private func padCodeCard(entry: TOTPEntry, at now: Date) -> some View {
-        let remaining = liveRemaining(for: entry, at: now)
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-        let codeStr = entry.snapshot.code.map(OTPRingMath.formattedCode) ?? "••• •••"
-        let shape = RoundedRectangle(cornerRadius: VaultTokens.padCodeCardCornerRadius, style: .continuous)
-
-        return Button {
-            copyEntry(entry)
-        } label: {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    entry.item.tileBadge(size: 34, showWebsiteIcons: store.policy.showWebsiteIcons)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.item.name)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if let account = entry.item.username ?? entry.snapshot.subtitle, !account.isEmpty {
-                            Text(account)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                HStack(alignment: .firstTextBaseline) {
-                    Text(codeStr)
-                        .font(.system(size: 32, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(entry.snapshot.code == nil ? .secondary : .primary)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .privacySensitive()
-
-                    Spacer(minLength: 0)
-
-                    InlineCopyBadge(
-                        isPresented: Binding(
-                            get: { copiedCipherID == entry.id },
-                            set: { if !$0 && copiedCipherID == entry.id { copiedCipherID = nil } }
-                        ),
-                        trigger: copyTrigger
-                    )
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 16)
-            .padding(.bottom, 18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .bottom) {
-                OTPProgressBar(
-                    secondsRemaining: remaining,
-                    period: TimeInterval(entry.snapshot.period)
-                )
-            }
-            .background(VaultTokens.Colors.cardBackground, in: shape)
-            .overlay {
-                if contrast == .increased {
-                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                }
-            }
-            .clipShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(
-            Text("Copy \(entry.item.name) verification code, \(wholeSeconds) seconds remaining", bundle: .module)
-        )
-    }
-    #endif
-
-    // MARK: - Actions
 
     private func loadCodes(at date: Date) async {
         isLoading = true
@@ -657,16 +586,15 @@ public struct CodesScreen: View {
                 guard let item = store.item(for: snap.cipherID) else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
             }
-            if selectedEntryID == nil || !entries.contains(where: { $0.id == selectedEntryID }) {
-                selectedEntryID = entries.first?.id
-            }
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    private func copyEntry(_ entry: TOTPEntry) {
-        if entry.snapshot.reprompt == 0, let code = entry.snapshot.code {
+    private func copyEntry(_ entry: TOTPEntry, preferNext: Bool) {
+        if entry.snapshot.reprompt == 0 {
+            let value = preferNext ? (entry.snapshot.nextCode ?? entry.snapshot.code) : entry.snapshot.code
+            guard let code = value else { return }
             store.copyPlaintext(
                 code,
                 label: String(localized: "Verification Code", bundle: .module),
@@ -682,7 +610,7 @@ public struct CodesScreen: View {
             reason: String(localized: "Confirm master password to copy verification code", bundle: .module)
         ) { pw in
             guard let snap = try await store.engine.totpCode(cipherID: entry.item.id, repromptPassword: pw),
-                  let code = snap.code else { return }
+                  let code = (preferNext ? (snap.nextCode ?? snap.code) : snap.code) else { return }
             store.copyPlaintext(
                 code,
                 label: String(localized: "Verification Code", bundle: .module),
@@ -694,12 +622,23 @@ public struct CodesScreen: View {
         }
     }
 
+    private func editEntry(_ entry: TOTPEntry) {
+        guard let onEditLoginItem else { return }
+        store.runWithRepromptIfNeeded(
+            reprompt: entry.item.reprompt,
+            reason: String(localized: "Confirm master password to edit this item", bundle: .module)
+        ) { pw in
+            let cipher = try await store.engine.cipherDetail(id: entry.item.id, repromptPassword: pw)
+            onEditLoginItem(cipher, pw)
+        }
+    }
+
     private func flashInlineCopied(for id: String) {
         copyBadgeTask?.cancel()
         copyTrigger &+= 1
         copiedCipherID = id
         copyBadgeTask = Task {
-            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
             if copiedCipherID == id { copiedCipherID = nil }
         }
