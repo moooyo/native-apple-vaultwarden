@@ -30,7 +30,9 @@ public final class LoginViewModel {
     @ObservationIgnored private let store: VaultStore
     @ObservationIgnored private let preferences: UserDefaults
     @ObservationIgnored private let twoFactorBackgroundGraceDuration: Duration
+    @ObservationIgnored private let now: @Sendable () -> ContinuousClock.Instant
     @ObservationIgnored private var twoFactorBackgroundGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var twoFactorBackgroundDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var pendingTwoFactorPassword: String? {
         didSet { hasPendingTwoFactorPassword = pendingTwoFactorPassword != nil }
     }
@@ -117,11 +119,13 @@ public final class LoginViewModel {
         store: VaultStore,
         preferences: UserDefaults = OpenVaultConstants.Preference.defaults,
         initialServerURL: String = OpenVaultConstants.defaultServerURL,
-        twoFactorBackgroundGraceDuration: Duration = .seconds(120)
+        twoFactorBackgroundGraceDuration: Duration = .seconds(120),
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.store = store
         self.preferences = preferences
         self.twoFactorBackgroundGraceDuration = twoFactorBackgroundGraceDuration
+        self.now = now
         self.serverURL = initialServerURL.isEmpty ? (preferences.string(forKey: Self.lastServerURLKey) ?? "") : initialServerURL
     }
 
@@ -147,6 +151,12 @@ public final class LoginViewModel {
     /// so users can briefly switch to an authenticator/mail app or present a system WebAuthn sheet.
     public func handleScenePhaseChange(isActive: Bool, isBackground: Bool) {
         if isActive {
+            if twoFactorChallenge != nil,
+               let deadline = twoFactorBackgroundDeadline,
+               now() >= deadline {
+                expireTwoFactorBackgroundGracePeriod()
+                return
+            }
             cancelTwoFactorBackgroundGracePeriod()
             return
         }
@@ -158,14 +168,19 @@ public final class LoginViewModel {
             return
         }
         password = ""
+        #if os(macOS)
+        beginTwoFactorBackgroundGracePeriod()
+        #else
         if isBackground {
             beginTwoFactorBackgroundGracePeriod()
         }
+        #endif
     }
 
     public func beginTwoFactorBackgroundGracePeriod() {
-        guard twoFactorChallenge != nil, twoFactorBackgroundGraceTask == nil else { return }
+        guard twoFactorChallenge != nil, twoFactorBackgroundDeadline == nil else { return }
         let grace = twoFactorBackgroundGraceDuration
+        twoFactorBackgroundDeadline = now().advanced(by: grace)
         twoFactorBackgroundGraceTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: grace)
@@ -173,18 +188,22 @@ public final class LoginViewModel {
                 return
             }
             guard let self, !Task.isCancelled, self.twoFactorChallenge != nil else { return }
-            self.twoFactorBackgroundGraceTask = nil
-            self.clearSecretsOnBackground()
-            self.errorMessage = String(
-                localized: "Two-factor verification timed out while the app was in the background. Please enter your master password again.",
-                bundle: .module
-            )
+            self.expireTwoFactorBackgroundGracePeriod()
         }
     }
 
     public func cancelTwoFactorBackgroundGracePeriod() {
         twoFactorBackgroundGraceTask?.cancel()
         twoFactorBackgroundGraceTask = nil
+        twoFactorBackgroundDeadline = nil
+    }
+
+    private func expireTwoFactorBackgroundGracePeriod() {
+        clearSecretsOnBackground()
+        errorMessage = String(
+            localized: "Two-factor verification timed out while the app was in the background. Please enter your master password again.",
+            bundle: .module
+        )
     }
 
     public func cancelTwoFactor() {

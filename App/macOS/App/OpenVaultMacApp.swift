@@ -68,7 +68,7 @@ struct OpenVaultMacApp: App {
         Binding(
             get: { appState.store?.policy.showInMenuBar ?? true },
             set: { newValue in
-                guard let store = appState.store else { return }
+                guard let store = appState.store, store.isUnlocked else { return }
                 Task { await store.updatePolicy { $0.showInMenuBar = newValue } }
             }
         )

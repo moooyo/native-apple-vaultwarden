@@ -100,8 +100,16 @@ public struct CodesScreen: View {
         #endif
     }
 
+    private var isSceneVisible: Bool {
+        #if os(macOS)
+        scenePhase != .background
+        #else
+        scenePhase == .active
+        #endif
+    }
+
     private var isLiveTicking: Bool {
-        isActive && scenePhase == .active && !entries.isEmpty
+        isActive && isSceneVisible && !entries.isEmpty
     }
 
     private var nextExpirationDate: Date? {
@@ -241,7 +249,7 @@ public struct CodesScreen: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
-            guard isActive, scenePhase == .active else { return }
+            guard isActive, isSceneVisible else { return }
             await loadCodes(at: Date())
         }
         .task(id: expirationTaskID) {
@@ -263,7 +271,7 @@ public struct CodesScreen: View {
             expiringCipherIDs = computeExpiringCipherIDs(at: Date())
         }
         .onAppear {
-            guard isActive, scenePhase == .active else { return }
+            guard isActive, isSceneVisible else { return }
             let now = Date()
             if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
@@ -274,14 +282,19 @@ public struct CodesScreen: View {
                 clearPlaintextEntries()
                 return
             }
-            guard scenePhase == .active else { return }
+            guard isSceneVisible else { return }
             let now = Date()
             if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
+            #if os(macOS)
+            let shouldClear = (phase == .background)
+            #else
+            let shouldClear = (phase != .active)
+            #endif
+            if shouldClear {
                 clearPlaintextEntries()
             } else if isActive {
                 let now = Date()
@@ -618,7 +631,7 @@ public struct CodesScreen: View {
         errorMessage = nil
         do {
             let snapshots = try await store.engine.totpCodes(at: date)
-            guard !Task.isCancelled, isActive, scenePhase == .active else { return }
+            guard !Task.isCancelled, isActive, isSceneVisible else { return }
             let loaded = sortedEntries(snapshots.compactMap { snap in
                 guard let item = store.item(for: snap.cipherID) else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)

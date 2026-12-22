@@ -246,4 +246,59 @@ struct VaultNetworkTests {
         // Sorted lexicographically: "X-Dup" < "x-dup" in ASCII, so "X-Dup" always wins deterministically.
         #expect(sanitized["X-Dup"] == "upper")
     }
+
+    @Test("HTTPTransport.invalidateAndCancel resumes in-flight continuations and download cancellation cleans up staging temp files")
+    func httpTransportInvalidateAndCancelAndStagingCleanup() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        func existingStagingFiles() -> Set<String> {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+            return Set(names.filter { $0.hasPrefix("openvault-dl-") && $0.hasSuffix(".tmp") })
+        }
+
+        // 1. In-flight perform() resumes promptly with NetworkingError.cancelled when invalidateAndCancel() fires.
+        let (startedPerformStream, startedPerformCont) = AsyncStream.makeStream(of: Void.self)
+        StubURLProtocol.register(host: host) { _, _ in
+            .suspendUntilCancelled(onStart: { startedPerformCont.yield(); startedPerformCont.finish() }, onStop: {})
+        }
+        let cfg = StubURLProtocol.makeStubSessionConfiguration()
+        let transport = HTTPTransport(baseConfiguration: cfg)
+        let req = URLRequest(url: URL(string: "https://\(host)/slow")!)
+        let performTask = Task {
+            try await transport.perform(req, maximumResponseBytes: 1024)
+        }
+        var performIter = startedPerformStream.makeAsyncIterator()
+        _ = await performIter.next()
+        transport.invalidateAndCancel()
+        await #expect(throws: NetworkingError.cancelled) {
+            _ = try await performTask.value
+        }
+
+        // 2. Cancelling downloadToFile mid-stream cleans up any `openvault-dl-*.tmp` staging file.
+        let beforeFiles = existingStagingFiles()
+        let destDir = try TempTestDirectory.make(prefix: "ov-dl-cancel")
+        defer { TempTestDirectory.remove(destDir) }
+        let destURL = destDir.appendingPathComponent("file.bin")
+
+        let (startedDownloadStream, startedDownloadCont) = AsyncStream.makeStream(of: Void.self)
+        StubURLProtocol.register(host: host) { _, _ in
+            .suspendUntilCancelled(onStart: { startedDownloadCont.yield(); startedDownloadCont.finish() }, onStop: {})
+        }
+        let transport2 = HTTPTransport(baseConfiguration: cfg)
+        defer { transport2.invalidateAndCancel() }
+        let downloadTask = Task {
+            try await transport2.downloadToFile(req, destinationURL: destURL, maximumResponseBytes: 1024)
+        }
+        var downloadIter = startedDownloadStream.makeAsyncIterator()
+        _ = await downloadIter.next()
+        downloadTask.cancel()
+        await #expect(throws: NetworkingError.cancelled) {
+            _ = try await downloadTask.value
+        }
+        let leakedAfterCancel = existingStagingFiles().subtracting(beforeFiles)
+        #expect(leakedAfterCancel.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: destURL.path))
+    }
 }

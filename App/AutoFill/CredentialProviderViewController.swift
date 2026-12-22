@@ -58,7 +58,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.teardown()
+                    self?.cancel(code: .userCanceled)
                 }
             },
             center.addObserver(
@@ -67,7 +67,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.teardown()
+                    self?.cancel(code: .userCanceled)
                 }
             },
         ]

@@ -1,9 +1,10 @@
 import Darwin
 import Foundation
+import Security
 import SQLite3
 import Testing
 import VaultBase
-import VaultCore
+@testable import VaultCore
 
 @Suite("VaultDatabase (GRDB 3-Table) & Security Primitives")
 struct VaultDatabaseAndSecurityTests {
@@ -510,5 +511,103 @@ struct VaultDatabaseAndSecurityTests {
 
         let passkeyRPs = identities.filter { $0.kind == .passkey }.compactMap(\.rpID)
         #expect(passkeyRPs == ["discoverable.example"])
+    }
+
+    @Test("Biometric unlock never misclassifies cancellation, transient Keychain errors, or non-OSStatus errors as .biometricInvalidated")
+    func biometricUnlockCancellationAndTransientErrorHandling() async throws {
+        let items = InMemoryKeychainItemStore()
+        let se = InMemorySecureEnclaveKeyStore()
+        let store = KeychainStore(
+            configuration: .dataProtection(accessGroup: "group.test", service: "svc.test"),
+            itemStore: items,
+            secureEnclave: se
+        )
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        try await store.enableBiometricUnlock(userKey: userKey)
+
+        // 1. Transient `errSecInteractionNotAllowed` (mapped to `.unavailable`) during pre-unwrap key presence check
+        // must propagate `.unavailable`, NEVER `.biometricInvalidated`.
+        se.injectNextCheckKeyPresenceError(SecurityBridgeError.unavailable)
+        await #expect(throws: SecurityBridgeError.unavailable) {
+            _ = try await store.unlockWithBiometrics(reason: "Test")
+        }
+
+        // 2. CancellationError during key presence check must propagate CancellationError, NEVER `.biometricInvalidated`.
+        se.injectNextCheckKeyPresenceError(CancellationError())
+        await #expect(throws: CancellationError.self) {
+            _ = try await store.unlockWithBiometrics(reason: "Test")
+        }
+
+        // 3. Post-unwrap `.authenticationFailed` followed by transient `.unavailable` on key presence probe must NOT throw `.biometricInvalidated`.
+        se.injectNextUnwrapError(.authenticationFailed)
+        se.setNextUnwrapHook {
+            se.injectNextCheckKeyPresenceError(SecurityBridgeError.unavailable)
+        }
+        await #expect(throws: SecurityBridgeError.unavailable) {
+            _ = try await store.unlockWithBiometrics(reason: "Test")
+        }
+
+        // 4. Confirmed missing key (errSecItemNotFound -> checkKeyPresence == false) DOES throw `.biometricInvalidated`.
+        await se.deleteKey(tag: OpenVaultConstants.KeychainItem.biometricSEKeyTag, accessGroup: "group.test")
+        await #expect(throws: SecurityBridgeError.biometricInvalidated) {
+            _ = try await store.unlockWithBiometrics(reason: "Test")
+        }
+
+        // 5. BiometricContextBox.isInvalidated tracks invalidation atomically.
+        let box = BiometricContextBox()
+        #expect(box.isInvalidated == false)
+        box.invalidate()
+        #expect(box.isInvalidated == true)
+
+        // 6. DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError domain + cancellation + OSStatus mapping.
+        let interactionNotAllowed = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecInteractionNotAllowed))
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(interactionNotAllowed, isCancelled: false, contextInvalidated: false) == .unavailable)
+
+        let authFailed = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecAuthFailed))
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(authFailed, isCancelled: false, contextInvalidated: false) == .biometricInvalidated)
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(authFailed, isCancelled: true, contextInvalidated: false) == .userCancelled)
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(authFailed, isCancelled: false, contextInvalidated: true) == .userCancelled)
+
+        let itemNotFound = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecItemNotFound))
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(itemNotFound, isCancelled: false, contextInvalidated: false) == .biometricInvalidated)
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(itemNotFound, isCancelled: false, contextInvalidated: true) == .userCancelled)
+
+        let wrongDomain = NSError(domain: NSCocoaErrorDomain, code: Int(errSecAuthFailed))
+        #expect(DataProtectionSecureEnclaveKeyStore.mapUnwrapDecryptionError(wrongDomain, isCancelled: false, contextInvalidated: false) == .unavailable)
+    }
+
+    @Test("CredentialIdentityPublisher strips path/query for .domain/.host and preserves query for .startsWith/.exact")
+    func credentialIdentityPublisherSymmetricNormalization() throws {
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let draft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "secret",
+                uris: [
+                    PlaintextUri(uri: "https://tenant.example.com/secret-org/dashboard?tok=1", match: .domain),
+                    PlaintextUri(uri: "https://hostonly.example.com:8443/private/path?k=v", match: .host),
+                    PlaintextUri(uri: "https://app.example.com/login?tenant=acme", match: .startsWith),
+                    PlaintextUri(uri: "https://Exact.Example.com./", match: .exact),
+                    PlaintextUri(uri: "bare.example.com/signin", match: .startsWith),
+                ]
+            )),
+            name: "Symmetric"
+        )
+        let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let cipher = CipherResponse(id: "c-sym", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
+        let item = try #require(try VaultCrypto.buildItemIndex(from: cipher, using: userKey))
+
+        let identities = SystemCredentialIdentityPublisher.buildIdentities(items: [item], recentUse: [:])
+        let services = Set(identities.filter { $0.kind == .password }.map(\.serviceIdentifier))
+        #expect(services.contains("https://tenant.example.com"))
+        #expect(services.contains("https://hostonly.example.com:8443"))
+        #expect(services.contains("https://app.example.com/login?tenant=acme"))
+        #expect(services.contains("https://exact.example.com"))
+        #expect(services.contains("https://bare.example.com/signin"))
+        // Tenant path and query must NOT leak into OS QuickType store for .domain/.host URIs.
+        #expect(!services.contains { $0.contains("secret-org") || $0.contains("private/path") })
     }
 }

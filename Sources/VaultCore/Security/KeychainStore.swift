@@ -58,6 +58,7 @@ extension KeychainItemStore {
 public protocol SecureEnclaveKeyStore: Sendable {
     func createBiometricKey(tag: String, accessGroup: String) async throws
     func hasKey(tag: String, accessGroup: String) async -> Bool
+    func checkKeyPresence(tag: String, accessGroup: String) async throws -> Bool
     func deleteKey(tag: String, accessGroup: String) async
     func wrap(_ plaintext: Data, tag: String, accessGroup: String) async throws -> Data
     func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String, fallbackTitle: String?) async throws -> Data
@@ -72,6 +73,11 @@ public protocol SecureEnclaveKeyStore: Sendable {
 }
 
 extension SecureEnclaveKeyStore {
+    public func checkKeyPresence(tag: String, accessGroup: String) async throws -> Bool {
+        try Task.checkCancellation()
+        return await hasKey(tag: tag, accessGroup: accessGroup)
+    }
+
     public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
         try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: nil, using: nil)
     }
@@ -264,6 +270,10 @@ public final class BiometricContextBox: @unchecked Sendable {
         self.context = context
     }
 
+    public var isInvalidated: Bool {
+        didInvalidate.load(ordering: .acquiring)
+    }
+
     public func invalidate() {
         guard didInvalidate.exchange(true, ordering: .acquiringAndReleasing) == false else {
             return
@@ -309,8 +319,8 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         }
     }
 
-    public func hasKey(tag: String, accessGroup: String) async -> Bool {
-        (try? await runKeychainBlocking {
+    public func checkKeyPresence(tag: String, accessGroup: String) async throws -> Bool {
+        try await runKeychainBlocking {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassKey,
                 kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
@@ -319,8 +329,19 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 kSecUseDataProtectionKeychain as String: true,
                 kSecReturnRef as String: false,
             ]
-            return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
-        }) ?? false
+            let status = SecItemCopyMatching(query as CFDictionary, nil)
+            if status == errSecSuccess {
+                return true
+            }
+            if status == errSecItemNotFound {
+                return false
+            }
+            throw DataProtectionKeychainItemStore.mapStatus(status)
+        }
+    }
+
+    public func hasKey(tag: String, accessGroup: String) async -> Bool {
+        (try? await checkKeyPresence(tag: tag, accessGroup: accessGroup)) ?? false
     }
 
     public func deleteKey(tag: String, accessGroup: String) async {
@@ -420,46 +441,103 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 throw SecurityBridgeError.authenticationFailed
             }
         } catch {
+            if Task.isCancelled || box.isInvalidated {
+                throw SecurityBridgeError.userCancelled
+            }
             throw SecurityBridgeError.authenticationFailed
+        }
+
+        if Task.isCancelled || box.isInvalidated {
+            throw SecurityBridgeError.userCancelled
         }
 
         context.interactionNotAllowed = true
 
-        return try await runKeychainBlocking {
-            let privateKey: SecKey
-            do {
-                privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: box.context)
-            } catch SecurityBridgeError.notFound {
-                throw SecurityBridgeError.biometricInvalidated
-            }
-            var error: Unmanaged<CFError>?
-            guard let decrypted = SecKeyCreateDecryptedData(
-                privateKey,
-                .eciesEncryptionStandardVariableIVX963SHA256AESGCM,
-                ciphertext as CFData,
-                &error
-            ) as Data? else {
-                // `evaluatePolicy` just succeeded with a fresh biometric context and `interactionNotAllowed = true`.
-                // `errSecAuthFailed`, `errSecItemNotFound`, or `errSecInteractionNotAllowed` here indicates the
-                // `.biometryCurrentSet` ACL rejected the current biometric enrollment (finger/Face ID changed).
-                let nsErr = error?.takeRetainedValue() as Error? as NSError?
-                if let code = nsErr?.code,
-                   code == Int(errSecAuthFailed)
-                    || code == Int(errSecItemNotFound)
-                    || code == Int(errSecInteractionNotAllowed) {
-                    throw SecurityBridgeError.biometricInvalidated
-                }
-                throw SecurityBridgeError.unavailable
-            }
-            var copy = Data(count: decrypted.count)
-            copy.withUnsafeMutableBytes { dst in
-                decrypted.withUnsafeBytes { src in
-                    if let s = src.baseAddress, let d = dst.baseAddress, !src.isEmpty {
-                        d.copyMemory(from: s, byteCount: src.count)
+        do {
+            let decrypted = try await withTaskCancellationHandler {
+                try await runKeychainBlocking {
+                    if box.isInvalidated {
+                        throw SecurityBridgeError.userCancelled
                     }
+                    let privateKey: SecKey
+                    do {
+                        privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: box.context)
+                    } catch SecurityBridgeError.notFound {
+                        if box.isInvalidated {
+                            throw SecurityBridgeError.userCancelled
+                        }
+                        throw SecurityBridgeError.biometricInvalidated
+                    }
+                    if box.isInvalidated {
+                        throw SecurityBridgeError.userCancelled
+                    }
+                    var error: Unmanaged<CFError>?
+                    guard let decrypted = SecKeyCreateDecryptedData(
+                        privateKey,
+                        .eciesEncryptionStandardVariableIVX963SHA256AESGCM,
+                        ciphertext as CFData,
+                        &error
+                    ) as Data? else {
+                        let nsErr = error?.takeRetainedValue() as Error? as NSError?
+                        throw Self.mapUnwrapDecryptionError(
+                            nsErr,
+                            isCancelled: false,
+                            contextInvalidated: box.isInvalidated
+                        )
+                    }
+                    if box.isInvalidated {
+                        throw SecurityBridgeError.userCancelled
+                    }
+                    var copy = Data(count: decrypted.count)
+                    copy.withUnsafeMutableBytes { dst in
+                        decrypted.withUnsafeBytes { src in
+                            if let s = src.baseAddress, let d = dst.baseAddress, !src.isEmpty {
+                                d.copyMemory(from: s, byteCount: src.count)
+                            }
+                        }
+                    }
+                    return copy
                 }
+            } onCancel: {
+                box.invalidate()
             }
-            return copy
+            if Task.isCancelled || box.isInvalidated {
+                var wipe = decrypted
+                wipe.withUnsafeMutableBytes(SecureBytes.erase)
+                throw SecurityBridgeError.userCancelled
+            }
+            return decrypted
+        } catch is CancellationError {
+            throw SecurityBridgeError.userCancelled
+        } catch {
+            if Task.isCancelled || box.isInvalidated {
+                throw SecurityBridgeError.userCancelled
+            }
+            throw error
+        }
+    }
+
+    /// Maps a `SecKeyCreateDecryptedData` failure into `SecurityBridgeError`, ensuring cancellation,
+    /// invalidated `LAContext`s, non-OSStatus domains, and transient `errSecInteractionNotAllowed`
+    /// errors are never misclassified as `.biometricInvalidated`.
+    static func mapUnwrapDecryptionError(
+        _ nsErr: NSError?,
+        isCancelled: Bool,
+        contextInvalidated: Bool
+    ) -> SecurityBridgeError {
+        if isCancelled || contextInvalidated {
+            return .userCancelled
+        }
+        guard let nsErr, nsErr.domain == NSOSStatusErrorDomain else {
+            return .unavailable
+        }
+        switch OSStatus(nsErr.code) {
+        case errSecAuthFailed, errSecItemNotFound:
+            return .biometricInvalidated
+        case errSecUserCanceled:
+            return .userCancelled
+        default:
+            return .unavailable
         }
     }
 
@@ -648,7 +726,7 @@ public final class KeychainStore: Sendable {
         guard let ciphertext = try await itemStore.get(account: item, accessGroup: accessGroup) else {
             throw SecurityBridgeError.notFound
         }
-        guard await secureEnclave.hasKey(tag: tag, accessGroup: accessGroup) else {
+        guard try await secureEnclave.checkKeyPresence(tag: tag, accessGroup: accessGroup) else {
             throw SecurityBridgeError.biometricInvalidated
         }
 
@@ -665,7 +743,8 @@ public final class KeychainStore: Sendable {
         } catch SecurityBridgeError.notFound {
             throw SecurityBridgeError.biometricInvalidated
         } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {
-            if await !secureEnclave.hasKey(tag: tag, accessGroup: accessGroup) {
+            let keyPresent = try await secureEnclave.checkKeyPresence(tag: tag, accessGroup: accessGroup)
+            if !keyPresent {
                 throw SecurityBridgeError.biometricInvalidated
             }
             throw error

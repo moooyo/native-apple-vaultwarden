@@ -138,15 +138,34 @@ public final class VaultStore {
         set { selectedCipherIDs = newValue.map { [$0] } ?? [] }
     }
 
-    public var activeDialog: VaultWorkspaceDialog?
+    public var activeDialog: VaultWorkspaceDialog? {
+        didSet {
+            if activeDialog == nil { dialogPresentationOwnerID = nil }
+        }
+    }
     public var folderNameDraft: String = ""
-    public var pendingReprompt: PendingReprompt?
-    public var errorMessage: String?
+    public var pendingReprompt: PendingReprompt? {
+        didSet {
+            if pendingReprompt == nil { repromptPresentationOwnerID = nil }
+        }
+    }
+    public var errorMessage: String? {
+        didSet {
+            if errorMessage == nil { errorPresentationOwnerID = nil }
+        }
+    }
+
+    internal var dialogPresentationOwnerID: UUID?
+    internal var errorPresentationOwnerID: UUID?
+    internal var repromptPresentationOwnerID: UUID?
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredRepromptTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var eventsSuspendedForBackground = false
     @ObservationIgnored private var suppressedSessionChangedEvents = 0
     @ObservationIgnored private var refreshGeneration: UInt64 = 0
+    @ObservationIgnored private var completedRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var isBulkMutating = false
     @ObservationIgnored private var deferredVaultChangedDuringBulk = false
     @ObservationIgnored private var cachedQueryRevision: UInt64 = .max
@@ -171,6 +190,8 @@ public final class VaultStore {
 
     isolated deinit {
         eventTask?.cancel()
+        deferredRepromptTask?.cancel()
+        activeRefreshTask?.cancel()
     }
 
     // MARK: - Computed Helpers
@@ -366,6 +387,8 @@ public final class VaultStore {
         suppressedSessionChangedEvents = 0
         eventTask?.cancel()
         eventTask = nil
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
     }
 
     public func resumeFromBackground() async {
@@ -415,47 +438,66 @@ public final class VaultStore {
 
     public func refreshAll() async {
         refreshGeneration &+= 1
-        let startGeneration = refreshGeneration
-        let wasUnlocked = isUnlocked
-        let latestPolicy = await engine.policy()
-        let latestBiometric = await engine.isBiometricUnlockAvailable()
-        let latestRecentServers = await engine.recentServers()
-        let latestSyncStatus = await engine.syncStatus()
-        let latestSSHAgentStatus = await engine.sshAgentStatus()
-        let acct = await engine.accountInfo()
-        let unlocked = await engine.isUnlocked
-        guard refreshGeneration == startGeneration else { return }
-
-        policy = latestPolicy
-        biometricAvailable = latestBiometric
-        recentServers = latestRecentServers
-        syncStatus = latestSyncStatus
-        isSyncing = latestSyncStatus.isSyncing
-        sshAgentStatus = latestSSHAgentStatus
-        phase = acct.map { unlocked ? .unlocked($0) : .locked($0) } ?? .signedOut
-
-        if unlocked {
-            await refreshProjections()
-            guard refreshGeneration == startGeneration else { return }
-        } else {
-            rebuildDerivedCaches(for: [])
-            vaultRevision = 0
-            allItems = []
-            itemsByID = [:]
-            folders = []
-            folderNamesByID = [:]
-            sends = []
-            selectedCipherIDs.removeAll()
-            pendingReprompt = nil
-            activeDialog = nil
-            folderNameDraft = ""
-            errorMessage = nil
-            toastCoordinator.dismiss()
+        if let existing = activeRefreshTask {
+            await existing.value
+            return
         }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeRefreshTask = nil }
+            while !Task.isCancelled, self.completedRefreshGeneration != self.refreshGeneration {
+                let targetGeneration = self.refreshGeneration
+                let latestPolicy = await self.engine.policy()
+                let latestBiometric = await self.engine.isBiometricUnlockAvailable()
+                let latestRecentServers = await self.engine.recentServers()
+                let latestSyncStatus = await self.engine.syncStatus()
+                let latestSSHAgentStatus = await self.engine.sshAgentStatus()
+                let acct = await self.engine.accountInfo()
+                let unlockedSnapshot = await self.engine.isUnlocked
+                let latestSnapshot: VaultSnapshot? = unlockedSnapshot ? await self.engine.snapshot() : nil
+                let unlocked = unlockedSnapshot ? await self.engine.isUnlocked : false
+                guard !Task.isCancelled else { break }
+                if self.refreshGeneration != targetGeneration {
+                    continue
+                }
 
-        if wasUnlocked != unlocked {
-            contentGeneration &+= 1
+                let wasUnlocked = self.isUnlocked
+                self.policy = latestPolicy
+                self.biometricAvailable = latestBiometric
+                self.recentServers = latestRecentServers
+                self.syncStatus = latestSyncStatus
+                self.isSyncing = latestSyncStatus.isSyncing
+                self.sshAgentStatus = latestSSHAgentStatus
+                self.phase = acct.map { unlocked ? .unlocked($0) : .locked($0) } ?? .signedOut
+
+                if unlocked, let latestSnapshot {
+                    self.applySnapshot(latestSnapshot)
+                } else if !unlocked {
+                    self.deferredRepromptTask?.cancel()
+                    self.deferredRepromptTask = nil
+                    self.rebuildDerivedCaches(for: [])
+                    self.vaultRevision = 0
+                    self.allItems = []
+                    self.itemsByID = [:]
+                    self.folders = []
+                    self.folderNamesByID = [:]
+                    self.sends = []
+                    self.selectedCipherIDs.removeAll()
+                    self.pendingReprompt = nil
+                    self.activeDialog = nil
+                    self.folderNameDraft = ""
+                    self.errorMessage = nil
+                    self.toastCoordinator.dismiss()
+                }
+
+                if wasUnlocked != unlocked {
+                    self.contentGeneration &+= 1
+                }
+                self.completedRefreshGeneration = targetGeneration
+            }
         }
+        activeRefreshTask = task
+        await task.value
     }
 
     public func refreshProjections() async {
@@ -463,6 +505,10 @@ public final class VaultStore {
         let startGeneration = refreshGeneration
         let snap = await engine.snapshot()
         guard isUnlocked, refreshGeneration == startGeneration else { return }
+        applySnapshot(snap)
+    }
+
+    private func applySnapshot(_ snap: VaultSnapshot) {
         guard snap.revision >= vaultRevision else { return }
         guard snap.revision != vaultRevision || allItems.count != snap.items.count || sends.count != snap.sends.count else { return }
         let sortedItems = Self.sortByNameAscending(snap.items)
@@ -523,6 +569,7 @@ public final class VaultStore {
 
     public func unlockWithBiometrics(reason: String? = nil, context: BiometricContextBox? = nil) async throws {
         let didSuppress = eventTask != nil
+        let suppressedBefore = suppressedSessionChangedEvents
         if didSuppress { suppressedSessionChangedEvents += 1 }
         do {
             _ = try await engine.unlockWithBiometrics(
@@ -531,8 +578,14 @@ public final class VaultStore {
                 context: context
             )
         } catch {
-            if didSuppress && suppressedSessionChangedEvents > 0 {
+            let wasConsumed = didSuppress && suppressedSessionChangedEvents <= suppressedBefore
+            if didSuppress && !wasConsumed && suppressedSessionChangedEvents > 0 {
                 suppressedSessionChangedEvents -= 1
+            }
+            if case VaultCoreError.securityBridge(.biometricInvalidated) = error {
+                await refreshAll()
+            } else if wasConsumed {
+                await refreshAll()
             }
             throw error
         }
@@ -594,14 +647,24 @@ public final class VaultStore {
                 catch { self.errorMessage = VaultCoreError.map(error).localizedDescription }
             }
         } else {
+            deferredRepromptTask?.cancel()
+            deferredRepromptTask = nil
             let pending = PendingReprompt(reason: reason) { password in
                 try await operation(password)
             }
             if deferPresentation {
-                let startGeneration = refreshGeneration
-                Task { @MainActor [weak self] in
+                let startContentGeneration = contentGeneration
+                deferredRepromptTask = Task { @MainActor [weak self] in
+                    #if os(iOS)
+                    try? await Task.sleep(for: .milliseconds(350))
+                    #else
                     await Task.yield()
-                    guard let self, self.isUnlocked, self.refreshGeneration == startGeneration else { return }
+                    #endif
+                    guard let self,
+                          !Task.isCancelled,
+                          self.isUnlocked,
+                          self.contentGeneration == startContentGeneration else { return }
+                    self.deferredRepromptTask = nil
                     self.pendingReprompt = pending
                 }
             } else {
@@ -758,13 +821,13 @@ public final class VaultStore {
         }
     }
 
-    public func confirmPermanentDelete(_ item: VaultItemIndex) {
-        let hadActiveDialog = activeDialog != nil
+    public func confirmPermanentDelete(_ item: VaultItemIndex, deferReprompt: Bool = true) {
+        let shouldDefer = deferReprompt || activeDialog != nil
         activeDialog = nil
         runWithRepromptIfNeeded(
             reprompt: item.reprompt,
             reason: String(localized: "Confirm master password to permanently delete item", bundle: .module),
-            deferPresentation: hadActiveDialog
+            deferPresentation: shouldDefer
         ) { pw in
             try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
             await self.ensureSyncedIfNotStreaming()
@@ -772,18 +835,18 @@ public final class VaultStore {
         }
     }
 
-    public func confirmBulkPermanentDelete(_ items: [VaultItemIndex]) {
-        let hadActiveDialog = activeDialog != nil
+    public func confirmBulkPermanentDelete(_ items: [VaultItemIndex], deferReprompt: Bool = true) {
+        let shouldDefer = deferReprompt || activeDialog != nil
         activeDialog = nil
-        performBulkPermanentDelete(items, deferReprompt: hadActiveDialog)
+        performBulkPermanentDelete(items, deferReprompt: shouldDefer)
     }
 
-    public func confirmEmptyTrash() {
-        let hadActiveDialog = activeDialog != nil
+    public func confirmEmptyTrash(deferReprompt: Bool = true) {
+        let shouldDefer = deferReprompt || activeDialog != nil
         activeDialog = nil
         let trashed = allItems.filter(\.isTrashed)
         guard !trashed.isEmpty else { return }
-        performBulkPermanentDelete(trashed, deferReprompt: hadActiveDialog)
+        performBulkPermanentDelete(trashed, deferReprompt: shouldDefer)
     }
 
     private func performBulkPermanentDelete(_ items: [VaultItemIndex], deferReprompt: Bool) {

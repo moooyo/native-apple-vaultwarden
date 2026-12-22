@@ -8,6 +8,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     let isActive: Bool
     let onFolderDeleted: (@MainActor () -> Void)?
 
+    @State private var presenterID = UUID()
     @State private var ownsDialogPresentation = false
     @State private var ownsErrorPresentation = false
     @State private var ownsRepromptPresentation = false
@@ -19,15 +20,15 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     }
 
     private var canPresentDialog: Bool {
-        isActive || ownsDialogPresentation
+        ownsDialogPresentation && store.dialogPresentationOwnerID == presenterID
     }
 
     private var canPresentError: Bool {
-        store.activeDialog == nil && (isActive || ownsErrorPresentation)
+        store.activeDialog == nil && ownsErrorPresentation && store.errorPresentationOwnerID == presenterID
     }
 
     private var canPresentReprompt: Bool {
-        store.activeDialog == nil && (isActive || ownsRepromptPresentation)
+        store.activeDialog == nil && ownsRepromptPresentation && store.repromptPresentationOwnerID == presenterID
     }
 
     private var isDialogPresented: Binding<Bool> {
@@ -37,6 +38,9 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 guard canPresentDialog else { return }
                 if !presented {
                     ownsDialogPresentation = false
+                    if store.dialogPresentationOwnerID == presenterID {
+                        store.dialogPresentationOwnerID = nil
+                    }
                     store.activeDialog = nil
                     store.folderNameDraft = ""
                 }
@@ -51,6 +55,9 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 guard canPresentError else { return }
                 if !presented {
                     ownsErrorPresentation = false
+                    if store.errorPresentationOwnerID == presenterID {
+                        store.errorPresentationOwnerID = nil
+                    }
                     store.errorMessage = nil
                 }
             }
@@ -64,6 +71,9 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 guard canPresentReprompt else { return }
                 if newValue == nil {
                     ownsRepromptPresentation = false
+                    if store.repromptPresentationOwnerID == presenterID {
+                        store.repromptPresentationOwnerID = nil
+                    }
                     store.pendingReprompt = nil
                 } else {
                     store.pendingReprompt = newValue
@@ -75,20 +85,53 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     private func syncPresentationOwnership() {
         if store.activeDialog == nil {
             ownsDialogPresentation = false
-        } else if isActive {
+            if store.dialogPresentationOwnerID == presenterID {
+                store.dialogPresentationOwnerID = nil
+            }
+        } else if isActive && (store.dialogPresentationOwnerID == nil || store.dialogPresentationOwnerID == presenterID) {
+            store.dialogPresentationOwnerID = presenterID
             ownsDialogPresentation = true
+        } else if store.dialogPresentationOwnerID != presenterID {
+            ownsDialogPresentation = false
         }
 
         if store.errorMessage == nil {
             ownsErrorPresentation = false
-        } else if isActive && store.activeDialog == nil {
+            if store.errorPresentationOwnerID == presenterID {
+                store.errorPresentationOwnerID = nil
+            }
+        } else if isActive && store.activeDialog == nil && (store.errorPresentationOwnerID == nil || store.errorPresentationOwnerID == presenterID) {
+            store.errorPresentationOwnerID = presenterID
             ownsErrorPresentation = true
+        } else if store.errorPresentationOwnerID != presenterID {
+            ownsErrorPresentation = false
         }
 
         if store.pendingReprompt == nil {
             ownsRepromptPresentation = false
-        } else if isActive && store.activeDialog == nil {
+            if store.repromptPresentationOwnerID == presenterID {
+                store.repromptPresentationOwnerID = nil
+            }
+        } else if isActive && store.activeDialog == nil && (store.repromptPresentationOwnerID == nil || store.repromptPresentationOwnerID == presenterID) {
+            store.repromptPresentationOwnerID = presenterID
             ownsRepromptPresentation = true
+        } else if store.repromptPresentationOwnerID != presenterID {
+            ownsRepromptPresentation = false
+        }
+    }
+
+    private func releasePresentationOwnership() {
+        ownsDialogPresentation = false
+        if store.dialogPresentationOwnerID == presenterID {
+            store.dialogPresentationOwnerID = nil
+        }
+        ownsErrorPresentation = false
+        if store.errorPresentationOwnerID == presenterID {
+            store.errorPresentationOwnerID = nil
+        }
+        ownsRepromptPresentation = false
+        if store.repromptPresentationOwnerID == presenterID {
+            store.repromptPresentationOwnerID = nil
         }
     }
 
@@ -101,6 +144,9 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                     onVerify: { pw in try await store.confirmReprompt(password: pw) },
                     onCancel: {
                         ownsRepromptPresentation = false
+                        if store.repromptPresentationOwnerID == presenterID {
+                            store.repromptPresentationOwnerID = nil
+                        }
                         store.pendingReprompt = nil
                     }
                 )
@@ -128,10 +174,14 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 Text(verbatim: error)
             }
             .onAppear { syncPresentationOwnership() }
+            .onDisappear { releasePresentationOwnership() }
             .onChange(of: isActive) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.activeDialog?.id) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.errorMessage) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.pendingReprompt?.id) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.dialogPresentationOwnerID) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.errorPresentationOwnerID) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.repromptPresentationOwnerID) { _, _ in syncPresentationOwnership() }
     }
 
     @ViewBuilder

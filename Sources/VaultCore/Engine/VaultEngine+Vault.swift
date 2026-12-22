@@ -368,7 +368,7 @@ extension VaultEngine {
                 }
             }
 
-            if !succeeded.isEmpty {
+            if !succeeded.isEmpty, epoch == expectedEpoch, unlockedUserKey != nil {
                 let dbRev = try await database.upsertCiphers(succeeded)
                 if epoch == expectedEpoch, unlockedUserKey != nil {
                     lastLoadedDBRevision = dbRev
@@ -424,7 +424,7 @@ extension VaultEngine {
                 }
             }
 
-            if !deletedIDs.isEmpty {
+            if !deletedIDs.isEmpty, epoch == expectedEpoch, unlockedUserKey != nil {
                 let dbRev = try await database.deleteCiphers(ids: deletedIDs)
                 if epoch == expectedEpoch, unlockedUserKey != nil {
                     lastLoadedDBRevision = dbRev

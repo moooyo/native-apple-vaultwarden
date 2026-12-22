@@ -549,7 +549,7 @@ public enum SSHAgentResponse: Sendable, Equatable {
 /// Structured, validated summary extracted from an OpenSSH `SIGN_REQUEST` payload for approval prompts and cache scoping.
 public enum SSHSignSummary {
     public enum Kind: Sendable, Equatable {
-        case userauth(user: String, sessionID: Data, isHostBound: Bool)
+        case userauth(user: String, sessionID: Data, hostKeyBlob: Data?)
         case sshsig(namespace: String)
         case generic
     }
@@ -562,6 +562,13 @@ public enum SSHSignSummary {
         public var sessionID: Data? {
             if case .userauth(_, let sid, _) = kind {
                 return sid
+            }
+            return nil
+        }
+
+        public var hostKeyBlob: Data? {
+            if case .userauth(_, _, let hostKeyBlob) = kind {
+                return hostKeyBlob
             }
             return nil
         }
@@ -623,14 +630,18 @@ public enum SSHSignSummary {
            let embeddedKeyBlob = try? r.readLengthPrefixedData(maxLength: 16_384),
            !embeddedKeyBlob.isEmpty {
             let isHostBound = (method == "publickey-hostbound-v00@openssh.com")
+            let embeddedHostKeyBlob: Data?
             let hostKeyOK: Bool
             if isHostBound {
                 if let hostKey = try? r.readLengthPrefixedData(maxLength: 16_384), !hostKey.isEmpty {
+                    embeddedHostKeyBlob = hostKey
                     hostKeyOK = true
                 } else {
+                    embeddedHostKeyBlob = nil
                     hostKeyOK = false
                 }
             } else {
+                embeddedHostKeyBlob = nil
                 hostKeyOK = true
             }
             let keyMatches = expectedKeyBlob.map { embeddedKeyBlob == $0 } ?? true
@@ -640,7 +651,7 @@ public enum SSHSignSummary {
                     return Parsed(
                         label: "SSH login as \"\(displayUser)\"",
                         cacheKey: "userauth:\(user)",
-                        kind: .userauth(user: user, sessionID: sessionID, isHostBound: isHostBound)
+                        kind: .userauth(user: user, sessionID: sessionID, hostKeyBlob: embeddedHostKeyBlob)
                     )
                 }
             }

@@ -766,21 +766,42 @@ public actor SSHAgentServer: SSHAgentManaging {
 
         let summary = SSHSignSummary.parse(data, expectedKeyBlob: keyBlob)
 
-        // When session-bind@openssh.com has bound this connection, SIGN_REQUEST must be a valid
-        // RFC 4252 userauth request whose session_id matches the active bound hop's session_id.
-        // Forwarded connections can never sign non-userauth/arbitrary payloads or mismatched sessions.
-        if sessionBind.isBound {
-            guard case .userauth(_, let reqSessionID, _) = summary.kind,
-                  let activeSessionID = sessionBind.activeSessionID,
-                  reqSessionID == activeSessionID else {
-                return .failure
+        // Enforce OpenSSH session-bind@openssh.com policy based on the terminal hop:
+        // - Final auth-bound hop (`!last.isForwarding`, direct or multi-hop forwarded):
+        //   require RFC 4252 userauth matching `last.sessionID` (and `last`'s host key when hostbound).
+        // - Unbound forwarded hop (`last.isForwarding`, no subsequent `forwarding == 0` bind):
+        //   reject `.generic` payloads and reject any `.userauth` replaying an upstream bound hop's
+        //   `sessionID`, while allowing distinct downstream `.userauth` (e.g. OpenSSH < 8.9 / libssh2)
+        //   and `.sshsig` (e.g. remote `git commit -S`), with approval caching disabled.
+        var isUnboundForwardedHop = false
+        if let last = sessionBind.hops.last {
+            if !last.isForwarding {
+                guard case .userauth(_, let reqSessionID, let hostKeyBlob) = summary.kind,
+                      reqSessionID == last.sessionID else {
+                    return .failure
+                }
+                if let hostKeyBlob, !last.matchesHostKey(hostKeyBlob) {
+                    return .failure
+                }
+            } else {
+                isUnboundForwardedHop = true
+                switch summary.kind {
+                case .generic:
+                    return .failure
+                case .userauth(_, let reqSessionID, _):
+                    if sessionBind.hops.contains(where: { $0.sessionID == reqSessionID }) {
+                        return .failure
+                    }
+                case .sshsig:
+                    break
+                }
             }
         }
 
         // Check live SQLite cipher reprompt flag as source of truth and reuse it on the fast cached path.
         var liveCipher = try? await database.cipher(id: matched.cipherID)
         let requiresReprompt = (liveCipher?.reprompt ?? matched.reprompt) != 0
-        let canUseCache = !requiresReprompt && summary.isCacheable
+        let canUseCache = !requiresReprompt && summary.isCacheable && !isUnboundForwardedHop
 
         let approvalKey = ApprovalKey(
             cipherID: matched.cipherID,
@@ -794,20 +815,25 @@ public actor SSHAgentServer: SSHAgentManaging {
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
         var verifiedRepromptPassword: String?
-        var didRunInteractivePrompt = false
+        var pendingCachePolicy: SSHApprovalPolicyPreference?
+        var holdingPromptSlot = false
+        defer {
+            if holdingPromptSlot {
+                releasePromptSlot()
+            }
+        }
 
         let wasInitiallyLocked = !(await engine.isUnlocked)
         let initiallyCached = canUseCache && !wasInitiallyLocked && checkCachedApproval(for: approvalKey)
         if !initiallyCached {
             guard await acquirePromptSlot() else { return .failure }
-            defer { releasePromptSlot() }
+            holdingPromptSlot = true
 
             // Re-check after acquiring slot: an earlier concurrent request for the same key/peer/host
             // may have just unlocked the vault and populated the approval cache.
             let wasLocked = !(await engine.isUnlocked)
             let isCachedNow = canUseCache && !wasLocked && checkCachedApproval(for: approvalKey)
             if !isCachedNow {
-                didRunInteractivePrompt = true
                 let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
                 if let handler = approvalHandler, authorizeUnlockedOverride == nil {
                     let algorithmLabel = Self.shortAlgorithmLabel(for: keyBlob)
@@ -830,8 +856,8 @@ public actor SSHAgentServer: SSHAgentManaging {
                         ephemeralUserKey = unlockedKey
                     }
                     verifiedRepromptPassword = decision.repromptPassword
-                    if canUseCache, await engine.isUnlocked {
-                        recordCachedApproval(for: approvalKey, policy: decision.ttl)
+                    if canUseCache {
+                        pendingCachePolicy = decision.ttl
                     }
                 } else if requiresReprompt {
                     // Fail closed: reprompt-protected SSH keys require interactive Master Password verification.
@@ -842,8 +868,8 @@ public actor SSHAgentServer: SSHAgentManaging {
                     ephemeralUserKey = unwrapped
                 } else {
                     guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
-                    if canUseCache, await engine.isUnlocked {
-                        recordCachedApproval(for: approvalKey, policy: approvalPolicy)
+                    if canUseCache {
+                        pendingCachePolicy = approvalPolicy
                     }
                 }
             }
@@ -859,7 +885,9 @@ public actor SSHAgentServer: SSHAgentManaging {
             return .failure
         }
 
-        if didRunInteractivePrompt || liveCipher == nil {
+        // Always re-fetch liveCipher after waiting on acquirePromptSlot() so concurrent deletion,
+        // archiving, or reprompt escalation cannot be bypassed via TOCTOU.
+        if !initiallyCached || liveCipher == nil {
             liveCipher = try? await database.cipher(id: matched.cipherID)
         }
         guard let cipher = liveCipher,
@@ -867,13 +895,17 @@ public actor SSHAgentServer: SSHAgentManaging {
               cipher.type == .sshKey,
               cipher.deletedDate == nil,
               cipher.archivedDate == nil else {
+            approvals = approvals.filter { $0.key.cipherID != matched.cipherID }
             return .failure
         }
         if cipher.reprompt != 0 {
+            approvals = approvals.filter { $0.key.cipherID != matched.cipherID }
             guard let pw = verifiedRepromptPassword, !pw.isEmpty,
                   (try? await engine.verifyMasterPassword(pw)) == true else {
                 return .failure
             }
+        } else if let cachePolicy = pendingCachePolicy, canUseCache, await engine.isUnlocked {
+            recordCachedApproval(for: approvalKey, policy: cachePolicy)
         }
         guard let privBox = try? VaultCrypto.decryptSSHPrivateKey(cipher, using: signingKey) else {
             return .failure

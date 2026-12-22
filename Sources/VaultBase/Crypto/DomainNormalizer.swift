@@ -115,7 +115,7 @@ public enum DomainNormalizer {
         }
 
         guard !candidate.isEmpty, candidate.utf8.count <= 253 else { return nil }
-        guard !knownIP else { return nil }
+        guard !knownIP, !endsInANumber(candidate) else { return nil }
 
         let labels = candidate.split(separator: ".", omittingEmptySubsequences: false)
         guard !labels.isEmpty else { return nil }
@@ -237,6 +237,7 @@ public enum DomainNormalizer {
         if let canonicalIP = canonicalizeIPAddress(asciiHost) {
             return (canonicalIP, true)
         }
+        guard !endsInANumber(asciiHost) else { return nil }
         return (asciiHost, false)
     }
 
@@ -402,6 +403,33 @@ public enum DomainNormalizer {
             guard isAlpha || isDigit || isSafePunct else { return false }
         }
         return true
+    }
+
+    /// WHATWG URL §3.5 "ends in a number" check: rejects hosts whose last non-empty dot-separated
+    /// label is purely ASCII digits (`0-9`) or starts with `0x`/`0X` followed by ASCII hex digits,
+    /// preventing overflowed/invalid IPv4 literals from falling through to DNS hostnames or RP IDs.
+    private static func endsInANumber(_ host: String) -> Bool {
+        var parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.last?.isEmpty == true {
+            guard parts.count > 1 else { return false }
+            parts.removeLast()
+        }
+        guard let last = parts.last, !last.isEmpty else { return false }
+        let utf8 = last.utf8
+        if utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            return true
+        }
+        if utf8.count >= 2, utf8.first == 0x30 {
+            let second = utf8[utf8.index(after: utf8.startIndex)]
+            if second == 0x78 || second == 0x58 {
+                return utf8.dropFirst(2).allSatisfy { byte in
+                    (byte >= 0x30 && byte <= 0x39)
+                        || (byte >= 0x61 && byte <= 0x66)
+                        || (byte >= 0x41 && byte <= 0x46)
+                }
+            }
+        }
+        return false
     }
 
     static func isIPAddress(_ host: String) -> Bool {

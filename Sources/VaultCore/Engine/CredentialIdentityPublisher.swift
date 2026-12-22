@@ -206,9 +206,9 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         return result
     }
 
-    /// Publishes `.URL` identifiers (preserving scheme, port, and path) for `https://`, `.host`,
-    /// `.startsWith`, and `.exact` URIs, `.domain` identifiers for bare/HTTP `.domain` URIs,
-    /// and excludes `androidapp://` and other non-web schemes from publication.
+    /// Publishes `.URL` identifiers for `https://`, `.host`, `.startsWith`, and `.exact` URIs
+    /// (stripping path/query for `.domain`/`.host` and preserving path+query for `.startsWith`/`.exact`),
+    /// `.domain` identifiers for bare/HTTP `.domain` URIs, and excludes `androidapp://` and other non-web schemes.
     private static func extractPublishableServices(from uris: [IndexedURI]) -> [String] {
         var services: [String] = []
         var seen = Set<String>()
@@ -248,11 +248,16 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
                 if (rawScheme == "https" && comps.port == 443) || (rawScheme == "http" && comps.port == 80) {
                     comps.port = nil
                 }
-                if comps.percentEncodedPath == "/" {
+                switch matchType {
+                case .domain, .host:
                     comps.percentEncodedPath = ""
-                }
-                if matchType != .exact {
-                    comps.query = nil
+                    comps.percentEncodedQuery = nil
+                case .startsWith, .exact:
+                    if comps.percentEncodedPath == "/" {
+                        comps.percentEncodedPath = ""
+                    }
+                case .never, .regex:
+                    continue
                 }
                 if let urlString = comps.string, seen.insert(urlString).inserted {
                     services.append(urlString)

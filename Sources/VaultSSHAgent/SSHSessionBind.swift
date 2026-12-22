@@ -15,13 +15,30 @@ public struct SSHSessionBindState: Sendable, Equatable {
 
     public struct BoundHop: Sendable, Equatable {
         public let hostFingerprint: String
+        public let hostKeyBlob: Data
         public let sessionID: Data
         public let isForwarding: Bool
 
-        public init(hostFingerprint: String, sessionID: Data, isForwarding: Bool) {
+        public init(
+            hostFingerprint: String,
+            hostKeyBlob: Data = Data(),
+            sessionID: Data,
+            isForwarding: Bool
+        ) {
             self.hostFingerprint = hostFingerprint
+            self.hostKeyBlob = hostKeyBlob
             self.sessionID = sessionID
             self.isForwarding = isForwarding
+        }
+
+        /// Verifies that an embedded host key blob (from `publickey-hostbound-v00@openssh.com`)
+        /// matches this hop's cryptographically verified host public key (supporting plain keys and host certs).
+        public func matchesHostKey(_ candidateHostKeyBlob: Data) -> Bool {
+            guard !hostKeyBlob.isEmpty,
+                  let extracted = SSHSessionBindState.extractUnderlyingHostKey(from: candidateHostKeyBlob) else {
+                return false
+            }
+            return extracted.plainKeyBlob == hostKeyBlob
         }
     }
 
@@ -108,6 +125,7 @@ public struct SSHSessionBindState: Sendable, Equatable {
         let fingerprint = SSHPublicKey.sha256Fingerprint(for: extracted.plainKeyBlob)
         hops.append(BoundHop(
             hostFingerprint: fingerprint,
+            hostKeyBlob: extracted.plainKeyBlob,
             sessionID: sessionID,
             isForwarding: forwardingByte != 0
         ))
