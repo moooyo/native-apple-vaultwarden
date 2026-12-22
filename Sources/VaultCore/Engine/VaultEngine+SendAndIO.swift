@@ -60,8 +60,9 @@ extension VaultEngine {
                 throw VaultCoreError.invalidInput("Send name is required.")
             }
 
-            let rawFileName = (draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                ? draft.fileName!
+            let trimmedFileName = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawFileName = (trimmedFileName?.isEmpty == false)
+                ? trimmedFileName!
                 : fileURL.lastPathComponent
             var sanitized = draft
             sanitized.type = .file
@@ -79,7 +80,7 @@ extension VaultEngine {
             let symKey = try SendCrypto.deriveSymmetricKey(from: sendKey)
             defer { symKey.erase() }
 
-            let encryptedByteCount: Int = try await offloadSendBlocking {
+            let encryptedByteCount: Int = try await offloadBlocking {
                 let didStartScope = fileURL.startAccessingSecurityScopedResource()
                 defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
                 let input = try FileHandle(forReadingFrom: fileURL)
@@ -322,35 +323,13 @@ extension VaultEngine {
                 ?? account.lastRevisionDate
             let syncResp = try await client.sync(excludeDomains: false)
             try requireEpoch(expectedEpoch)
-            let personalCiphers = syncResp.ciphers.filter { $0.organizationId == nil }
-            let items = try await VaultCrypto.buildItemIndicesOffloaded(from: personalCiphers, using: userKey)
-            try requireEpoch(expectedEpoch)
-
-            let now = Date()
-            let syncResult = try await database.saveVaultSync(
-                ciphers: personalCiphers,
-                folders: syncResp.folders,
-                sends: syncResp.sends,
-                equivalentDomains: Self.extractEquivalentDomains(from: syncResp.domains),
-                lastSyncDate: now,
-                lastRevisionDate: postImportRevision,
-                accountName: syncResp.profile.name,
-                securityStamp: syncResp.profile.securityStamp
+            _ = try await commitFullSyncResponse(
+                syncResp,
+                revision: postImportRevision,
+                account: account,
+                userKey: userKey,
+                expectedEpoch: expectedEpoch
             )
-            try requireEpoch(expectedEpoch)
-
-            applyProjections(
-                items: items,
-                folders: syncResp.folders,
-                sends: syncResp.sends,
-                serverBaseURL: account.serverURL,
-                userKey: userKey
-            )
-            lastLoadedDBRevision = syncResult.mutationRevision
-            if let updatedAccount = syncResult.account { unlockedAccount = updatedAccount }
-            emit(.vaultChanged)
-            await publishCredentialIdentities()
-            await sshAgentManager.refreshPublicIdentities()
 
             return ImportOutcome(importedCount: preparedImport.importedCount, createdFolderCount: preparedImport.createdFolderCount)
         }
@@ -377,9 +356,9 @@ extension VaultEngine {
         let exportable = rawCiphers.filter { $0.organizationId == nil && $0.deletedDate == nil }
         let folders = cachedFolders
         let keyCopy = userKey.isolatedCopy()
-        let data: Data = try await offloadSendBlocking {
+        let data: Data = try await offloadBlocking {
             defer { keyCopy.erase() }
-            let decrypted: [PlaintextCipher] = exportable.compactMap { try? VaultCrypto.decryptCipher($0, using: keyCopy) }
+            let decrypted: [PlaintextCipher] = try exportable.map { try VaultCrypto.decryptCipher($0, using: keyCopy) }
             switch format {
             case .json:
                 return try VaultExporter.exportPlaintextJSON(folders: folders, items: decrypted)
@@ -396,6 +375,8 @@ extension VaultEngine {
         try requireEpoch(expectedEpoch)
 
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyyMMdd"
         let stamp = formatter.string(from: Date())
         let suffix = format == .encryptedJSON ? "encrypted-\(stamp).json" : "\(stamp).\(format.fileExtension)"
@@ -411,30 +392,25 @@ extension VaultEngine {
         }
     }
 
-    private func offloadSendBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do { continuation.resume(returning: try work()) }
-                catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-
     // MARK: - Minimal Pure-Swift ZIP Reader for 1Password `.1pux` (`export.data`)
 
-    private static func looksLikeZipArchive(_ data: Data) -> Bool {
-        data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
+    private static let maximum1PUXExportBytes = 100 * 1024 * 1024
+
+    package nonisolated static func looksLikeZipArchive(_ data: Data) -> Bool {
+        let s = data.startIndex
+        return data.count >= 4 && data[s] == 0x50 && data[s + 1] == 0x4B && data[s + 2] == 0x03 && data[s + 3] == 0x04
     }
 
-    private static func extractOnePasswordExportData(fromZip data: Data) throws -> Data {
+    package nonisolated static func extractOnePasswordExportData(fromZip data: Data) throws -> Data {
+        let base = data.startIndex
         func readUInt16(_ offset: Int) -> UInt16 {
-            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+            UInt16(data[base + offset]) | (UInt16(data[base + offset + 1]) << 8)
         }
         func readUInt32(_ offset: Int) -> UInt32 {
-            UInt32(data[offset])
-                | (UInt32(data[offset + 1]) << 8)
-                | (UInt32(data[offset + 2]) << 16)
-                | (UInt32(data[offset + 3]) << 24)
+            UInt32(data[base + offset])
+                | (UInt32(data[base + offset + 1]) << 8)
+                | (UInt32(data[base + offset + 2]) << 16)
+                | (UInt32(data[base + offset + 3]) << 24)
         }
 
         // Locate End of Central Directory (EOCD) signature 0x06054b50 from the tail.
@@ -465,7 +441,7 @@ extension VaultEngine {
             let localOffset = Int(readUInt32(cdOffset + 42))
             let nameStart = cdOffset + 46
             guard nameStart + nameLen <= data.count else { break }
-            let fileName = String(data: data[nameStart..<(nameStart + nameLen)], encoding: .utf8) ?? ""
+            let fileName = String(data: data[(base + nameStart)..<(base + nameStart + nameLen)], encoding: .utf8) ?? ""
             cdOffset = nameStart + nameLen + extraLen + commentLen
 
             guard fileName == "export.data" || fileName.hasSuffix("/export.data") else { continue }
@@ -478,38 +454,79 @@ extension VaultEngine {
             guard payloadStart + compSize <= data.count else {
                 throw VaultImportError.invalidFormat("Truncated 1PUX archive.")
             }
-            let compressed = data[payloadStart..<(payloadStart + compSize)]
+            let compressed = data[(base + payloadStart)..<(base + payloadStart + compSize)]
             if method == 0 {
-                return Data(compressed)
-            } else if method == 8 {
-                let dstCapacity = max(uncompSize, compSize * 4, 64 * 1024)
-                guard dstCapacity <= 100 * 1024 * 1024 else {
+                guard compressed.count <= Self.maximum1PUXExportBytes else {
                     throw VaultImportError.invalidFormat("1PUX export.data exceeds maximum supported size.")
                 }
-                var output = Data(count: dstCapacity)
-                let decodedSize: Int = compressed.withUnsafeBytes { src in
-                    output.withUnsafeMutableBytes { dst in
-                        guard let srcBase = src.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                              let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                            return 0
-                        }
-                        return compression_decode_buffer(
-                            dstBase, dstCapacity,
-                            srcBase, compSize,
-                            nil,
-                            COMPRESSION_ZLIB
-                        )
-                    }
+                return Data(compressed)
+            } else if method == 8 {
+                if uncompSize > Self.maximum1PUXExportBytes {
+                    throw VaultImportError.invalidFormat("1PUX export.data exceeds maximum supported size.")
                 }
-                guard decodedSize > 0 else {
-                    throw VaultImportError.invalidFormat("Unable to decompress 1PUX export.data.")
-                }
-                output.count = decodedSize
-                return output
+                return try inflateRawDeflate(compressed, expectedSize: uncompSize > 0 ? uncompSize : nil)
             } else {
                 throw VaultImportError.invalidFormat("Unsupported 1PUX compression method (\(method)).")
             }
         }
         throw VaultImportError.invalidFormat("Missing export.data inside 1PUX archive.")
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int?) throws -> Data {
+        var stream = compression_stream(
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+            dst_size: 0,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw VaultImportError.invalidFormat("Unable to initialize 1PUX decompressor.")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 64 * 1024
+        var scratch = [UInt8](repeating: 0, count: chunkSize)
+        var output = Data()
+        if let expectedSize, expectedSize > 0 {
+            output.reserveCapacity(min(expectedSize, 4 * 1024 * 1024))
+        }
+
+        return try compressed.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw VaultImportError.invalidFormat("Empty 1PUX payload.")
+            }
+            stream.src_ptr = srcBase
+            stream.src_size = srcRaw.count
+
+            while true {
+                let status: compression_status = scratch.withUnsafeMutableBufferPointer { dstBuf in
+                    stream.dst_ptr = dstBuf.baseAddress!
+                    stream.dst_size = chunkSize
+                    let result = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = chunkSize - stream.dst_size
+                    if produced > 0 {
+                        output.append(dstBuf.baseAddress!, count: produced)
+                    }
+                    return result
+                }
+
+                if output.count > Self.maximum1PUXExportBytes {
+                    throw VaultImportError.invalidFormat("1PUX export.data exceeds maximum supported size.")
+                }
+
+                switch status {
+                case COMPRESSION_STATUS_OK:
+                    continue
+                case COMPRESSION_STATUS_END:
+                    guard !output.isEmpty else {
+                        throw VaultImportError.invalidFormat("Unable to decompress 1PUX export.data.")
+                    }
+                    return output
+                default:
+                    throw VaultImportError.invalidFormat("Unable to decompress 1PUX export.data.")
+                }
+            }
+        }
     }
 }

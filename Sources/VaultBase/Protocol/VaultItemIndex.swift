@@ -108,7 +108,7 @@ public struct VaultItemIndex: Identifiable, Sendable, Equatable, Hashable {
     public let passkeys: [IndexedPasskey]
     public let hasAttachments: Bool
     public let searchTerms: [String]
-    public let revisionDate: Date
+    public var revisionDate: Date
     public let creationDate: Date?
     public let deletedDate: Date?
     public let archivedDate: Date?

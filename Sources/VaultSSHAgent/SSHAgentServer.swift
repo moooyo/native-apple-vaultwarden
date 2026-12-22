@@ -30,6 +30,8 @@ public actor SSHAgentServer: SSHAgentManaging {
     private struct ApprovalKey: Hashable, Sendable {
         let cipherID: String
         let hostScope: String
+        let peerIdentity: String
+        let operationScope: String
     }
 
     private enum ApprovalExpiration: Sendable {
@@ -64,6 +66,7 @@ public actor SSHAgentServer: SSHAgentManaging {
     private var connections: [Int32: Task<Void, Never>] = [:]
     private var approvals: [ApprovalKey: ApprovalExpiration] = [:]
     private var promptInFlight = false
+    private var promptWaiters: [CheckedContinuation<Void, Never>] = []
     private var didIndexEmptyVault = false
     /// In-memory cache of non-secret SSH public identities (private keys are NEVER cached).
     private var cachedPublicIdentities: [CachedPublicIdentity]?
@@ -86,6 +89,28 @@ public actor SSHAgentServer: SSHAgentManaging {
         self.approvalPolicy = approvalPolicy
         self.authorizeUnlockedOverride = authorizeUnlockedOverride
         self.approvalHandler = approvalHandler
+    }
+
+    isolated deinit {
+        acceptSource?.cancel()
+        acceptSource = nil
+        compatAcceptSource?.cancel()
+        compatAcceptSource = nil
+        for (fd, task) in connections {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            task.cancel()
+        }
+        connections.removeAll()
+        for waiter in promptWaiters {
+            waiter.resume()
+        }
+        promptWaiters.removeAll()
+        if didBindSocket {
+            _ = Darwin.unlink(configuration.socketPath)
+        }
+        if didBindCompatSocket, let compatPath = configuration.bitwardenCompatSocketPath {
+            _ = Darwin.unlink(compatPath)
+        }
     }
 
     public func setApprovalHandler(_ handler: SSHApprovalHandler?) {
@@ -321,7 +346,8 @@ public actor SSHAgentServer: SSHAgentManaging {
                 cipherID: cipher.id,
                 itemName: pair.name,
                 publicKeyBlobBase64: parsed.wireBlob.base64EncodedString(),
-                revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate)
+                revisionDate: BitwardenJSON.formatISO8601Date(cipher.revisionDate),
+                reprompt: cipher.reprompt
             ))
         }
         indexed.sort { $0.itemName.localizedCaseInsensitiveCompare($1.itemName) == .orderedAscending }
@@ -518,7 +544,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         var continuation: CheckedContinuation<Bool, Never>?
         var outcome: Bool?
         var cancelSource: (@Sendable () -> Void)?
-        var timer: DispatchWorkItem?
+        var timer: (any DispatchSourceTimer)?
     }
 
     private nonisolated func waitForSocketEvent(
@@ -530,7 +556,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         let state = Mutex<SocketWaitBox>(SocketWaitBox())
 
         let triggerCancel: @Sendable (Bool) -> Void = { ready in
-            let (cancelFn, timer) = state.withLock { box -> ((@Sendable () -> Void)?, DispatchWorkItem?) in
+            let (cancelFn, timer) = state.withLock { box -> ((@Sendable () -> Void)?, (any DispatchSourceTimer)?) in
                 guard box.outcome == nil else { return (nil, nil) }
                 box.outcome = ready
                 let fn = box.cancelSource
@@ -565,7 +591,10 @@ public actor SSHAgentServer: SSHAgentManaging {
                     return
                 }
 
-                let timer = DispatchWorkItem { triggerCancel(false) }
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + max(0.01, timeoutSeconds))
+                timer.setEventHandler { triggerCancel(false) }
+
                 let cancelFn: @Sendable () -> Void
                 let resumeSource: () -> Void
 
@@ -594,11 +623,13 @@ public actor SSHAgentServer: SSHAgentManaging {
                     return false
                 }
 
-                resumeSource()
                 if shouldCancelImmediately {
+                    timer.cancel()
+                    resumeSource()
                     cancelFn()
                 } else {
-                    queue.asyncAfter(deadline: .now() + max(0.01, timeoutSeconds), execute: timer)
+                    timer.resume()
+                    resumeSource()
                 }
             }
         } onCancel: {
@@ -631,6 +662,26 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
     }
 
+    private func acquirePromptSlot() async -> Bool {
+        while promptInFlight {
+            if Task.isCancelled { return false }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                promptWaiters.append(continuation)
+            }
+        }
+        if Task.isCancelled { return false }
+        promptInFlight = true
+        return true
+    }
+
+    private func releasePromptSlot() {
+        promptInFlight = false
+        if !promptWaiters.isEmpty {
+            let next = promptWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
     private func handleSignRequest(
         keyBlob: Data,
         data: Data,
@@ -638,58 +689,78 @@ public actor SSHAgentServer: SSHAgentManaging {
         sessionBind: SSHSessionBindState
     ) async -> SSHAgentResponse {
         guard let engine else { return .failure }
-        let wasLocked = !(await engine.isUnlocked)
         _ = await loadCachedIdentities()
 
         guard let matched = cachedIdentityByBlob[keyBlob] else {
             return .failure
         }
 
+        // Check live SQLite cipher reprompt flag as source of truth (never rely solely on cached index).
+        let liveCipherReprompt = (try? await database.cipher(id: matched.cipherID))?.reprompt ?? matched.reprompt
+        let requiresReprompt = liveCipherReprompt != 0
+
         let summary = SSHSignSummary.describe(data)
-        let approvalKey = ApprovalKey(cipherID: matched.cipherID, hostScope: sessionBind.authorizationScopeKey)
+        let approvalKey = ApprovalKey(
+            cipherID: matched.cipherID,
+            hostScope: sessionBind.authorizationScopeKey,
+            peerIdentity: peer.peerIdentityKey,
+            operationScope: summary.cacheKey
+        )
         let fingerprint = SSHPublicKey.sha256Fingerprint(for: keyBlob)
         let operationLabel = sessionBind.isForwarding ? "\(summary.label) (Forwarded)" : summary.label
 
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
+        var verifiedRepromptPassword: String?
 
-        let isCachedApproved = !wasLocked && checkCachedApproval(for: approvalKey)
-        if !isCachedApproved {
-            guard !promptInFlight else { return .failure }
-            promptInFlight = true
-            defer { promptInFlight = false }
+        let wasInitiallyLocked = !(await engine.isUnlocked)
+        let initiallyCached = !requiresReprompt && !wasInitiallyLocked && checkCachedApproval(for: approvalKey)
+        if !initiallyCached {
+            guard await acquirePromptSlot() else { return .failure }
+            defer { releasePromptSlot() }
 
-            let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
-            if let handler = approvalHandler, authorizeUnlockedOverride == nil {
-                let algorithmLabel = Self.shortAlgorithmLabel(for: keyBlob)
-                let request = SSHApprovalRequest(
-                    peer: peer,
-                    keyName: matched.itemName,
-                    keyAlgorithm: algorithmLabel,
-                    fingerprint: fingerprint,
-                    operationSummary: operationLabel,
-                    isVaultLocked: wasLocked,
-                    defaultPolicy: approvalPolicy
-                )
-                let decision = await authorizeWithPanelTimeout(handler: handler, request: request)
-                guard decision.approved else {
-                    decision.unlockedUserKey?.erase()
+            // Re-check after acquiring slot: an earlier concurrent request for the same key/peer/host
+            // may have just unlocked the vault and populated the approval cache.
+            let wasLocked = !(await engine.isUnlocked)
+            let isCachedNow = !requiresReprompt && !wasLocked && checkCachedApproval(for: approvalKey)
+            if !isCachedNow {
+                let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
+                if let handler = approvalHandler, authorizeUnlockedOverride == nil {
+                    let algorithmLabel = Self.shortAlgorithmLabel(for: keyBlob)
+                    let request = SSHApprovalRequest(
+                        peer: peer,
+                        keyName: matched.itemName,
+                        keyAlgorithm: algorithmLabel,
+                        fingerprint: fingerprint,
+                        operationSummary: operationLabel,
+                        isVaultLocked: wasLocked,
+                        requiresReprompt: requiresReprompt,
+                        defaultPolicy: requiresReprompt ? .askEveryTime : approvalPolicy
+                    )
+                    let decision = await authorizeWithPanelTimeout(handler: handler, request: request)
+                    guard decision.approved else {
+                        decision.unlockedUserKey?.erase()
+                        return .failure
+                    }
+                    if let unlockedKey = decision.unlockedUserKey {
+                        ephemeralUserKey = unlockedKey
+                    }
+                    verifiedRepromptPassword = decision.repromptPassword
+                    if !requiresReprompt, await engine.isUnlocked {
+                        recordCachedApproval(for: approvalKey, policy: decision.ttl)
+                    }
+                } else if requiresReprompt {
+                    // Fail closed: reprompt-protected SSH keys require interactive Master Password verification.
                     return .failure
-                }
-                if let unlockedKey = decision.unlockedUserKey {
-                    ephemeralUserKey = unlockedKey
-                }
-                if await engine.isUnlocked {
-                    recordCachedApproval(for: approvalKey, policy: decision.ttl)
-                }
-            } else if wasLocked {
-                guard await engine.isBiometricUnlockAvailable() else { return .failure }
-                guard let unwrapped = await authorizeLockedWithTimeout(engine: engine, reason: reason) else { return .failure }
-                ephemeralUserKey = unwrapped
-            } else {
-                guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
-                if await engine.isUnlocked {
-                    recordCachedApproval(for: approvalKey, policy: approvalPolicy)
+                } else if wasLocked {
+                    guard await engine.isBiometricUnlockAvailable() else { return .failure }
+                    guard let unwrapped = await authorizeLockedWithTimeout(engine: engine, reason: reason) else { return .failure }
+                    ephemeralUserKey = unwrapped
+                } else {
+                    guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
+                    if await engine.isUnlocked {
+                        recordCachedApproval(for: approvalKey, policy: approvalPolicy)
+                    }
                 }
             }
         }
@@ -708,8 +779,16 @@ public actor SSHAgentServer: SSHAgentManaging {
               cipher.organizationId == nil,
               cipher.type == .sshKey,
               cipher.deletedDate == nil,
-              cipher.archivedDate == nil,
-              let privBox = try? VaultCrypto.decryptSSHPrivateKey(cipher, using: signingKey) else {
+              cipher.archivedDate == nil else {
+            return .failure
+        }
+        if cipher.reprompt != 0 {
+            guard let pw = verifiedRepromptPassword, !pw.isEmpty,
+                  (try? await engine.verifyMasterPassword(pw)) == true else {
+                return .failure
+            }
+        }
+        guard let privBox = try? VaultCrypto.decryptSSHPrivateKey(cipher, using: signingKey) else {
             return .failure
         }
         defer { privBox.erase() }

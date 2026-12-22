@@ -418,16 +418,39 @@ public struct LoginScreen: View {
                 .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
                 .padding(.top, 24)
             } else {
-                SplitOTPCodeField(
-                    code: $viewModel.twoFactorCode,
-                    boxWidth: 46,
-                    boxHeight: 56,
-                    cornerRadius: 12,
-                    focusedField: $focusedField,
-                    fieldValue: .twoFactorCode,
-                    onSubmit: { if viewModel.canSubmit { submit() } }
-                )
-                .padding(.top, 22)
+                if activeProvider == .authenticator || activeProvider == .email {
+                    SplitOTPCodeField(
+                        code: $viewModel.twoFactorCode,
+                        boxWidth: 46,
+                        boxHeight: 56,
+                        cornerRadius: 12,
+                        focusedField: $focusedField,
+                        fieldValue: .twoFactorCode,
+                        onSubmit: { if viewModel.canSubmit { submit() } }
+                    )
+                    .padding(.top, 22)
+                } else {
+                    TextField(text: $viewModel.twoFactorCode) {
+                        Text("Verification Code", bundle: .module)
+                    }
+                    .textFieldStyle(.plain)
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+                    .disablePasswordAutoFill()
+                    .privacySensitive()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .focused($focusedField, equals: .twoFactorCode)
+                    .onSubmit { if viewModel.canSubmit { submit() } }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+                    .background(VaultTokens.Colors.cardBackground, in: groupShape)
+                    .overlay {
+                        groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
+                    }
+                    .padding(.top, 22)
+                }
 
                 Toggle(isOn: $viewModel.rememberTwoFactor) {
                     Text(deviceRememberLabel, bundle: .module)
@@ -801,15 +824,40 @@ public struct LoginScreen: View {
             }
 
             if !viewModel.isWebAuthnTwoFactorActive {
-                SplitOTPCodeField(
-                    code: $viewModel.twoFactorCode,
-                    boxWidth: 44,
-                    boxHeight: 52,
-                    cornerRadius: 10,
-                    focusedField: $focusedField,
-                    fieldValue: .twoFactorCode,
-                    onSubmit: { if viewModel.canSubmit { submit() } }
-                )
+                if activeProvider == .authenticator || activeProvider == .email {
+                    SplitOTPCodeField(
+                        code: $viewModel.twoFactorCode,
+                        boxWidth: 44,
+                        boxHeight: 52,
+                        cornerRadius: 10,
+                        focusedField: $focusedField,
+                        fieldValue: .twoFactorCode,
+                        onSubmit: { if viewModel.canSubmit { submit() } }
+                    )
+                } else {
+                    TextField("", text: $viewModel.twoFactorCode)
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .macPlaceholder(when: viewModel.twoFactorCode.isEmpty) {
+                            Text("Verification Code", bundle: .module)
+                        }
+                        .autocorrectionDisabled()
+                        .disablePasswordAutoFill()
+                        .privacySensitive()
+                        .focused($focusedField, equals: .twoFactorCode)
+                        .onSubmit { if viewModel.canSubmit { submit() } }
+                        .padding(.horizontal, 12)
+                        .frame(width: 314, height: 38)
+                        .background(
+                            VaultTokens.Colors.cardBackground,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
+                        )
+                }
 
                 // 3-column symmetric layout (`1fr auto 1fr`) so checkbox stays centered regardless of Resend visibility
                 HStack(spacing: 12) {

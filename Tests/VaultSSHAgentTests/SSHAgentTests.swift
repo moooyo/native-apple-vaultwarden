@@ -621,26 +621,30 @@ struct SSHAgentTests {
         #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 1)
 
-        // Subsequent userauth as "root" and SSHSIG git commit signing both hit the cached approval without re-prompting.
+        // Repeated identical userauth as "git" hits the .untilVaultLocks cache without re-prompting.
+        #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 1)
+
+        // Switching to a different SSH user ("root") or operation type (SSHSIG git commit) MUST prompt separately.
         var userauthRoot = SSHWireWriter()
         userauthRoot.writeLengthPrefixed(Data(repeating: 0x22, count: 32))
         userauthRoot.writeByte(50)
         userauthRoot.writeString("root")
         #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthRoot.data)).first == SSHAgentMessageType.signResponse)
-        #expect(promptCounter.current == 1)
+        #expect(promptCounter.current == 2)
 
         var sshsigBody = SSHWireWriter()
         sshsigBody.writeString("git")
         var sshsigPayload = Data("SSHSIG".utf8)
         sshsigPayload.append(sshsigBody.data)
         #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: sshsigPayload)).first == SSHAgentMessageType.signResponse)
-        #expect(promptCounter.current == 1)
+        #expect(promptCounter.current == 3)
 
-        // Locking and unlocking clears the .untilVaultLocks cache and prompts again.
+        // Locking and unlocking clears the .untilVaultLocks cache and prompts again for "git".
         await engine.lock()
         _ = try await engine.unlockWithPassword(password)
         #expect(try Self.sendFrame(fd: fd, payload: makeSignFrame(payload: userauthGit.data)).first == SSHAgentMessageType.signResponse)
-        #expect(promptCounter.current == 2)
+        #expect(promptCounter.current == 4)
 
         // Timed approval options map to expected cache durations.
         #expect(SSHApprovalPolicyPreference.askEveryTime.cacheDurationSeconds == nil)
@@ -649,6 +653,102 @@ struct SSHAgentTests {
         #expect(SSHApprovalPolicyPreference.cache1Hour.cacheDurationSeconds == 60 * 60)
         #expect(SSHApprovalPolicyPreference.cache6Hours.cacheDurationSeconds == 6 * 60 * 60)
         #expect(SSHApprovalPolicyPreference.untilVaultLocks.cacheDurationSeconds == nil)
+    }
+
+    @Test("SSHAgentServer enforces Master Password Reprompt and disables caching on reprompt SSH keys")
+    func repromptSSHKeyRequiresMasterPasswordEveryTime() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ov-ssh-rep-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+        let password = "MasterPassword123!"
+        let email = "reprompt@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-ssh-rep",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "reprompt-key")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "Reprompt Key",
+            reprompt: 1
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        _ = try await db.upsertCipher(CipherResponse(
+            id: "ssh-rep-1",
+            type: .sshKey,
+            name: encReq.name,
+            reprompt: 1,
+            sshKey: encReq.sshKey,
+            key: encReq.key,
+            revisionDate: Date()
+        ))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+            var value: Int { lock.withLock { n } }
+        }
+        let counter = Counter()
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath),
+            database: db,
+            engine: engine,
+            approvalPolicy: .untilVaultLocks,
+            approvalHandler: { request in
+                #expect(request.requiresReprompt == true)
+                let call = counter.next()
+                // Call 1: approves WITHOUT master password (must fail closed)
+                if call == 1 {
+                    return SSHApprovalDecision(approved: true, ttl: .untilVaultLocks, repromptPassword: nil)
+                }
+                // Call 2 & 3: supplies verified master password (must succeed, never cached)
+                return SSHApprovalDecision(approved: true, ttl: .untilVaultLocks, repromptPassword: password)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        let fd = Self.connectUnixSocket(at: sockPath)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+
+        var signW = SSHWireWriter()
+        signW.writeByte(SSHAgentMessageType.signRequest)
+        signW.writeLengthPrefixed(pubBlob)
+        signW.writeLengthPrefixed(Data("reprompt-payload".utf8))
+        signW.writeUInt32(0)
+
+        // 1. Missing reprompt password -> rejected
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.failure)
+        // 2. Valid reprompt password -> signed
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        // 3. Second sign still prompts (no caching for reprompt SSH keys)
+        #expect(try Self.sendFrame(fd: fd, payload: signW.data).first == SSHAgentMessageType.signResponse)
+        #expect(counter.value == 3)
     }
 
     @Test("Approval panel timeout cancels handler and frees promptInFlight for subsequent requests")

@@ -913,7 +913,7 @@ public struct SendScreen: View {
     }
 
     private func copySendLink(_ send: SendSummary) {
-        VaultClipboard.shared.copyPlaintext(send.shareURL)
+        VaultClipboard.shared.copySecret(send.shareURL, lifetime: store.clipboardLifetime)
         copyTrigger &+= 1
         copiedSendID = send.id
         copyTask?.cancel()
@@ -966,6 +966,7 @@ public struct SendEditSheet: View {
         self._text = State(initialValue: existing?.text ?? "")
         self._textHidden = State(initialValue: existing?.textHidden ?? true)
         self._fileName = State(initialValue: existing?.fileName ?? "")
+        self._deletionPresetDays = State(initialValue: existing == nil ? 7 : -1)
         self._customDeletionDate = State(initialValue: existing?.deletionDate ?? Date().addingTimeInterval(7 * 86_400))
         self._hasExpiration = State(initialValue: existing?.expirationDate != nil)
         self._expirationDate = State(initialValue: existing?.expirationDate ?? Date().addingTimeInterval(86_400))

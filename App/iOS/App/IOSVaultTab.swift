@@ -368,6 +368,18 @@ struct IOSVaultTab: View {
                 }
             }
         }
+        .onAppear {
+            if let targetID = store.selectedCipherID, path.last != .item(targetID) {
+                path.append(.item(targetID))
+                store.selectedCipherID = nil
+            }
+        }
+        .onChange(of: store.selectedCipherID) { _, newID in
+            if let newID, path.last != .item(newID) {
+                path.append(.item(newID))
+                store.selectedCipherID = nil
+            }
+        }
     }
 
     // Use Buttons (not NavigationLinks) inside List so UIKit does not inject disclosure chevrons (`>`).
@@ -437,42 +449,59 @@ struct IOSVaultTab: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(Text("Search", bundle: .vaultUI))
 
-                            HStack(spacing: 2) {
-                                Menu {
-                                    Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
-                                        get: { store.sortOrder },
-                                        set: { store.sortOrder = $0 }
-                                    )) {
-                                        ForEach(VaultSortOrder.allCases) { order in
-                                            Text(order.titleKey, bundle: .vaultUI).tag(order)
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: "arrow.up.arrow.down")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .frame(width: 38, height: 40)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
-
-                                Button {
+                            if scopedQuery?.scope == .trashed {
+                                Button(role: .destructive) {
                                     onActivity()
-                                    onPresentEdit(.create(type: defaultNewItemType, folderID: currentFolderIDForNewItem))
+                                    store.activeDialog = .emptyTrash(count: store.trashedCount)
                                 } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 16, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .frame(width: 38, height: 40)
-                                        .contentShape(Rectangle())
+                                    Text("Empty", bundle: .vaultUI)
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 40)
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(Text("New Item", bundle: .vaultUI))
-                                .accessibilityIdentifier("new-item-menu-button")
+                                .foregroundStyle(items.isEmpty ? Color.secondary : Color.red)
+                                .disabled(items.isEmpty)
+                                .glassEffect(.regular.interactive(), in: Capsule())
+                                .accessibilityLabel(Text("Empty Trash", bundle: .vaultUI))
+                            } else if scopedQuery?.scope != .archived {
+                                HStack(spacing: 2) {
+                                    Menu {
+                                        Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
+                                            get: { store.sortOrder },
+                                            set: { store.sortOrder = $0 }
+                                        )) {
+                                            ForEach(VaultSortOrder.allCases) { order in
+                                                Text(order.titleKey, bundle: .vaultUI).tag(order)
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrow.up.arrow.down")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 38, height: 40)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
+
+                                    Button {
+                                        onActivity()
+                                        onPresentEdit(.create(type: defaultNewItemType, folderID: currentFolderIDForNewItem))
+                                    } label: {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 38, height: 40)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(Text("New Item", bundle: .vaultUI))
+                                    .accessibilityIdentifier("new-item-menu-button")
+                                }
+                                .padding(.horizontal, 4)
+                                .glassEffect(.regular.interactive(), in: Capsule())
                             }
-                            .padding(.horizontal, 4)
-                            .glassEffect(.regular.interactive(), in: Capsule())
                         }
                         .padding(.horizontal, 18)
                         .padding(.top, 16)

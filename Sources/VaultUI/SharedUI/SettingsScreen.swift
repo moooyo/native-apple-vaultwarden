@@ -945,17 +945,6 @@ public struct SettingsScreen: View {
         return Text("Not synced yet", bundle: .module)
     }
 
-    private var syncStatusSummary: String {
-        if store.isSyncing {
-            return String(localized: "Syncing…", bundle: .module)
-        }
-        if let date = store.syncStatus.lastSyncDate {
-            let rel = date.formatted(.relative(presentation: .named))
-            return String(localized: "Synced · \(rel)", bundle: .module)
-        }
-        return String(localized: "Not synced yet", bundle: .module)
-    }
-
     private func hostDisplay(from rawURL: String) -> String {
         let candidate = rawURL.contains("://") ? rawURL : "https://\(rawURL)"
         if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {

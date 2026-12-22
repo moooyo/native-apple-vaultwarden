@@ -162,6 +162,7 @@ public struct SSHApprovalRequest: Sendable, Equatable {
     public let fingerprint: String
     public let operationSummary: String
     public let isVaultLocked: Bool
+    public let requiresReprompt: Bool
     public let defaultPolicy: SSHApprovalPolicyPreference
 
     public init(
@@ -171,6 +172,7 @@ public struct SSHApprovalRequest: Sendable, Equatable {
         fingerprint: String,
         operationSummary: String,
         isVaultLocked: Bool,
+        requiresReprompt: Bool = false,
         defaultPolicy: SSHApprovalPolicyPreference
     ) {
         self.peer = peer
@@ -179,24 +181,29 @@ public struct SSHApprovalRequest: Sendable, Equatable {
         self.fingerprint = fingerprint
         self.operationSummary = operationSummary
         self.isVaultLocked = isVaultLocked
+        self.requiresReprompt = requiresReprompt
         self.defaultPolicy = defaultPolicy
     }
 }
 
-/// Decision returned by the SSH approval panel, including optional per-request TTL and unlocked key.
+/// Decision returned by the SSH approval panel, including optional per-request TTL, unlocked key,
+/// and verified master password for reprompt-protected SSH keys.
 public struct SSHApprovalDecision: Sendable {
     public let approved: Bool
     public let ttl: SSHApprovalPolicyPreference
     public let unlockedUserKey: SymmetricCryptoKey?
+    public let repromptPassword: String?
 
     public init(
         approved: Bool,
         ttl: SSHApprovalPolicyPreference = .askEveryTime,
-        unlockedUserKey: SymmetricCryptoKey? = nil
+        unlockedUserKey: SymmetricCryptoKey? = nil,
+        repromptPassword: String? = nil
     ) {
         self.approved = approved
         self.ttl = ttl
         self.unlockedUserKey = unlockedUserKey
+        self.repromptPassword = repromptPassword
     }
 }
 

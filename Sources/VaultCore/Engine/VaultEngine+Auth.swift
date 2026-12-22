@@ -140,6 +140,7 @@ extension VaultEngine {
             let isSameUser = existingAccount?.id == profile.id && existingAccount?.serverURL == environment.baseURL.absoluteString
             if !isSameUser {
                 await keychain.disableBiometricUnlock()
+                await keychain.clearSessionSecrets()
                 try await database.clearAccountAndVault()
                 await identityPublisher.removeAll()
             }

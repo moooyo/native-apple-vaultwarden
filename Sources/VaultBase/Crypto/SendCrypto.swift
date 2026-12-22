@@ -1,4 +1,3 @@
-import CommonCrypto
 import CryptoKit
 import Foundation
 
@@ -38,34 +37,33 @@ public enum SendCrypto {
 
     /// Computes Bitwarden's Send access password hash (`PBKDF2-SHA256(password, salt: sendKey, 100_000, 32)` in Base64).
     public static func hashAccessPassword(_ password: String, sendKey: SecretBox) throws -> String {
-        let passwordBytes = Array(password.utf8)
-        return try sendKey.withLiveBytes { saltBytes in
+        var passwordBytes = Array(password.utf8)
+        defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        var output = SecretBox(count: 32)
+        defer { output.erase() }
+
+        try sendKey.withLiveBytes { saltBytes in
             guard saltBytes.count == rawKeyByteCount else { throw CryptoError.invalidKeyLength }
-            var output = Data(count: 32)
-            let status: Int32 = output.withUnsafeMutableBytes { outPtr in
-                saltBytes.withUnsafeBytes { saltPtr in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        passwordBytes,
-                        passwordBytes.count,
-                        saltPtr.bindMemory(to: UInt8.self).baseAddress,
-                        saltBytes.count,
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(passwordPBKDF2Iterations),
-                        outPtr.bindMemory(to: UInt8.self).baseAddress,
-                        32
-                    )
-                }
+            try passwordBytes.withUnsafeBytes { pwBuf in
+                try KDF.pbkdf2SHA256(
+                    password: pwBuf,
+                    salt: saltBytes,
+                    iterations: passwordPBKDF2Iterations,
+                    into: &output
+                )
             }
-            guard status == kCCSuccess else { throw CryptoError.kdfFailed }
-            return output.base64EncodedString()
+        }
+        return try output.withLiveBytes { raw in
+            var copy = Data(raw)
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            return copy.base64EncodedString()
         }
     }
 
     /// Formats the canonical Bitwarden Send share URL (`<origin>/#/send/<accessID>/<b64urlKey>`).
     public static func shareURL(serverBaseURL: String, accessID: String, sendKey: SecretBox) throws -> String {
         let encodedKey = try sendKey.withLiveBytes { bytes in
-            Base64URL.encode(Data(bytes))
+            Base64URL.encode(bytes)
         }
         let trimmedBase = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return "\(trimmedBase)/#/send/\(accessID)/\(encodedKey)"

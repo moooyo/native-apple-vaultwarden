@@ -41,8 +41,8 @@ final class IOSCompositionRoot {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.handleProtectedDataUnavailable()
+            MainActor.assumeIsolated {
+                self?.enqueueProtectedDataUnavailable()
             }
         }
     }
@@ -116,6 +116,15 @@ final class IOSCompositionRoot {
         }
         lifecycleTask = task
         return task
+    }
+
+    private func enqueueProtectedDataUnavailable() {
+        foregroundReady = false
+        let previous = lifecycleTask
+        lifecycleTask = Task { @MainActor [weak self] in
+            await previous?.value
+            await self?.handleProtectedDataUnavailable()
+        }
     }
 
     private func handleProtectedDataUnavailable() async {

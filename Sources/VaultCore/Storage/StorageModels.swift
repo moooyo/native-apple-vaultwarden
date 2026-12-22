@@ -223,17 +223,29 @@ public struct SSHPublicIdentityRecord: Codable, Sendable, Equatable, Hashable {
     public let itemName: String
     public let publicKeyBlobBase64: String
     public let revisionDate: String
+    public let reprompt: Int
 
     public init(
         cipherID: String,
         itemName: String,
         publicKeyBlobBase64: String,
-        revisionDate: String
+        revisionDate: String,
+        reprompt: Int = 0
     ) {
         self.cipherID = cipherID
         self.itemName = itemName
         self.publicKeyBlobBase64 = publicKeyBlobBase64
         self.revisionDate = revisionDate
+        self.reprompt = reprompt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cipherID = try c.decode(String.self, forKey: .cipherID)
+        self.itemName = try c.decode(String.self, forKey: .itemName)
+        self.publicKeyBlobBase64 = try c.decode(String.self, forKey: .publicKeyBlobBase64)
+        self.revisionDate = try c.decode(String.self, forKey: .revisionDate)
+        self.reprompt = try c.decodeIfPresent(Int.self, forKey: .reprompt) ?? 0
     }
 }
 

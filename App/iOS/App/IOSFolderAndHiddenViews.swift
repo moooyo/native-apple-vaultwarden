@@ -87,8 +87,8 @@ struct IOSFolderDetailView: View {
                 .accessibilityLabel(Text("New item in this folder", bundle: .vaultUI))
             }
         }
-        .onChange(of: store.folders.map(\.id)) { _, ids in
-            if let folderID, !ids.contains(folderID) { dismiss() }
+        .onChange(of: store.vaultRevision) { _, _ in
+            if let folderID, !store.folders.contains(where: { $0.id == folderID }) { dismiss() }
         }
     }
 }

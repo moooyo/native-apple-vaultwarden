@@ -33,15 +33,14 @@ public struct UnlockScreen: View {
     @State private var hasAttemptedAutoBiometrics = false
     @State private var successCount = 0
     @State private var failCount = 0
+    #if os(macOS)
+    @State private var macBiometrics = MacEmbeddedBiometricController()
+    @State private var macHostWindow: NSWindow?
+    @State private var macWindowIsKey: Bool?
+    #else
     @State private var biometricBox: BiometricContextBox?
     @State private var biometricTask: Task<Void, Never>?
     @State private var activeBiometricAttemptID: UUID?
-    #if os(macOS)
-    @State private var embeddedBiometricsFallbackActive = false
-    @State private var macEmbeddedRetryCount = 0
-    @State private var macRearmTask: Task<Void, Never>?
-    @State private var macHostWindow: NSWindow?
-    @State private var macWindowIsKey: Bool?
     #endif
     @FocusState private var isPasswordFieldFocused: Bool
     @FocusState private var isMacKeyCaptureFocused: Bool
@@ -333,10 +332,10 @@ public struct UnlockScreen: View {
     private var isShowingEmbeddedTouchID: Bool {
         isWindowForeground
             && canUseBiometrics
-            && !embeddedBiometricsFallbackActive
+            && !macBiometrics.fallbackActive
             && !showPasswordInput
             && !didUnlock
-            && biometricBox != nil
+            && macBiometrics.contextBox != nil
     }
 
     private var macUnlockBody: some View {
@@ -538,19 +537,25 @@ public struct UnlockScreen: View {
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
                 if canUseBiometrics && !passwordVisible { isMacKeyCaptureFocused = true }
-                if !embeddedBiometricsFallbackActive {
-                    macEmbeddedRetryCount = 0
+                if !macBiometrics.fallbackActive {
+                    macBiometrics.resetRetries()
                     armMacTouchIDIfForeground()
                 }
-            } else if !embeddedBiometricsFallbackActive {
+            } else if !macBiometrics.fallbackActive {
                 cancelBiometricAttempt()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                password = ""
+                passwordFailed = false
             }
         }
     }
 
     private var macTouchIDGlyph: some View {
         Group {
-            if isShowingEmbeddedTouchID, let box = biometricBox {
+            if isShowingEmbeddedTouchID, let box = macBiometrics.contextBox {
                 MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
                     .id(ObjectIdentifier(box.context))
                     .frame(width: 64, height: 64)
@@ -565,7 +570,7 @@ public struct UnlockScreen: View {
                             passwordFailed = false
                         }
                     }
-                    macEmbeddedRetryCount = 0
+                    macBiometrics.resetRetries()
                     if !isWindowForeground, let window = macHostWindow {
                         NSApp.activate(ignoringOtherApps: true)
                         window.makeKeyAndOrderFront(nil)
@@ -578,7 +583,7 @@ public struct UnlockScreen: View {
                             Image(systemName: "checkmark.circle")
                                 .font(.system(size: 46, weight: .regular))
                                 .foregroundStyle(Color.accentColor)
-                        } else if isUnlocking {
+                        } else if isUnlocking || macBiometrics.isRunning {
                             ProgressView()
                                 .controlSize(.regular)
                         } else {
@@ -597,7 +602,7 @@ public struct UnlockScreen: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isUnlocking || didUnlock)
+                .disabled(isUnlocking || macBiometrics.isRunning || didUnlock)
                 .opacity(isWindowForeground ? 1.0 : 0.32)
                 .saturation(isWindowForeground ? 1.0 : 0.0)
                 .vaultShake(trigger: biometricFailed ? failCount : 0)
@@ -610,12 +615,12 @@ public struct UnlockScreen: View {
         guard isWindowForeground,
               canUseBiometrics,
               !isBiometricAutoTriggerPaused,
-              !embeddedBiometricsFallbackActive,
+              !macBiometrics.fallbackActive,
               !showPasswordInput,
               !didUnlock else {
             return
         }
-        if biometricTask == nil && !isUnlocking {
+        if !macBiometrics.isRunning && !isUnlocking {
             startBiometricUnlock(automatic: true)
         }
     }
@@ -625,14 +630,14 @@ public struct UnlockScreen: View {
 
     private func cancelBiometricAttempt() {
         #if os(macOS)
-        macRearmTask?.cancel()
-        macRearmTask = nil
-        #endif
+        macBiometrics.cancel()
+        #else
         activeBiometricAttemptID = nil
         biometricTask?.cancel()
         biometricTask = nil
         biometricBox?.invalidate()
         biometricBox = nil
+        #endif
         isUnlocking = false
     }
 
@@ -642,49 +647,69 @@ public struct UnlockScreen: View {
 
     private func startBiometricUnlock(automatic: Bool, preserveFailureLabel: Bool = false) {
         guard canUseBiometrics, !isUnlocking, !didUnlock else { return }
-        cancelBiometricAttempt()
-        isUnlocking = true
         if !preserveFailureLabel {
             biometricFailed = false
         }
         errorMessage = nil
 
+        #if os(macOS)
+        guard !macBiometrics.isRunning else { return }
+        let useEmbedded = isWindowForeground && !showPasswordInput
+        macBiometrics.start(
+            automatic: automatic,
+            useEmbedded: useEmbedded,
+            allowAutomaticSystemFallback: true,
+            canRearm: { isWindowForeground && !showPasswordInput && !didUnlock },
+            evaluate: { box in
+                do {
+                    try await store.unlockWithBiometrics(context: box)
+                    return .succeeded
+                } catch let error as VaultCoreError {
+                    switch error {
+                    case .securityBridge(.embeddedPresentationUnavailable): return .embeddedUnavailable
+                    case .cancelled, .securityBridge(.userCancelled): return .cancelled
+                    case .securityBridge(.authenticationFailed): return .authFailed(nil)
+                    default: return .otherError(error.localizedDescription)
+                    }
+                } catch {
+                    return .otherError(VaultCoreError.map(error).localizedDescription)
+                }
+            },
+            onOutcome: { outcome, _ in
+                switch outcome {
+                case .succeeded:
+                    didUnlock = true
+                    successCount &+= 1
+                    Task {
+                        try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+                        onUnlocked?()
+                    }
+                case .cancelled, .embeddedUnavailable:
+                    break
+                case .authFailed, .otherError:
+                    biometricFailed = true
+                    failCount &+= 1
+                }
+            }
+        )
+        #else
+        cancelBiometricAttempt()
+        isUnlocking = true
         let attemptID = UUID()
         activeBiometricAttemptID = attemptID
-
-        #if os(macOS)
-        let useEmbeddedView = !embeddedBiometricsFallbackActive && isWindowForeground && !showPasswordInput
-        let box: BiometricContextBox? = useEmbeddedView ? BiometricContextBox() : nil
+        let box = BiometricContextBox()
         biometricBox = box
-        #else
-        let useEmbeddedView = false
-        let box: BiometricContextBox? = BiometricContextBox()
-        biometricBox = box
-        #endif
 
         biometricTask = Task {
-            var shouldRetryWithSystemDialog = false
             defer {
                 if activeBiometricAttemptID == attemptID {
                     activeBiometricAttemptID = nil
                     isUnlocking = false
                     biometricTask = nil
-                    if let box, biometricBox === box {
-                        biometricBox = nil
-                    }
+                    if biometricBox === box { biometricBox = nil }
                 }
             }
             do {
-                if useEmbeddedView {
-                    // Wait one main RunLoop turn so LAAuthenticationView is attached to the host NSWindow
-                    // before LocalAuthentication evaluates the paired LAContext.
-                    await withCheckedContinuation { continuation in
-                        DispatchQueue.main.async {
-                            continuation.resume()
-                        }
-                    }
-                    guard !Task.isCancelled else { return }
-                }
                 try await store.unlockWithBiometrics(context: box)
                 guard !Task.isCancelled else { return }
                 didUnlock = true
@@ -694,39 +719,7 @@ public struct UnlockScreen: View {
             } catch let error as VaultCoreError {
                 guard !Task.isCancelled else { return }
                 switch error {
-                case .securityBridge(.embeddedPresentationUnavailable):
-                    #if os(macOS)
-                    embeddedBiometricsFallbackActive = true
-                    if !automatic || !hasAttemptedAutoBiometrics {
-                        hasAttemptedAutoBiometrics = true
-                        shouldRetryWithSystemDialog = true
-                    }
-                    #endif
-                case .cancelled, .securityBridge(.userCancelled):
-                    // User cancelled: no error message, stay calm
-                    break
-                case .securityBridge(.authenticationFailed):
-                    biometricFailed = true
-                    failCount &+= 1
-                    #if os(macOS)
-                    if useEmbeddedView
-                        && isWindowForeground
-                        && !showPasswordInput
-                        && !didUnlock
-                        && macEmbeddedRetryCount < 3 {
-                        macEmbeddedRetryCount += 1
-                        macRearmTask = Task {
-                            try? await Task.sleep(for: .milliseconds(350))
-                            guard !Task.isCancelled,
-                                  isWindowForeground,
-                                  !showPasswordInput,
-                                  !didUnlock,
-                                  !embeddedBiometricsFallbackActive,
-                                  !isUnlocking else { return }
-                            startBiometricUnlock(automatic: true, preserveFailureLabel: true)
-                        }
-                    }
-                    #endif
+                case .cancelled, .securityBridge(.userCancelled): break
                 default:
                     biometricFailed = true
                     failCount &+= 1
@@ -736,21 +729,8 @@ public struct UnlockScreen: View {
                 biometricFailed = true
                 failCount &+= 1
             }
-
-            #if os(macOS)
-            if shouldRetryWithSystemDialog && !didUnlock && !showPasswordInput {
-                if activeBiometricAttemptID == attemptID {
-                    activeBiometricAttemptID = nil
-                    isUnlocking = false
-                    biometricTask = nil
-                    if let box, biometricBox === box {
-                        biometricBox = nil
-                    }
-                }
-                startBiometricUnlock(automatic: false)
-            }
-            #endif
         }
+        #endif
     }
 
     private func submitPassword() {
@@ -772,7 +752,12 @@ public struct UnlockScreen: View {
             } catch {
                 isUnlocking = false
                 passwordFailed = true
-                errorMessage = String(localized: "Incorrect master password", bundle: .module)
+                let mapped = VaultCoreError.map(error)
+                if mapped == .invalidCredentials {
+                    errorMessage = String(localized: "Incorrect master password", bundle: .module)
+                } else {
+                    errorMessage = mapped.localizedDescription
+                }
                 failCount &+= 1
                 if !reduceMotion {
                     try? await Task.sleep(for: .milliseconds(500))

@@ -368,10 +368,6 @@ struct AutoFillPickerView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(VaultTokens.Colors.subtleFill, in: Capsule())
-            } else if candidate.reprompt != 0 {
-                Image(systemName: "lock.fill")
-                    .font(.caption)
-                    .foregroundStyle(VaultTokens.Colors.expiring)
             }
         }
         .padding(.horizontal, 16)

@@ -45,7 +45,7 @@ public enum AttachmentFileCrypto {
             defer { chunk.withUnsafeMutableBytes(SecureBytes.erase) }
             totalRead += chunk.count
             guard totalRead <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
-            let written = try updateCryptor(cryptor, input: chunk, into: &outBuf)
+            let written = try updateCryptor(cryptor, input: chunk, into: &outBuf, failure: .encryptionFailed)
             if written > 0 {
                 let cipher = outBuf.prefix(written)
                 authenticator.update(data: cipher)
@@ -53,7 +53,7 @@ public enum AttachmentFileCrypto {
             }
         }
 
-        let finalWritten = try finalizeCryptor(cryptor, into: &outBuf)
+        let finalWritten = try finalizeCryptor(cryptor, into: &outBuf, failure: .encryptionFailed)
         if finalWritten > 0 {
             let cipher = outBuf.prefix(finalWritten)
             authenticator.update(data: cipher)
@@ -168,7 +168,12 @@ public enum AttachmentFileCrypto {
         return (cryptor, hmac)
     }
 
-    private static func updateCryptor(_ cryptor: CCCryptorRef, input: Data, into outBuf: inout Data) throws -> Int {
+    private static func updateCryptor(
+        _ cryptor: CCCryptorRef,
+        input: Data,
+        into outBuf: inout Data,
+        failure: CryptoError = .decryptionFailed
+    ) throws -> Int {
         var written = 0
         let capacity = outBuf.count
         let status: CCCryptorStatus = input.withUnsafeBytes { inPtr in
@@ -176,17 +181,21 @@ public enum AttachmentFileCrypto {
                 CCCryptorUpdate(cryptor, inPtr.baseAddress, input.count, outPtr.baseAddress, capacity, &written)
             }
         }
-        guard status == kCCSuccess else { throw CryptoError.decryptionFailed }
+        guard status == kCCSuccess else { throw failure }
         return written
     }
 
-    private static func finalizeCryptor(_ cryptor: CCCryptorRef, into outBuf: inout Data) throws -> Int {
+    private static func finalizeCryptor(
+        _ cryptor: CCCryptorRef,
+        into outBuf: inout Data,
+        failure: CryptoError = .decryptionFailed
+    ) throws -> Int {
         var written = 0
         let capacity = outBuf.count
         let status: CCCryptorStatus = outBuf.withUnsafeMutableBytes { outPtr in
             CCCryptorFinal(cryptor, outPtr.baseAddress, capacity, &written)
         }
-        guard status == kCCSuccess else { throw CryptoError.decryptionFailed }
+        guard status == kCCSuccess else { throw failure }
         return written
     }
 }

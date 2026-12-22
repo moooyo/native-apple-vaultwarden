@@ -240,7 +240,9 @@ struct MacVaultListColumnView: View {
 
             Divider()
 
-            Button { appState.beginEditingItem(item) } label: { Text("Edit…", bundle: .vaultUI) }
+            if !item.isArchived {
+                Button { appState.beginEditingItem(item) } label: { Text("Edit…", bundle: .vaultUI) }
+            }
             Button { Task { await store.toggleFavorite(id: item.id) } } label: { Text(item.favorite ? "Unpin" : "Pin", bundle: .vaultUI) }
             Button {
                 store.clone(item: item) { clonedID in appState.selectClonedItem(clonedID) }

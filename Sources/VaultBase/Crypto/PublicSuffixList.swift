@@ -79,10 +79,11 @@ public enum PublicSuffixList {
     /// hostname without allocating an intermediate `[String]` label array or duplicate joins.
     public static func publicSuffixLabelCount(forHost host: String) -> Int {
         guard !host.isEmpty else { return 0 }
-        let table = currentTable()
-        let utf8 = host.utf8
+        return publicSuffixLabelCount(forHost: host, labelStarts: labelStartIndices(in: host))
+    }
 
-        // Collect label start indices (left-to-right) in one pass.
+    private static func labelStartIndices(in host: String) -> [String.Index] {
+        let utf8 = host.utf8
         var labelStarts: [String.Index] = [host.startIndex]
         var idx = host.startIndex
         while idx < host.endIndex {
@@ -91,7 +92,11 @@ public enum PublicSuffixList {
             }
             idx = host.index(after: idx)
         }
+        return labelStarts
+    }
 
+    private static func publicSuffixLabelCount(forHost host: String, labelStarts: [String.Index]) -> Int {
+        let table = currentTable()
         let count = labelStarts.count
         var bestMatch = 1
         // Pre-compute suffixes lazily, reusing `nextSuffix` as `parent` for wildcard checks.
@@ -109,10 +114,6 @@ public enum PublicSuffixList {
                     bestMatch = len
                 }
             }
-            if bestMatch > 1, len - 1 > table.maxExceptionLabels {
-                // Remaining suffixes still need checking only once len drops to maxExceptionLabels,
-                // or if len <= 1 we are done.
-            }
             if let nextSuffix {
                 currentSuffix = nextSuffix
             }
@@ -122,16 +123,8 @@ public enum PublicSuffixList {
 
     /// Extracts the registrable domain (eTLD+1) directly from a validated lowercase ASCII hostname.
     static func registrableDomain(forHost host: String) -> String {
-        let utf8 = host.utf8
-        var labelStarts: [String.Index] = [host.startIndex]
-        var idx = host.startIndex
-        while idx < host.endIndex {
-            if utf8[idx] == 0x2E {
-                labelStarts.append(host.index(after: idx))
-            }
-            idx = host.index(after: idx)
-        }
-        let suffixLabels = publicSuffixLabelCount(forHost: host)
+        let labelStarts = labelStartIndices(in: host)
+        let suffixLabels = publicSuffixLabelCount(forHost: host, labelStarts: labelStarts)
         if labelStarts.count <= suffixLabels {
             return host
         }

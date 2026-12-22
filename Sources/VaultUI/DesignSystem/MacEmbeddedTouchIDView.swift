@@ -2,7 +2,9 @@
 import AppKit
 import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
+import Observation
 import SwiftUI
+import VaultCore
 
 /// SwiftUI bridge around macOS AppKit's native `LAAuthenticationView(context:controlSize:)`.
 ///
@@ -174,6 +176,155 @@ public extension View {
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
         )
+    }
+}
+
+/// Shared macOS embedded `LAAuthenticationView` lifecycle controller handling RunLoop attachment,
+/// system-dialog fallback on `.embeddedPresentationUnavailable`, and bounded automatic re-arming.
+@MainActor
+@Observable
+public final class MacEmbeddedBiometricController {
+    public enum Outcome: Sendable {
+        case succeeded
+        case cancelled
+        case embeddedUnavailable
+        case authFailed(String?)
+        case otherError(String?)
+    }
+
+    public private(set) var contextBox: BiometricContextBox?
+    public private(set) var isRunning = false
+    public private(set) var fallbackActive = false
+
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var rearmTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAttemptID: UUID?
+    @ObservationIgnored private var retryCount = 0
+    @ObservationIgnored private var hasAttemptedFallbackAutoPrompt = false
+
+    public init() {}
+
+    public func resetRetries() {
+        retryCount = 0
+    }
+
+    public func cancel(onlyIfEmbedded: Bool = false) {
+        if onlyIfEmbedded && contextBox == nil {
+            rearmTask?.cancel()
+            rearmTask = nil
+            return
+        }
+        rearmTask?.cancel()
+        rearmTask = nil
+        activeAttemptID = nil
+        task?.cancel()
+        task = nil
+        contextBox?.invalidate()
+        contextBox = nil
+        isRunning = false
+    }
+
+    public func start(
+        automatic: Bool,
+        useEmbedded: Bool,
+        allowAutomaticSystemFallback: Bool = true,
+        canRearm: @escaping @MainActor () -> Bool,
+        evaluate: @escaping @MainActor (BiometricContextBox?) async -> Outcome,
+        onOutcome: @escaping @MainActor (_ outcome: Outcome, _ willRearm: Bool) -> Void
+    ) {
+        guard !isRunning else { return }
+        cancel()
+        isRunning = true
+
+        let attemptID = UUID()
+        activeAttemptID = attemptID
+        let shouldEmbed = useEmbedded && !fallbackActive
+        let box: BiometricContextBox? = shouldEmbed ? BiometricContextBox() : nil
+        contextBox = box
+
+        task = Task { [weak self] in
+            guard let self else { return }
+            var shouldRetryWithSystemDialog = false
+            defer {
+                if self.activeAttemptID == attemptID {
+                    self.activeAttemptID = nil
+                    self.isRunning = false
+                    self.task = nil
+                    if let box, self.contextBox === box {
+                        self.contextBox = nil
+                    }
+                }
+            }
+
+            if shouldEmbed {
+                // Wait one main RunLoop turn so LAAuthenticationView attaches to the host window
+                // before LocalAuthentication evaluates the paired LAContext.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
+                }
+                guard !Task.isCancelled else { return }
+            }
+
+            let outcome = await evaluate(box)
+            guard !Task.isCancelled else { return }
+
+            switch outcome {
+            case .embeddedUnavailable:
+                self.fallbackActive = true
+                if !automatic || (allowAutomaticSystemFallback && !self.hasAttemptedFallbackAutoPrompt) {
+                    self.hasAttemptedFallbackAutoPrompt = true
+                    shouldRetryWithSystemDialog = true
+                }
+                onOutcome(outcome, false)
+
+            case .authFailed:
+                let willRearm = shouldEmbed && canRearm() && self.retryCount < 3
+                onOutcome(outcome, willRearm)
+                if willRearm {
+                    self.retryCount += 1
+                    self.rearmTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard let self,
+                              !Task.isCancelled,
+                              !self.fallbackActive,
+                              !self.isRunning,
+                              canRearm() else { return }
+                        self.start(
+                            automatic: true,
+                            useEmbedded: true,
+                            allowAutomaticSystemFallback: allowAutomaticSystemFallback,
+                            canRearm: canRearm,
+                            evaluate: evaluate,
+                            onOutcome: onOutcome
+                        )
+                    }
+                }
+
+            case .succeeded, .cancelled, .otherError:
+                onOutcome(outcome, false)
+            }
+
+            if shouldRetryWithSystemDialog && canRearm() {
+                if self.activeAttemptID == attemptID {
+                    self.activeAttemptID = nil
+                    self.isRunning = false
+                    self.task = nil
+                    if let box, self.contextBox === box {
+                        self.contextBox = nil
+                    }
+                }
+                self.start(
+                    automatic: false,
+                    useEmbedded: false,
+                    allowAutomaticSystemFallback: allowAutomaticSystemFallback,
+                    canRearm: canRearm,
+                    evaluate: evaluate,
+                    onOutcome: onOutcome
+                )
+            }
+        }
     }
 }
 #endif

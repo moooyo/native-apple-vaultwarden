@@ -11,7 +11,7 @@ struct AutoFillSavePasswordView: View {
     let initialTitle: String
     let initialUsername: String
     let password: String
-    let onSave: (_ title: String, _ username: String, _ targetCipherID: String?) -> Void
+    let onSave: @MainActor (_ title: String, _ username: String, _ targetCipherID: String?) async throws -> Void
     let onCancel: () -> Void
 
     @State private var title: String
@@ -19,6 +19,7 @@ struct AutoFillSavePasswordView: View {
     @State private var selectedTargetCipherID: String?
     @State private var revealPassword: Bool = false
     @State private var isSaving: Bool = false
+    @State private var errorMessage: String?
     @State private var revealHapticTrigger: Int = 0
     @State private var saveHapticTrigger: Int = 0
 
@@ -28,7 +29,7 @@ struct AutoFillSavePasswordView: View {
         initialTitle: String,
         initialUsername: String,
         password: String,
-        onSave: @escaping (_ title: String, _ username: String, _ targetCipherID: String?) -> Void,
+        onSave: @escaping @MainActor (_ title: String, _ username: String, _ targetCipherID: String?) async throws -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.serviceIdentifier = serviceIdentifier
@@ -112,6 +113,13 @@ struct AutoFillSavePasswordView: View {
                 } header: {
                     Text("Credential Details", bundle: .vaultUI)
                 }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
             .navigationTitle(Text(selectedTargetCipherID == nil ? "Save Password" : "Update Password", bundle: .vaultUI))
             .navigationBarTitleDisplayMode(.inline)
@@ -128,8 +136,16 @@ struct AutoFillSavePasswordView: View {
                         && title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button(role: .confirm) {
                         isSaving = true
-                        saveHapticTrigger &+= 1
-                        onSave(title, username, selectedTargetCipherID)
+                        errorMessage = nil
+                        Task { @MainActor in
+                            do {
+                                try await onSave(title, username, selectedTargetCipherID)
+                                saveHapticTrigger &+= 1
+                            } catch {
+                                isSaving = false
+                                errorMessage = error.localizedDescription
+                            }
+                        }
                     } label: {
                         if isSaving {
                             ProgressView()

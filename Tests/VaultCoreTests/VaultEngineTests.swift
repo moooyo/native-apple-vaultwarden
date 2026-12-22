@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import Testing
 import VaultBase
@@ -187,5 +188,70 @@ struct VaultEngineTests {
             _ = try await engine.downloadAttachmentToFile(cipherID: "c-att", attachmentID: "a-1", destinationURL: dest)
         }
         #expect(try String(contentsOf: dest, encoding: .utf8) == "DO NOT DESTROY")
+    }
+
+    @Test("EquivalentDomainMatcher preserves all groups when domains overlap")
+    func overlappingEquivalentDomainGroups() {
+        let matcher = EquivalentDomainMatcher(groups: [
+            ["apple.com", "icloud.com"],
+            ["apple.com", "me.com"],
+        ])
+        #expect(matcher.areEquivalent("apple.com", "icloud.com"))
+        #expect(matcher.areEquivalent("apple.com", "me.com"))
+        #expect(!matcher.areEquivalent("icloud.com", "me.com"))
+    }
+
+    @Test("1PUX ZIP extractor streams high-ratio deflate with uncompSize=0 and handles non-zero Data slices")
+    func onePasswordZipHighRatioAndSlice() throws {
+        // Highly compressible JSON payload (~25:1 compression ratio) with uncompSize == 0 in central directory
+        let repeated = String(repeating: "{\"accounts\":[]}\n", count: 6000)
+        let original = Data(repeated.utf8)
+        var deflated = Data(count: original.count)
+        let compLen: Int = original.withUnsafeBytes { src in
+            deflated.withUnsafeMutableBytes { dst in
+                compression_encode_buffer(
+                    dst.baseAddress!.assumingMemoryBound(to: UInt8.self), original.count,
+                    src.baseAddress!.assumingMemoryBound(to: UInt8.self), original.count,
+                    nil, COMPRESSION_ZLIB
+                )
+            }
+        }
+        #expect(compLen > 0 && compLen * 10 < original.count)
+        deflated.count = compLen
+
+        let name = Data("export.data".utf8)
+        var zip = Data()
+        func appendLE16(_ v: UInt16) { zip.append(UInt8(v & 0xFF)); zip.append(UInt8(v >> 8)) }
+        func appendLE32(_ v: UInt32) {
+            zip.append(UInt8(v & 0xFF)); zip.append(UInt8((v >> 8) & 0xFF))
+            zip.append(UInt8((v >> 16) & 0xFF)); zip.append(UInt8((v >> 24) & 0xFF))
+        }
+        // Local file header
+        appendLE32(0x04034B50); appendLE16(20); appendLE16(0); appendLE16(8)
+        appendLE16(0); appendLE16(0); appendLE32(0)
+        appendLE32(UInt32(deflated.count)); appendLE32(0) // uncompSize = 0
+        appendLE16(UInt16(name.count)); appendLE16(0)
+        zip.append(name); zip.append(deflated)
+        let cdOffset = UInt32(zip.count)
+        // Central directory header
+        appendLE32(0x02014B50); appendLE16(20); appendLE16(20); appendLE16(0); appendLE16(8)
+        appendLE16(0); appendLE16(0); appendLE32(0)
+        appendLE32(UInt32(deflated.count)); appendLE32(0) // uncompSize = 0
+        appendLE16(UInt16(name.count)); appendLE16(0); appendLE16(0)
+        appendLE16(0); appendLE16(0); appendLE32(0); appendLE32(0)
+        zip.append(name)
+        let cdSize = UInt32(zip.count) - cdOffset
+        // EOCD
+        appendLE32(0x06054B50); appendLE16(0); appendLE16(0)
+        appendLE16(1); appendLE16(1); appendLE32(cdSize); appendLE32(cdOffset); appendLE16(0)
+
+        // Wrap in a prefix-padded Data slice (startIndex != 0)
+        var padded = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        padded.append(zip)
+        let slice = padded.dropFirst(4)
+        #expect(slice.startIndex == 4)
+        #expect(VaultEngine.looksLikeZipArchive(slice))
+        let extracted = try VaultEngine.extractOnePasswordExportData(fromZip: slice)
+        #expect(extracted == original)
     }
 }

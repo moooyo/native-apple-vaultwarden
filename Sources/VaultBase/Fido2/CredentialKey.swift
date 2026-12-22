@@ -88,14 +88,43 @@ public struct CredentialKey: Sendable {
             return
         }
 
-        // Standard v0 PKCS#8 P-256 keys begin with SEQUENCE + version INTEGER 0.
-        // Reject raw SEC1 ECPrivateKey or non-P256 DER inputs that CryptoKit might otherwise accept.
-        guard der.count >= 60,
-              der.contains(Data([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])),
+        // Standard v0 PKCS#8 P-256 keys begin with SEQUENCE + version INTEGER 0
+        // followed by AlgorithmIdentifier containing id-ecPublicKey + prime256v1.
+        // Reject raw SEC1 ECPrivateKey (version INTEGER 1) or non-P256 DER inputs.
+        guard Self.hasPKCS8v0ECP256Header(der),
               let key = try? P256.Signing.PrivateKey(derRepresentation: der) else {
             throw Fido2Error.invalidKey
         }
         self.storage = .es256(key)
+    }
+
+    private static let ecPublicKeyOID = Data([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01])
+    private static let prime256v1OID = Data([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+
+    private static func hasPKCS8v0ECP256Header(_ der: Data) -> Bool {
+        guard der.count >= 60 else { return false }
+        let base = der.startIndex
+        guard der[base] == 0x30 else { return false } // outer SEQUENCE
+        let lenByte = der[base + 1]
+        let versionOffset: Int
+        if lenByte < 0x80 {
+            versionOffset = 2
+        } else if lenByte == 0x81 {
+            versionOffset = 3
+        } else if lenByte == 0x82 {
+            versionOffset = 4
+        } else {
+            return false
+        }
+        guard der.count > versionOffset + 4 else { return false }
+        // Version INTEGER 0 followed by AlgorithmIdentifier SEQUENCE
+        guard der[base + versionOffset] == 0x02,
+              der[base + versionOffset + 1] == 0x01,
+              der[base + versionOffset + 2] == 0x00,
+              der[base + versionOffset + 3] == 0x30 else {
+            return false
+        }
+        return der.contains(ecPublicKeyOID) && der.contains(prime256v1OID)
     }
 
     private init(storage: Storage) {

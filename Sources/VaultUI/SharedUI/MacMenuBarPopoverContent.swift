@@ -27,14 +27,8 @@ public struct MacMenuBarPopoverContent: View {
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var liveTOTPCodes: [String: CachedTOTP] = [:]
     @State private var isPopoverVisible = false
-    @State private var isUnlockingWithBiometrics = false
     @State private var unlockError: String?
-    @State private var biometricBox: BiometricContextBox?
-    @State private var biometricTask: Task<Void, Never>?
-    @State private var rearmTask: Task<Void, Never>?
-    @State private var activeBiometricAttemptID: UUID?
-    @State private var embeddedFallbackActive = false
-    @State private var embeddedRetryCount = 0
+    @State private var biometrics = MacEmbeddedBiometricController()
     @State private var shakeTrigger = 0
     @State private var hostWindow: NSWindow?
     @State private var hostWindowIsKey: Bool?
@@ -106,31 +100,31 @@ public struct MacMenuBarPopoverContent: View {
         .background(VaultTokens.Colors.groupedBackground)
         .onAppear {
             isPopoverVisible = true
-            embeddedRetryCount = 0
+            biometrics.resetRetries()
             armBiometricsIfForeground()
         }
         .onDisappear {
             isPopoverVisible = false
-            cancelBiometricAttempt(onlyIfEmbedded: true)
+            biometrics.cancel(onlyIfEmbedded: true)
             resetTransientState()
         }
         .macWindowKeyFocusObserver(window: $hostWindow, isKey: $hostWindowIsKey)
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
-                if !embeddedFallbackActive {
-                    embeddedRetryCount = 0
+                if !biometrics.fallbackActive {
+                    biometrics.resetRetries()
                     armBiometricsIfForeground()
                 }
-            } else if !embeddedFallbackActive {
-                cancelBiometricAttempt(onlyIfEmbedded: true)
+            } else if !biometrics.fallbackActive {
+                biometrics.cancel(onlyIfEmbedded: true)
             }
         }
         .onChange(of: store.phase) { _, newPhase in
             switch newPhase {
             case .unlocked, .signedOut:
-                cancelBiometricAttempt()
+                biometrics.cancel()
             case .locked:
-                embeddedRetryCount = 0
+                biometrics.resetRetries()
                 armBiometricsIfForeground()
             }
         }
@@ -148,8 +142,8 @@ public struct MacMenuBarPopoverContent: View {
             && isWindowForeground
             && account.biometricUnlockEnabled
             && store.biometricAvailable
-            && !embeddedFallbackActive
-            && biometricBox != nil
+            && !biometrics.fallbackActive
+            && biometrics.contextBox != nil
     }
 
     private func resetTransientState() {
@@ -166,9 +160,8 @@ public struct MacMenuBarPopoverContent: View {
         guard autoPromptBiometrics,
               isPopoverVisible,
               isWindowForeground,
-              !embeddedFallbackActive,
-              !isUnlockingWithBiometrics,
-              biometricTask == nil,
+              !biometrics.fallbackActive,
+              !biometrics.isRunning,
               case .locked(let account) = store.phase,
               account.biometricUnlockEnabled && store.biometricAvailable else {
             return
@@ -176,113 +169,52 @@ public struct MacMenuBarPopoverContent: View {
         startBiometricUnlock(for: account, automatic: true)
     }
 
-    private func cancelBiometricAttempt(onlyIfEmbedded: Bool = false) {
-        if onlyIfEmbedded && biometricBox == nil {
-            rearmTask?.cancel()
-            rearmTask = nil
-            return
-        }
-        rearmTask?.cancel()
-        rearmTask = nil
-        activeBiometricAttemptID = nil
-        biometricTask?.cancel()
-        biometricTask = nil
-        biometricBox?.invalidate()
-        biometricBox = nil
-        isUnlockingWithBiometrics = false
-    }
-
     private func startBiometricUnlock(for account: AccountInfo, automatic: Bool, preserveError: Bool = false) {
-        guard account.biometricUnlockEnabled && store.biometricAvailable, !isUnlockingWithBiometrics else { return }
-        cancelBiometricAttempt()
-        isUnlockingWithBiometrics = true
+        guard account.biometricUnlockEnabled && store.biometricAvailable, !biometrics.isRunning else { return }
         if !preserveError {
             unlockError = nil
         }
-
-        let attemptID = UUID()
-        activeBiometricAttemptID = attemptID
-
-        let useEmbeddedView = !embeddedFallbackActive && isPopoverVisible && isWindowForeground
-        let box: BiometricContextBox? = useEmbeddedView ? BiometricContextBox() : nil
-        biometricBox = box
-
-        biometricTask = Task {
-            var shouldRetryWithSystemDialog = false
-            defer {
-                if activeBiometricAttemptID == attemptID {
-                    activeBiometricAttemptID = nil
-                    isUnlockingWithBiometrics = false
-                    biometricTask = nil
-                    if let box, biometricBox === box {
-                        biometricBox = nil
-                    }
+        let useEmbedded = isPopoverVisible && isWindowForeground
+        biometrics.start(
+            automatic: automatic,
+            useEmbedded: useEmbedded,
+            allowAutomaticSystemFallback: false,
+            canRearm: {
+                if case .locked = store.phase {
+                    return isPopoverVisible && isWindowForeground
                 }
-            }
-
-            if useEmbeddedView {
-                // Wait one main RunLoop turn so LAAuthenticationView attaches to the MenuBarExtra window
-                // before LocalAuthentication evaluates the paired LAContext.
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async {
-                        continuation.resume()
+                return false
+            },
+            evaluate: { box in
+                do {
+                    try await store.unlockWithBiometrics(
+                        reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .module),
+                        context: box
+                    )
+                    return .succeeded
+                } catch let error as VaultCoreError {
+                    switch error {
+                    case .securityBridge(.embeddedPresentationUnavailable): return .embeddedUnavailable
+                    case .cancelled, .securityBridge(.userCancelled): return .cancelled
+                    case .securityBridge(.authenticationFailed): return .authFailed(nil)
+                    default: return .otherError(error.localizedDescription)
                     }
+                } catch {
+                    return .otherError(VaultCoreError.map(error).localizedDescription)
                 }
-                guard !Task.isCancelled else { return }
-            }
-
-            do {
-                try await store.unlockWithBiometrics(
-                    reason: String(localized: "Unlock OpenVault for \(account.email)", bundle: .module),
-                    context: box
-                )
-            } catch let error as VaultCoreError {
-                guard !Task.isCancelled else { return }
-                switch error {
-                case .securityBridge(.embeddedPresentationUnavailable):
-                    embeddedFallbackActive = true
-                    if !automatic {
-                        shouldRetryWithSystemDialog = true
-                    }
-                case .cancelled, .securityBridge(.userCancelled):
-                    // User cancelled: keep popover calm without an error banner.
+            },
+            onOutcome: { outcome, _ in
+                switch outcome {
+                case .succeeded, .cancelled, .embeddedUnavailable:
                     break
-                case .securityBridge(.authenticationFailed):
+                case .authFailed:
                     unlockError = String(localized: "Touch ID not recognized", bundle: .module)
                     shakeTrigger &+= 1
-                    if useEmbeddedView && isPopoverVisible && isWindowForeground && embeddedRetryCount < 3 {
-                        embeddedRetryCount += 1
-                        rearmTask = Task {
-                            try? await Task.sleep(for: .milliseconds(350))
-                            guard !Task.isCancelled,
-                                  isPopoverVisible,
-                                  isWindowForeground,
-                                  !embeddedFallbackActive,
-                                  !isUnlockingWithBiometrics,
-                                  case .locked(let currentAccount) = store.phase else { return }
-                            startBiometricUnlock(for: currentAccount, automatic: true, preserveError: true)
-                        }
-                    }
-                default:
-                    unlockError = error.localizedDescription
+                case .otherError(let message):
+                    unlockError = message
                 }
-            } catch {
-                guard !Task.isCancelled else { return }
-                unlockError = VaultCoreError.map(error).localizedDescription
             }
-
-            if shouldRetryWithSystemDialog {
-                if activeBiometricAttemptID == attemptID {
-                    activeBiometricAttemptID = nil
-                    isUnlockingWithBiometrics = false
-                    biometricTask = nil
-                    if let box, biometricBox === box {
-                        biometricBox = nil
-                    }
-                }
-                startBiometricUnlock(for: account, automatic: false)
-            }
-        }
+        )
     }
 
     private func lockedMenuContent(account: AccountInfo) -> some View {
@@ -293,7 +225,7 @@ public struct MacMenuBarPopoverContent: View {
             if let error = unlockError { ErrorBannerView(message: error) }
 
             if account.biometricUnlockEnabled && store.biometricAvailable {
-                if isShowingEmbeddedTouchID(for: account), let box = biometricBox {
+                if isShowingEmbeddedTouchID(for: account), let box = biometrics.contextBox {
                     VStack(spacing: 8) {
                         MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
                             .id(ObjectIdentifier(box.context))
@@ -309,7 +241,7 @@ public struct MacMenuBarPopoverContent: View {
                     .padding(.vertical, 4)
                 } else {
                     Button {
-                        embeddedRetryCount = 0
+                        biometrics.resetRetries()
                         if !isWindowForeground, let window = hostWindow {
                             NSApp.activate(ignoringOtherApps: true)
                             window.makeKeyAndOrderFront(nil)
@@ -318,7 +250,7 @@ public struct MacMenuBarPopoverContent: View {
                         }
                     } label: {
                         HStack(spacing: VaultTokens.Spacing.sm) {
-                            if isUnlockingWithBiometrics {
+                            if biometrics.isRunning {
                                 ProgressView().controlSize(.small)
                             } else {
                                 Image(systemName: "touchid")
@@ -330,11 +262,11 @@ public struct MacMenuBarPopoverContent: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .controlSize(.large)
-                    .disabled(isUnlockingWithBiometrics)
+                    .disabled(biometrics.isRunning)
                 }
 
                 Button {
-                    cancelBiometricAttempt()
+                    biometrics.cancel()
                     onOpenMainWindow()
                 } label: {
                     Text("Open OpenVault", bundle: .module).frame(maxWidth: .infinity)

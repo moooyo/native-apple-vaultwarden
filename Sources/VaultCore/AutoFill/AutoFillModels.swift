@@ -117,24 +117,24 @@ public struct RegisteredPasskeyResult: Sendable, Equatable {
 }
 
 public struct EquivalentDomainMatcher: Sendable, Equatable {
-    private let domainToGroupID: [String: Int]
+    private let domainToGroupIDs: [String: Set<Int>]
 
     public init(groups: [[String]] = []) {
-        var map: [String: Int] = [:]
+        var map: [String: Set<Int>] = [:]
         for (idx, group) in groups.enumerated() {
             for raw in group {
                 if let norm = DomainNormalizer.normalizeURI(raw) {
-                    map[norm.registrableDomain] = idx
+                    map[norm.registrableDomain, default: []].insert(idx)
                 }
             }
         }
-        self.domainToGroupID = map
+        self.domainToGroupIDs = map
     }
 
     public func areEquivalent(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
-        guard let ga = domainToGroupID[a], let gb = domainToGroupID[b] else { return false }
-        return ga == gb
+        guard let ga = domainToGroupIDs[a], let gb = domainToGroupIDs[b] else { return false }
+        return !ga.isDisjoint(with: gb)
     }
 }
 

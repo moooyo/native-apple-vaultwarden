@@ -146,6 +146,7 @@ extension VaultEngine {
             let nextIndex: VaultItemIndex
             if var cached = cachedItemsByID[id] {
                 mutateIndex(&cached, updated)
+                cached.revisionDate = updated.revisionDate
                 nextIndex = cached
             } else if let built = try VaultCrypto.buildItemIndex(from: updated, using: userKey) {
                 nextIndex = built
@@ -242,17 +243,90 @@ extension VaultEngine {
         return try await createCipher(detail)
     }
 
+    public func bulkSoftDeleteCiphers(ids: [String], repromptPassword: String? = nil) async throws {
+        guard !ids.isEmpty else { return }
+        try await runSerialized { _, userKey, expectedEpoch, client in
+            var targets: [CipherResponse] = []
+            targets.reserveCapacity(ids.count)
+            var needsReprompt = false
+            for id in ids {
+                if let existing = try await database.cipher(id: id) {
+                    if existing.reprompt != 0 { needsReprompt = true }
+                    targets.append(existing)
+                }
+            }
+            if needsReprompt {
+                try await requireRepromptIfNeeded(reprompt: 1, password: repromptPassword)
+                try requireEpoch(expectedEpoch)
+            }
+            for var existing in targets {
+                try await client.softDeleteCipher(id: existing.id)
+                try requireEpoch(expectedEpoch)
+                existing.deletedDate = Date()
+                try await commitCipherAtomically(existing, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            }
+        }
+    }
+
+    public func bulkDeleteCiphersPermanently(ids: [String], repromptPassword: String? = nil) async throws {
+        guard !ids.isEmpty else { return }
+        try await runSerialized { _, _, expectedEpoch, client in
+            var needsReprompt = false
+            for id in ids {
+                if let existing = try await database.cipher(id: id), existing.reprompt != 0 {
+                    needsReprompt = true
+                    break
+                }
+            }
+            if needsReprompt {
+                try await requireRepromptIfNeeded(reprompt: 1, password: repromptPassword)
+                try requireEpoch(expectedEpoch)
+            }
+            var hadSSH = false
+            for id in ids {
+                try await client.deleteCipher(id: id)
+                try requireEpoch(expectedEpoch)
+                if cachedItemsByID[id]?.type == .sshKey { hadSSH = true }
+                let dbRev = try await database.deleteCipher(id: id)
+                try requireEpoch(expectedEpoch)
+                lastLoadedDBRevision = dbRev
+                let previousIndex = cachedItemsByID.removeValue(forKey: id)
+                await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nil)
+            }
+            recalculateFolderCounts()
+            projectionRevision &+= 1
+            emit(.vaultChanged)
+            if hadSSH { await sshAgentManager.refreshPublicIdentities() }
+        }
+    }
+
     @discardableResult
     public func deletePasskey(cipherID: String, credentialID: String, repromptPassword: String? = nil) async throws -> PlaintextCipher {
-        var detail = try await cipherDetail(id: cipherID, repromptPassword: repromptPassword)
-        guard case .login(var login) = detail.body else { throw VaultCoreError.itemNotFound }
-        let targetCanonical = CredentialIDCodec.canonicalize(credentialID)
-        login.passkeys.removeAll { pk in
-            guard let raw = pk.credentialID else { return false }
-            return raw == credentialID || (targetCanonical != nil && CredentialIDCodec.canonicalize(raw) == targetCanonical)
+        try await runSerialized { _, userKey, expectedEpoch, client in
+            guard let existing = try await database.cipher(id: cipherID) else { throw VaultCoreError.itemNotFound }
+            try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+            try requireEpoch(expectedEpoch)
+
+            var detail = try VaultCrypto.decryptCipher(existing, using: userKey)
+            guard case .login(var login) = detail.body else { throw VaultCoreError.itemNotFound }
+            let targetCanonical = CredentialIDCodec.canonicalize(credentialID)
+            login.passkeys.removeAll { pk in
+                guard let raw = pk.credentialID else { return false }
+                return raw == credentialID || (targetCanonical != nil && CredentialIDCodec.canonicalize(raw) == targetCanonical)
+            }
+            detail.body = .login(login)
+
+            let request = try VaultCrypto.encryptCipher(
+                detail,
+                existingCipherKey: existing.key,
+                lastKnownRevision: existing.revision,
+                using: userKey
+            )
+            let updated = try await client.updateCipher(id: cipherID, request: request)
+            try requireEpoch(expectedEpoch)
+            try await commitCipherAtomically(updated, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            return try VaultCrypto.decryptCipher(updated, using: userKey)
         }
-        detail.body = .login(login)
-        return try await updateCipher(id: cipherID, draft: detail, repromptPassword: repromptPassword)
     }
 
     // MARK: - Folders
@@ -349,7 +423,8 @@ extension VaultEngine {
             }
             guard let raw = loginCiphersByID[item.id],
                   let secret = try VaultCrypto.decryptLoginTOTP(raw, using: userKey),
-                  let cfg = try? TOTP.parse(secret) else { continue }
+                  var cfg = try? TOTP.parse(secret) else { continue }
+            defer { cfg.eraseSecret() }
             let code = TOTP.code(for: cfg, at: date)
             let rem = TOTP.secondsRemaining(for: cfg, at: date)
             let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
@@ -375,7 +450,8 @@ extension VaultEngine {
         try await requireRepromptIfNeeded(reprompt: raw.reprompt, password: repromptPassword)
         try requireEpoch(expectedEpoch)
         guard let secret = try VaultCrypto.decryptLoginTOTP(raw, using: userKey),
-              let cfg = try? TOTP.parse(secret) else { return nil }
+              var cfg = try? TOTP.parse(secret) else { return nil }
+        defer { cfg.eraseSecret() }
         let code = TOTP.code(for: cfg, at: date)
         let rem = TOTP.secondsRemaining(for: cfg, at: date)
         let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
@@ -409,29 +485,38 @@ extension VaultEngine {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return try await generatorHistory() }
 
-        // Decrypt existing history outside the SQLite write transaction so crypto never holds the DB lock.
+        // Decrypt existing history once outside the SQLite write transaction so crypto never holds the DB lock.
         let currentState = try await database.loadLocalState()
         try requireEpoch(expectedEpoch)
-        let duplicateIDs = Set(currentState.generatorHistory.compactMap { entry -> String? in
-            let plain = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey)
-            return plain == trimmed ? entry.id : nil
-        })
+        var duplicateIDs: Set<String> = []
+        var decryptedExisting: [GeneratorHistoryItem] = []
+        decryptedExisting.reserveCapacity(currentState.generatorHistory.count + 1)
+        for entry in currentState.generatorHistory {
+            guard let plain = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey),
+                  !plain.isEmpty else { continue }
+            if plain == trimmed {
+                duplicateIDs.insert(entry.id)
+            } else {
+                decryptedExisting.append(GeneratorHistoryItem(id: entry.id, value: plain, createdAt: entry.createdAt, mode: entry.mode))
+            }
+        }
         let newEntry = EncryptedGeneratorHistoryItem(
             encryptedValue: try SymmetricCrypto.encrypt(trimmed, using: userKey),
             mode: mode
         )
 
+        let idsToRemove = duplicateIDs
         let updatedState = try await database.mutateLocalState { state in
-            if !duplicateIDs.isEmpty {
-                state.generatorHistory.removeAll { duplicateIDs.contains($0.id) }
+            if !idsToRemove.isEmpty {
+                state.generatorHistory.removeAll { idsToRemove.contains($0.id) }
             }
             state.generatorHistory.insert(newEntry, at: 0)
         }
         try requireEpoch(expectedEpoch)
-        return updatedState.generatorHistory.compactMap { entry in
-            guard let plaintext = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey) else { return nil }
-            return GeneratorHistoryItem(id: entry.id, value: plaintext, createdAt: entry.createdAt, mode: entry.mode)
-        }
+        let allowedIDs = Set(updatedState.generatorHistory.map(\.id))
+        var result = [GeneratorHistoryItem(id: newEntry.id, value: trimmed, createdAt: newEntry.createdAt, mode: newEntry.mode)]
+        result.append(contentsOf: decryptedExisting.filter { allowedIDs.contains($0.id) })
+        return result
     }
 
     public func clearGeneratorHistory() async throws {
@@ -465,7 +550,8 @@ extension VaultEngine {
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
             try requireEpoch(expectedEpoch)
 
-            let rawName = (fileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? fileName! : fileURL.lastPathComponent
+            let trimmedFileName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawName = (trimmedFileName?.isEmpty == false) ? trimmedFileName! : fileURL.lastPathComponent
             let sanitizedName = rawName
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: "\\", with: "_")
@@ -609,13 +695,19 @@ extension VaultEngine {
             throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
 
-        let didStartScope = destinationURL.startAccessingSecurityScopedResource()
-        defer { if didStartScope { destinationURL.stopAccessingSecurityScopedResource() } }
-        try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: decryptedTemp)
-        } else {
-            try FileManager.default.moveItem(at: decryptedTemp, to: destinationURL)
+        do {
+            try await offloadBlocking {
+                let didStartScope = destinationURL.startAccessingSecurityScopedResource()
+                defer { if didStartScope { destinationURL.stopAccessingSecurityScopedResource() } }
+                try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: decryptedTemp)
+                } else {
+                    try FileManager.default.moveItem(at: decryptedTemp, to: destinationURL)
+                }
+            }
+        } catch {
+            throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
         return resolved.fileName
     }
