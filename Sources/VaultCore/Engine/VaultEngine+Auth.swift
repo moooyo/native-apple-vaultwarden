@@ -341,7 +341,13 @@ extension VaultEngine {
                 context: externalContext
             )
         } catch SecurityBridgeError.biometricInvalidated {
+            guard !Task.isCancelled, epoch == startEpoch else {
+                throw VaultCoreError.cancelled
+            }
             await keychain.disableBiometricUnlock()
+            guard !Task.isCancelled, epoch == startEpoch else {
+                throw VaultCoreError.cancelled
+            }
             _ = try? await database.mutateAccount { $0.biometricUnlockEnabled = false }
             emit(.sessionChanged)
             throw VaultCoreError.securityBridge(.biometricInvalidated)

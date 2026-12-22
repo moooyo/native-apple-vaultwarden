@@ -518,7 +518,7 @@ public enum VaultCrypto {
         )
     }
 
-    private static func isValidURIChecksum(
+    static func isValidURIChecksum(
         _ uriModel: LoginUriModel,
         decryptedURI: String,
         usesPerItemKey: Bool,

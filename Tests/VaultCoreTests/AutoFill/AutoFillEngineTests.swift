@@ -633,4 +633,149 @@ struct AutoFillEngineTests {
         let afterAssertPlain = try VaultCrypto.decryptCipher(afterAssertRaw, using: userKey)
         #expect(afterAssertPlain.login?.passkeys.first?.counter == "6")
     }
+
+    @Test("QuickType .URL round-trip symmetry for .domain, .host, .startsWith (with query & schemeless), and .exact (root slash & trailing dot)")
+    func quickTypeURLRoundTripSymmetry() throws {
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let cases: [(uri: String, match: UriMatchType, expectedPublished: String, shouldMatchQueries: [String], shouldRejectQueries: [String])] = [
+            (
+                "https://tenant.example.com/secret-org/login?tok=1",
+                .domain,
+                "https://tenant.example.com",
+                ["https://tenant.example.com", "https://sub.tenant.example.com"],
+                ["https://other.example.org"]
+            ),
+            (
+                "https://hostonly.example.com:8443/private/path?k=v",
+                .host,
+                "https://hostonly.example.com:8443",
+                ["https://hostonly.example.com:8443"],
+                ["https://hostonly.example.com", "https://other.hostonly.example.com:8443"]
+            ),
+            (
+                "https://app.example.com/login?tenant=acme",
+                .startsWith,
+                "https://app.example.com/login?tenant=acme",
+                ["https://app.example.com/login?tenant=acme", "https://app.example.com/login?tenant=acme&next=/"],
+                ["https://app.example.com/login", "https://app.example.com/login?tenant=evil"]
+            ),
+            (
+                "https://Exact.Example.com./",
+                .exact,
+                "https://exact.example.com",
+                ["https://exact.example.com", "https://exact.example.com/", "HTTPS://EXACT.EXAMPLE.COM./"],
+                ["https://exact.example.com/other"]
+            ),
+            (
+                "bare.example.com/login",
+                .startsWith,
+                "https://bare.example.com/login",
+                ["https://bare.example.com/login", "https://bare.example.com/login/step2"],
+                ["http://bare.example.com/login", "https://bare.example.com/other"]
+            ),
+            (
+                "bare-exact.example.com/signin",
+                .exact,
+                "https://bare-exact.example.com/signin",
+                ["https://bare-exact.example.com/signin"],
+                ["http://bare-exact.example.com/signin", "https://bare-exact.example.com/signin/2"]
+            ),
+        ]
+
+        let emptyEq = EquivalentDomainMatcher()
+        for c in cases {
+            let draft = PlaintextCipher(
+                body: .login(PlaintextLogin(
+                    username: "alice",
+                    password: "secret",
+                    uris: [PlaintextUri(uri: c.uri, match: c.match)]
+                )),
+                name: "Case"
+            )
+            let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+            let cipher = CipherResponse(id: "c-rt", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
+            let item = try #require(try VaultCrypto.buildItemIndex(from: cipher, using: userKey))
+
+            let published = SystemCredentialIdentityPublisher.buildIdentities(items: [item], recentUse: [:])
+                .filter { $0.kind == .password }
+                .map(\.serviceIdentifier)
+            #expect(published == [c.expectedPublished])
+
+            // Every published QuickType service identifier MUST round-trip through AutoFillURIMatcher.bestMatch!
+            for query in [c.expectedPublished] + c.shouldMatchQueries {
+                let norm = try #require(DomainNormalizer.normalizeURI(query))
+                #expect(
+                    AutoFillURIMatcher.bestMatch(in: item.uris, queryRaw: query, queryNormalized: norm, equivalentDomains: emptyEq) != nil,
+                    "Expected \(c.uri) (\(c.match)) to match \(query)"
+                )
+            }
+            for query in c.shouldRejectQueries {
+                let norm = try #require(DomainNormalizer.normalizeURI(query))
+                #expect(
+                    AutoFillURIMatcher.bestMatch(in: item.uris, queryRaw: query, queryNormalized: norm, equivalentDomains: emptyEq) == nil,
+                    "Expected \(c.uri) (\(c.match)) NOT to match \(query)"
+                )
+            }
+        }
+    }
+
+    @Test("findExistingLoginForPasskeyRegistration enforces URI checksum, skips .never/.regex, rejects non-web/backslash URIs, and normalizes IDN")
+    func findExistingLoginForPasskeyRegistrationHardening() async throws {
+        let (dir, db, _, engine, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        func insertLogin(id: String, name: String, uris: [PlaintextUri], tamperChecksum: Bool = false, stripChecksum: Bool = false) async throws {
+            let draft = PlaintextCipher(
+                body: .login(PlaintextLogin(username: "alice@example.com", password: "pw", uris: uris)),
+                name: name
+            )
+            let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+            var login = req.login
+            if tamperChecksum || stripChecksum, var encURIs = login?.uris {
+                let itemKey = try VaultCrypto.resolveCipherKey(encCipherKey: req.key, userKey: userKey)
+                defer { if itemKey.ownsKey { itemKey.key.erase() } }
+                for i in encURIs.indices {
+                    if stripChecksum {
+                        encURIs[i] = LoginUriModel(uri: encURIs[i].uri, match: encURIs[i].match, uriChecksum: nil)
+                    } else if tamperChecksum {
+                        let bad = try SymmetricCrypto.encrypt(LoginURIChecksum.encoded("https://evil.example"), using: itemKey.key)
+                        encURIs[i] = LoginUriModel(uri: encURIs[i].uri, match: encURIs[i].match, uriChecksum: bad)
+                    }
+                }
+                login?.uris = encURIs
+            }
+            let resp = CipherResponse(id: id, type: .login, name: req.name, login: login, key: req.key, revisionDate: Date())
+            try await db.upsertCipher(resp)
+        }
+
+        // 1. Missing checksum on per-item-key login must be rejected.
+        try await insertLogin(id: "c-strip", name: "Stripped", uris: [PlaintextUri(uri: "https://strip.example.com")], stripChecksum: true)
+        // 2. Tampered checksum must be rejected.
+        try await insertLogin(id: "c-tamper", name: "Tampered", uris: [PlaintextUri(uri: "https://tamper.example.com")], tamperChecksum: true)
+        // 3. .never and .regex match types must be skipped.
+        try await insertLogin(id: "c-never", name: "Never", uris: [PlaintextUri(uri: "https://never.example.com", match: .never)])
+        try await insertLogin(id: "c-regex", name: "Regex", uris: [PlaintextUri(uri: "https://regex.example.com", match: .regex)])
+        // 4. Non-web schemes and backslash authority must be rejected.
+        try await insertLogin(id: "c-ssh", name: "SSH", uris: [PlaintextUri(uri: "ssh://nonweb.example.com")])
+        try await insertLogin(id: "c-ftp", name: "FTP", uris: [PlaintextUri(uri: "ftp://ftp.example.com")])
+        try await insertLogin(id: "c-bs", name: "Backslash", uris: [PlaintextUri(uri: "https://evil.com\\@backslash.example.com")])
+        // 5. Valid IDN URI normalizes to Punycode without loading PSL and matches Punycode RP ID.
+        try await insertLogin(id: "c-idn", name: "München", uris: [PlaintextUri(uri: "https://münchen.de/login")])
+
+        _ = try await engine.unlockWithBiometrics()
+
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "strip.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "tamper.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "never.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "regex.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "nonweb.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "ftp.example.com", userName: "alice@example.com") == nil)
+        #expect(try await engine.findExistingLoginForPasskeyRegistration(rpID: "backslash.example.com", userName: "alice@example.com") == nil)
+
+        let idnMatch = try await engine.findExistingLoginForPasskeyRegistration(rpID: "xn--mnchen-3ya.de", userName: "alice@example.com")
+        #expect(idnMatch?.cipherID == "c-idn")
+        #expect(idnMatch?.title == "München")
+    }
 }

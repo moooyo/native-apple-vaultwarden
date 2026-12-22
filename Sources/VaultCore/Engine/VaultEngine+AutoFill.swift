@@ -169,8 +169,15 @@ extension VaultEngine {
             if !matchedRP {
                 for u in login.uris ?? [] {
                     guard u.match != .never,
+                          u.match != .regex,
                           let rawURI = try? VaultCrypto.decryptOptional(u.uri, using: itemKey),
-                          let host = Self.extractExactHostWithoutPSL(from: rawURI) else {
+                          (try? VaultCrypto.isValidURIChecksum(
+                              u,
+                              decryptedURI: rawURI,
+                              usesPerItemKey: resolved.ownsKey,
+                              using: itemKey
+                          )) == true,
+                          let host = DomainNormalizer.extractHost(rawURI, includeAppSchemes: false) else {
                         continue
                     }
                     if host == normalizedRP {
@@ -668,19 +675,6 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
         cachedAutoFillLoginItems = built
         return built
-    }
-
-    private static func extractExactHostWithoutPSL(from rawURI: String) -> String? {
-        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let scheme = AutoFillURIMatcher.explicitScheme(of: trimmed)
-        if AutoFillURIMatcher.isMobileAppScheme(scheme) { return nil }
-        let candidate = scheme != nil ? trimmed : "https://\(trimmed)"
-        guard let comps = URLComponents(string: candidate), var host = comps.host?.lowercased(), !host.isEmpty else {
-            return nil
-        }
-        while host.hasSuffix(".") { host.removeLast() }
-        return host.isEmpty ? nil : host
     }
 
     private func makeAutoFillCandidate(

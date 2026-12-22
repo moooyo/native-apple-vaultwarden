@@ -420,4 +420,182 @@ struct VaultEngineTests {
         #expect(await engine.isBiometricUnlockAvailable() == false)
         #expect(await engine.keychain.isBiometricUnlockEnabled() == false)
     }
+
+    @Test("unlockWithBiometrics guards disableBiometricUnlock and account mutation against epoch change or cancellation")
+    func unlockWithBiometricsEpochGuardOnInvalidation() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-bio-epoch")
+        defer { TempTestDirectory.remove(dir) }
+        let db = VaultDatabase(directoryURL: dir)
+        let se = InMemorySecureEnclaveKeyStore()
+        let kc = KeychainStore(
+            configuration: .dataProtection(accessGroup: "test.shared", service: "test"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: se
+        )
+        let engine = VaultEngine(
+            database: db,
+            keychain: kc,
+            configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false)
+        )
+
+        let password = "MasterPassword123!"
+        let mk = try KDF.deriveMasterKey(password: password, email: "alice@example.com", parameters: .pbkdf2(iterations: 5_000))
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-bio",
+            email: "alice@example.com",
+            serverURL: "https://bio.test.example",
+            kdfConfig: .pbkdf2(iterations: 5_000),
+            protectedUserKey: protectedKey.stringValue,
+            biometricUnlockEnabled: true
+        ))
+        try await kc.enableBiometricUnlock(userKey: userKey)
+
+        // While biometric unwrap is in flight, unlock with password (advancing epoch) AND have unwrap fail with .biometricInvalidated.
+        se.injectNextUnwrapError(.biometricInvalidated)
+        se.setNextUnwrapHook {
+            _ = try? await engine.unlockWithPassword(password)
+        }
+
+        await #expect(throws: VaultCoreError.cancelled) {
+            _ = try await engine.unlockWithBiometrics()
+        }
+        // Stale biometric attempt must NOT have disabled biometric unlock or cleared the SE key.
+        #expect(await kc.isBiometricUnlockEnabled() == true)
+        #expect((try await db.loadAccount())?.biometricUnlockEnabled == true)
+    }
+
+    @Test("bulkSoftDeleteCiphers and bulkDeleteCiphersPermanently skip SQLite writes after concurrent signOut")
+    func bulkDeletePreDBEpochGuard() async throws {
+        // 1. bulkSoftDeleteCiphers racing with signOut() mid-batch must NOT write Account A's cipher back to SQLite.
+        do {
+            let host = "bulk-soft-\(UUID().uuidString.prefix(8).lowercased()).test.example"
+            let (dir, engine, userKey, password) = try makeEngine(host: host)
+            defer { TempTestDirectory.remove(dir); userKey.erase(); EngineMockURLProtocol.unregister(host: host) }
+
+            let mk = try KDF.deriveMasterKey(password: password, email: "alice@example.com", parameters: .pbkdf2(iterations: 5_000))
+            defer { mk.erase() }
+            let stretched = try KeyStretch.stretchMasterKey(mk)
+            defer { stretched.erase() }
+            let protectedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+            try await engine.database.saveAccount(StoredAccount(
+                id: "u-bulk-1",
+                email: "alice@example.com",
+                serverURL: "https://\(host)",
+                kdfConfig: .pbkdf2(iterations: 5_000),
+                protectedUserKey: protectedKey.stringValue
+            ))
+            try await engine.keychain.setRefreshToken("ref-1")
+
+            let enc1 = try VaultCrypto.encryptCipher(PlaintextCipher(body: .secureNote(.init()), name: "Note 1"), using: userKey)
+            let enc2 = try VaultCrypto.encryptCipher(PlaintextCipher(body: .secureNote(.init()), name: "Note 2"), using: userKey)
+            _ = try await engine.database.upsertCiphers([
+                CipherResponse(id: "c1", type: .secureNote, name: enc1.name, secureNote: enc1.secureNote, key: enc1.key, revisionDate: Date()),
+                CipherResponse(id: "c2", type: .secureNote, name: enc2.name, secureNote: enc2.secureNote, key: enc2.key, revisionDate: Date()),
+            ])
+
+            let (hitSecondStream, hitSecondCont) = AsyncStream.makeStream(of: Void.self)
+            let allowSecondReturn = DispatchSemaphore(value: 0)
+            EngineMockURLProtocol.register(host: host) { req, _ in
+                if req.url?.path.contains("/connect/token") == true {
+                    return (200, Data(#"{"access_token":"at-1","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+                }
+                if req.httpMethod == "PUT", req.url?.path.hasSuffix("/ciphers/c1/delete") == true {
+                    return (200, Data())
+                }
+                if req.httpMethod == "PUT", req.url?.path.hasSuffix("/ciphers/c2/delete") == true {
+                    hitSecondCont.yield()
+                    hitSecondCont.finish()
+                    _ = allowSecondReturn.wait(timeout: .now() + .seconds(5))
+                    return (200, Data())
+                }
+                return (404, Data())
+            }
+
+            _ = try await engine.unlockWithPassword(password)
+            let bulkTask = Task {
+                try await engine.bulkSoftDeleteCiphers(ids: ["c1", "c2"])
+            }
+            var hitIter = hitSecondStream.makeAsyncIterator()
+            _ = await hitIter.next()
+            await engine.signOut()
+            allowSecondReturn.signal()
+
+            await #expect(throws: VaultCoreError.self) {
+                try await bulkTask.value
+            }
+            // SQLite must NOT contain resurrected cipher `c1` after signOut() wiped the DB!
+            #expect(try await engine.database.cipher(id: "c1") == nil)
+            #expect(try await engine.database.cipher(id: "c2") == nil)
+        }
+
+        // 2. bulkDeleteCiphersPermanently racing with lock() mid-batch must NOT delete rows after epoch changed.
+        do {
+            let host = "bulk-perm-\(UUID().uuidString.prefix(8).lowercased()).test.example"
+            let (dir, engine, userKey, password) = try makeEngine(host: host)
+            defer { TempTestDirectory.remove(dir); userKey.erase(); EngineMockURLProtocol.unregister(host: host) }
+
+            let mk = try KDF.deriveMasterKey(password: password, email: "alice@example.com", parameters: .pbkdf2(iterations: 5_000))
+            defer { mk.erase() }
+            let stretched = try KeyStretch.stretchMasterKey(mk)
+            defer { stretched.erase() }
+            let protectedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+            try await engine.database.saveAccount(StoredAccount(
+                id: "u-bulk-2",
+                email: "alice@example.com",
+                serverURL: "https://\(host)",
+                kdfConfig: .pbkdf2(iterations: 5_000),
+                protectedUserKey: protectedKey.stringValue
+            ))
+            try await engine.keychain.setRefreshToken("ref-2")
+
+            let enc1 = try VaultCrypto.encryptCipher(PlaintextCipher(body: .secureNote(.init()), name: "Note 1"), using: userKey)
+            let enc2 = try VaultCrypto.encryptCipher(PlaintextCipher(body: .secureNote(.init()), name: "Note 2"), using: userKey)
+            _ = try await engine.database.upsertCiphers([
+                CipherResponse(id: "p1", type: .secureNote, name: enc1.name, secureNote: enc1.secureNote, key: enc1.key, revisionDate: Date()),
+                CipherResponse(id: "p2", type: .secureNote, name: enc2.name, secureNote: enc2.secureNote, key: enc2.key, revisionDate: Date()),
+            ])
+
+            let (hitSecondStream, hitSecondCont) = AsyncStream.makeStream(of: Void.self)
+            let allowSecondReturn = DispatchSemaphore(value: 0)
+            EngineMockURLProtocol.register(host: host) { req, _ in
+                if req.url?.path.contains("/connect/token") == true {
+                    return (200, Data(#"{"access_token":"at-2","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+                }
+                if req.httpMethod == "DELETE", req.url?.path.hasSuffix("/ciphers/p1") == true {
+                    return (200, Data())
+                }
+                if req.httpMethod == "DELETE", req.url?.path.hasSuffix("/ciphers/p2") == true {
+                    hitSecondCont.yield()
+                    hitSecondCont.finish()
+                    _ = allowSecondReturn.wait(timeout: .now() + .seconds(5))
+                    return (200, Data())
+                }
+                return (404, Data())
+            }
+
+            _ = try await engine.unlockWithPassword(password)
+            let bulkTask = Task {
+                try await engine.bulkDeleteCiphersPermanently(ids: ["p1", "p2"])
+            }
+            var hitIter = hitSecondStream.makeAsyncIterator()
+            _ = await hitIter.next()
+            await engine.lock()
+            allowSecondReturn.signal()
+
+            await #expect(throws: VaultCoreError.self) {
+                try await bulkTask.value
+            }
+            // Because lock() changed epoch before post-loop DB mutation, `p1` was not deleted from local DB post-lock.
+            #expect(try await engine.database.cipher(id: "p1") != nil)
+        }
+    }
 }

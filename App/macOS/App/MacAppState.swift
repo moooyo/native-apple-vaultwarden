@@ -104,6 +104,7 @@ final class MacAppState {
     @ObservationIgnored private var lastObservedPhase: VaultStore.Phase = .signedOut
     @ObservationIgnored private var lastObservedHotKeyEnabled: Bool = false
     @ObservationIgnored private var initialSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredEditTask: Task<Void, Never>?
     @ObservationIgnored private var preserveSelectionOnNextSidebarChange = false
     @ObservationIgnored private var isSendScreenMounted = false
     @ObservationIgnored private var pendingNewSendOnAppear = false
@@ -197,6 +198,8 @@ final class MacAppState {
         isObservingStore = false
         initialSyncTask?.cancel()
         initialSyncTask = nil
+        deferredEditTask?.cancel()
+        deferredEditTask = nil
         MacSSHApprovalCoordinator.shared.cancelActivePrompt()
         VaultClipboard.shared.clearIfOwned()
         await engine?.lock()
@@ -306,8 +309,14 @@ final class MacAppState {
     func handleContentGenerationChanged() {
         NSApp.keyWindow?.makeFirstResponder(nil)
         VaultClipboard.shared.clearIfOwned()
-        globalHotKeyManager.unregister()
+        if store?.isUnlocked == true {
+            syncGlobalHotKeyRegistration()
+        } else {
+            globalHotKeyManager.unregister()
+        }
 
+        deferredEditTask?.cancel()
+        deferredEditTask = nil
         editSheetToken?.viewModel.clear()
         editSheetToken = nil
         isImportSheetPresented = false
@@ -347,8 +356,39 @@ final class MacAppState {
 
     // MARK: - Workspace Actions
 
-    func beginCreatingNewItem() {
+    private func presentEditToken(_ makeToken: @escaping @MainActor (VaultStore) -> EditSheetToken) {
         guard let store, store.isUnlocked else { return }
+        deferredEditTask?.cancel()
+        deferredEditTask = nil
+        editSheetToken?.viewModel.clear()
+        editSheetToken = nil
+
+        if store.pendingReprompt != nil {
+            let startContentGeneration = store.contentGeneration
+            // Defer modal presentation until `RepromptPasswordSheet` clears and finishes its
+            // dismissal transition so `ItemEditSheet` is never dropped.
+            deferredEditTask = Task { @MainActor [weak self, weak store] in
+                while let store, store.pendingReprompt != nil, !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self,
+                      let store,
+                      !Task.isCancelled,
+                      store.isUnlocked,
+                      store.contentGeneration == startContentGeneration,
+                      store.pendingReprompt == nil else { return }
+                self.editSheetToken = makeToken(store)
+                self.deferredEditTask = nil
+            }
+            return
+        }
+
+        editSheetToken = makeToken(store)
+    }
+
+    func beginCreatingNewItem() {
         var type: CipherType = .login
         var folderID: String?
         var favorite = false
@@ -358,14 +398,15 @@ final class MacAppState {
         case .favorites: favorite = true
         default: break
         }
-        editSheetToken?.viewModel.clear()
-        editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID, favorite: favorite))
+        presentEditToken { store in
+            EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID, favorite: favorite))
+        }
     }
 
     func beginEditing(cipher: PlaintextCipher, repromptPassword: String? = nil) {
-        guard let store else { return }
-        editSheetToken?.viewModel.clear()
-        editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
+        presentEditToken { store in
+            EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
+        }
     }
 
     func beginEditingItem(_ item: VaultItemIndex) {

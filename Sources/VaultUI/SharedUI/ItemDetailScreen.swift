@@ -50,6 +50,7 @@ public struct ItemDetailScreen: View {
     @State private var pendingEditAfterLoad = false
     @State private var pinnedRevealedFields: Set<DetailSecretFieldKind> = []
     @State private var isLoading = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var requiresReprompt = false
     @State private var verifiedRepromptPassword: String?
     @State private var errorMessage: String?
@@ -316,26 +317,32 @@ public struct ItemDetailScreen: View {
     }
 
     private func load(repromptPassword: String? = nil) async {
+        loadGeneration &+= 1
+        let currentGen = loadGeneration
         let shouldShowInitialSpinner = (cipher == nil)
         if shouldShowInitialSpinner { isLoading = true }
         if errorMessage != nil { errorMessage = nil }
         if !pinnedRevealedFields.isEmpty { pinnedRevealedFields.removeAll() }
-        defer { if shouldShowInitialSpinner && !Task.isCancelled { isLoading = false } }
+        defer {
+            if shouldShowInitialSpinner && loadGeneration == currentGen {
+                isLoading = false
+            }
+        }
         do {
             let loaded = try await store.engine.cipherDetail(id: cipherID, repromptPassword: repromptPassword)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration == currentGen else { return }
             cipher = loaded
             requiresReprompt = loaded.reprompt != 0
             verifiedRepromptPassword = loaded.reprompt != 0 ? repromptPassword : nil
             currentTOTP = makeLocalTOTPSnapshot(for: loaded, at: Date())
         } catch VaultCoreError.repromptRequired {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration == currentGen else { return }
             cipher = nil
             currentTOTP = nil
             requiresReprompt = true
             verifiedRepromptPassword = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration == currentGen else { return }
             cipher = nil
             currentTOTP = nil
             errorMessage = VaultCoreError.map(error).localizedDescription
@@ -399,6 +406,8 @@ public struct ItemDetailScreen: View {
     }
 
     private func cancelPendingTasks() {
+        loadGeneration &+= 1
+        isLoading = false
         foregroundReloadTask?.cancel()
         foregroundReloadTask = nil
         saveTask?.cancel()

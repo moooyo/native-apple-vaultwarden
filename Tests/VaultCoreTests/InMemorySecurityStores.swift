@@ -56,6 +56,8 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
     private let lock = NSLock()
     private var keys: [KeyID: SymmetricKey] = [:]
     private var nextUnwrapError: SecurityBridgeError?
+    private var nextCheckKeyPresenceError: (any Error)?
+    private var unwrapHook: (@Sendable () async -> Void)?
     private var _unwrapCount = 0
 
     public init() {}
@@ -72,6 +74,17 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
 
     public func hasKey(tag: String, accessGroup: String) async -> Bool {
         lock.withLock { keys[KeyID(accessGroup: accessGroup, tag: tag)] != nil }
+    }
+
+    public func checkKeyPresence(tag: String, accessGroup: String) async throws -> Bool {
+        try Task.checkCancellation()
+        let injected = lock.withLock { () -> (any Error)? in
+            let err = nextCheckKeyPresenceError
+            nextCheckKeyPresenceError = nil
+            return err
+        }
+        if let injected { throw injected }
+        return lock.withLock { keys[KeyID(accessGroup: accessGroup, tag: tag)] != nil }
     }
 
     public func deleteKey(tag: String, accessGroup: String) async {
@@ -98,12 +111,15 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
         reason: String,
         fallbackTitle: String? = nil
     ) async throws -> Data {
-        let (key, injectedError): (SymmetricKey?, SecurityBridgeError?) = lock.withLock {
+        let (key, injectedError, hook): (SymmetricKey?, SecurityBridgeError?, (@Sendable () async -> Void)?) = lock.withLock {
             _unwrapCount += 1
             let err = nextUnwrapError
             nextUnwrapError = nil
-            return (keys[KeyID(accessGroup: accessGroup, tag: tag)], err)
+            let h = unwrapHook
+            unwrapHook = nil
+            return (keys[KeyID(accessGroup: accessGroup, tag: tag)], err, h)
         }
+        if let hook { await hook() }
         if let injectedError { throw injectedError }
         guard let key else { throw SecurityBridgeError.notFound }
         do {
@@ -115,6 +131,14 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
 
     public func injectNextUnwrapError(_ error: SecurityBridgeError?) {
         lock.withLock { nextUnwrapError = error }
+    }
+
+    public func injectNextCheckKeyPresenceError(_ error: (any Error)?) {
+        lock.withLock { nextCheckKeyPresenceError = error }
+    }
+
+    public func setNextUnwrapHook(_ hook: (@Sendable () async -> Void)?) {
+        lock.withLock { unwrapHook = hook }
     }
 }
 

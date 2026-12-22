@@ -7,6 +7,7 @@ import VaultBase
 /// `perform`, `uploadFile`, and `downloadToFile`.
 private final class StreamingHTTPDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     final class TaskState: @unchecked Sendable {
+        let sessionID: ObjectIdentifier
         let maximumResponseBytes: Int
         let destinationFileHandle: FileHandle?
         var buffer = Data()
@@ -18,10 +19,12 @@ private final class StreamingHTTPDelegate: NSObject, URLSessionDataDelegate, @un
         var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
 
         init(
+            sessionID: ObjectIdentifier,
             maximumResponseBytes: Int,
             destinationFileHandle: FileHandle?,
             continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
         ) {
+            self.sessionID = sessionID
             self.maximumResponseBytes = maximumResponseBytes
             self.destinationFileHandle = destinationFileHandle
             self.continuation = continuation
@@ -31,12 +34,14 @@ private final class StreamingHTTPDelegate: NSObject, URLSessionDataDelegate, @un
     private let tasks = OSAllocatedUnfairLock<[ObjectIdentifier: TaskState]>(initialState: [:])
 
     func register(
+        session: URLSession,
         task: URLSessionTask,
         maximumResponseBytes: Int,
         destinationFileHandle: FileHandle?,
         continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
     ) {
         let state = TaskState(
+            sessionID: ObjectIdentifier(session),
             maximumResponseBytes: maximumResponseBytes,
             destinationFileHandle: destinationFileHandle,
             continuation: continuation
@@ -46,6 +51,30 @@ private final class StreamingHTTPDelegate: NSObject, URLSessionDataDelegate, @un
 
     func removeUnstarted(task: URLSessionTask) -> TaskState? {
         tasks.withLock { $0.removeValue(forKey: ObjectIdentifier(task)) }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: (any Error)?) {
+        let targetSessionID = ObjectIdentifier(session)
+        let orphaned: [TaskState] = tasks.withLock { map in
+            let keys = map.compactMap { key, state in
+                state.sessionID == targetSessionID ? key : nil
+            }
+            var removed: [TaskState] = []
+            removed.reserveCapacity(keys.count)
+            for key in keys {
+                if let state = map.removeValue(forKey: key) {
+                    removed.append(state)
+                }
+            }
+            return removed
+        }
+        for state in orphaned {
+            try? state.destinationFileHandle?.close()
+            if let continuation = state.continuation {
+                state.continuation = nil
+                continuation.resume(throwing: NetworkingError.cancelled)
+            }
+        }
     }
 
     func urlSession(
@@ -316,6 +345,7 @@ public final class HTTPTransport: Sendable {
         let task = apiSession.dataTask(with: sanitized)
         return try await executeStreamingTask(
             task,
+            session: apiSession,
             maximumResponseBytes: max(0, maximumResponseBytes),
             destinationFileHandle: nil
         )
@@ -331,6 +361,7 @@ public final class HTTPTransport: Sendable {
         let task = transferSession.uploadTask(with: sanitized, fromFile: fileURL)
         return try await executeStreamingTask(
             task,
+            session: transferSession,
             maximumResponseBytes: max(0, maximumResponseBytes),
             destinationFileHandle: nil
         )
@@ -372,12 +403,12 @@ public final class HTTPTransport: Sendable {
         ) else {
             throw NetworkingError.makeTransport(code: -1, description: "Unable to create download staging file.")
         }
+        defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let fileHandle: FileHandle
         do {
             fileHandle = try FileHandle(forWritingTo: tempURL)
         } catch {
-            try? FileManager.default.removeItem(at: tempURL)
             throw NetworkingError.makeTransport(code: -1, description: error.localizedDescription)
         }
 
@@ -386,19 +417,18 @@ public final class HTTPTransport: Sendable {
         do {
             (_, http) = try await executeStreamingTask(
                 task,
+                session: transferSession,
                 maximumResponseBytes: limit,
                 destinationFileHandle: fileHandle
             )
         } catch {
             try? fileHandle.close()
-            try? FileManager.default.removeItem(at: tempURL)
             throw error
         }
 
         if (200...299).contains(http.statusCode) {
             do {
                 try await offloadBlocking {
-                    defer { try? FileManager.default.removeItem(at: tempURL) }
                     try Self.commitStagedFile(from: tempURL, to: destinationURL)
                 }
                 return (http, Data())
@@ -409,20 +439,17 @@ public final class HTTPTransport: Sendable {
             }
         } else {
             let errorBody: Data = (try? await offloadBlocking {
-                defer { try? FileManager.default.removeItem(at: tempURL) }
                 let reader = try FileHandle(forReadingFrom: tempURL)
                 defer { try? reader.close() }
                 return (try reader.read(upToCount: Self.maximumErrorBodyBytes)) ?? Data()
-            }) ?? {
-                try? FileManager.default.removeItem(at: tempURL)
-                return Data()
-            }()
+            }) ?? Data()
             return (http, errorBody)
         }
     }
 
     private func executeStreamingTask(
         _ task: URLSessionTask,
+        session: URLSession,
         maximumResponseBytes: Int,
         destinationFileHandle: FileHandle?
     ) async throws -> (Data, HTTPURLResponse) {
@@ -430,6 +457,7 @@ public final class HTTPTransport: Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.register(
+                    session: session,
                     task: task,
                     maximumResponseBytes: maximumResponseBytes,
                     destinationFileHandle: destinationFileHandle,
@@ -442,6 +470,10 @@ public final class HTTPTransport: Sendable {
                     }
                     state.started = true
                     task.resume()
+                    if invalidated.withLock({ $0 }) {
+                        state.cancelled = true
+                        task.cancel()
+                    }
                     return false
                 }
                 if shouldAbort {

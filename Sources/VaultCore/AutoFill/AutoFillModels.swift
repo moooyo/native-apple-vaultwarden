@@ -232,7 +232,11 @@ public enum AutoFillURIMatcher {
                 let entryPort = explicitNonDefaultPort(of: trimmedEntry, explicitScheme: entryScheme)
                 if queryHasScheme {
                     guard entryPort == queryPort, !trimmedEntry.isEmpty else { continue }
-                    let normalizedEntry = normalizeSchemeAndHost(trimmedEntry, explicitScheme: entryScheme)
+                    let normalizedEntry = normalizeSchemeAndHost(
+                        trimmedEntry,
+                        explicitScheme: entryScheme,
+                        defaultSchemeToHTTPS: true
+                    )
                     if normalizedQueryForCompare.hasPrefix(normalizedEntry) {
                         return URIMatchResult(host: host, isExactHost: true)
                     }
@@ -244,7 +248,11 @@ public enum AutoFillURIMatcher {
                 guard !crossSchemeMismatch, let host = entry.host else { continue }
                 let entryPort = explicitNonDefaultPort(of: trimmedEntry, explicitScheme: entryScheme)
                 if queryHasScheme {
-                    let normalizedEntry = normalizeSchemeAndHost(trimmedEntry, explicitScheme: entryScheme)
+                    let normalizedEntry = normalizeSchemeAndHost(
+                        trimmedEntry,
+                        explicitScheme: entryScheme,
+                        defaultSchemeToHTTPS: true
+                    )
                     if normalizedQueryForCompare == normalizedEntry {
                         return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
                     }
@@ -301,17 +309,28 @@ public enum AutoFillURIMatcher {
         return port
     }
 
-    /// Lowercases scheme and host while preserving path/query/fragment casing for `.startsWith`/`.exact`.
-    private static func normalizeSchemeAndHost(_ raw: String, explicitScheme: String?) -> String {
+    /// Normalizes scheme, host (lowercased, trailing dots stripped), default ports, and root-only `"/"`
+    /// path while preserving path/query/fragment casing for `.startsWith` / `.exact` matching.
+    private static func normalizeSchemeAndHost(
+        _ raw: String,
+        explicitScheme: String?,
+        defaultSchemeToHTTPS: Bool = false
+    ) -> String {
         let candidate = explicitScheme != nil ? raw : "https://\(raw)"
         guard var comps = URLComponents(string: candidate) else { return raw }
         if let scheme = comps.scheme { comps.scheme = scheme.lowercased() }
-        if let host = comps.host { comps.host = host.lowercased() }
+        if var host = comps.host?.lowercased() {
+            while host.hasSuffix(".") { host.removeLast() }
+            comps.host = host
+        }
         if (comps.scheme == "https" && comps.port == 443) || (comps.scheme == "http" && comps.port == 80) {
             comps.port = nil
         }
+        if comps.percentEncodedPath == "/" {
+            comps.percentEncodedPath = ""
+        }
         guard let formatted = comps.string else { return raw }
-        if explicitScheme == nil, formatted.hasPrefix("https://") {
+        if explicitScheme == nil && !defaultSchemeToHTTPS, formatted.hasPrefix("https://") {
             return String(formatted.dropFirst("https://".count))
         }
         return formatted

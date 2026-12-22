@@ -47,6 +47,7 @@ final class IOSCompositionRoot {
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     @ObservationIgnored private var currentPhase: ScenePhase = .background
     @ObservationIgnored private var didEnterBackground = false
+    @ObservationIgnored private var needsEngineResume = false
     @ObservationIgnored private var didJustBootstrap = false
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
@@ -158,16 +159,22 @@ final class IOSCompositionRoot {
             guard assertion.taskID != .invalid else { return }
             assertion.expired = true
             assertion.task?.cancel()
-            guard let self, let database = self.database else {
+            guard let self, let database = self.database, self.currentPhase != .active else {
                 assertion.endIfNeeded()
                 return
             }
             self.didEnterBackground = true
+            self.needsEngineResume = true
             self.timeoutCoordinator?.stop()
             self.store?.suspendForBackground()
-            Task(priority: .userInitiated) {
+            let previous = self.lifecycleTask
+            let expireTask = Task(priority: .userInitiated) {
                 await database.suspendForBackground()
                 assertion.endIfNeeded()
+            }
+            self.lifecycleTask = Task { @MainActor in
+                await expireTask.value
+                await previous?.value
             }
         }
 
@@ -191,6 +198,7 @@ final class IOSCompositionRoot {
     private func handleBackgroundTeardown(event: AutoLockSystemEvent) async {
         foregroundReady = false
         didEnterBackground = true
+        needsEngineResume = true
         // Stop every timer/stream BEFORE suspending SQLite so nothing can reopen the file handle
         // while iOS suspends the process (`0xdead10cc` prevention).
         timeoutCoordinator?.stop()
@@ -233,12 +241,13 @@ final class IOSCompositionRoot {
         guard currentPhase == .active else { return }
         foregroundReady = true
 
-        if returningFromBackground {
+        if needsEngineResume {
             if store.isUnlocked {
                 await engine.resumeBackgroundWork()
             } else if case .locked = store.phase {
                 await store.refreshSyncStatus()
             }
+            needsEngineResume = false
         }
     }
 

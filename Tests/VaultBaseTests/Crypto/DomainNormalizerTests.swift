@@ -192,7 +192,8 @@ struct DomainNormalizerTests {
         #expect(DomainNormalizer.normalizeURI("iosapp://com.example.app...") == nil)
         #expect(DomainNormalizer.normalizeURI("iosapp://com.example.app.") == NormalizedDomain(host: "com.example.app", registrableDomain: "com.example.app"))
 
-        // IPv4 invalid octal (`08.0.0.1`) and >32-bit integers (`4294967296`, `0x17f000001`) must be rejected.
+        // IPv4 invalid octal (`08.0.0.1`) and >32-bit integers (`4294967296`, `0x17f000001`) must be rejected
+        // by canonicalizeIPAddress AND by normalizeRPID / normalizeDomain / extractHost (WHATWG URL §3.5 "ends in a number").
         #expect(DomainNormalizer.canonicalizeIPAddress("08.0.0.1") == nil)
         #expect(DomainNormalizer.canonicalizeIPAddress("4294967296") == nil)
         #expect(DomainNormalizer.canonicalizeIPAddress("0x17f000001") == nil)
@@ -201,6 +202,23 @@ struct DomainNormalizerTests {
         #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%EN0") == "fe80::1%en0")
         #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%") == nil)
         #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%bad/zone") == nil)
+
+        #expect(DomainNormalizer.normalizeRPID("4294967296") == nil)
+        #expect(DomainNormalizer.normalizeRPID("0x17f000001") == nil)
+        #expect(DomainNormalizer.normalizeRPID("08.0.0.1") == nil)
+        #expect(DomainNormalizer.normalizeRPID("127.0.0.256") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://08.0.0.1") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://4294967296") == nil)
+        #expect(DomainNormalizer.normalizeRPID("example.0x1") == nil)
+        #expect(DomainNormalizer.normalizeRPID("example.123") == nil)
+        #expect(DomainNormalizer.normalizeDomain("https://08.0.0.1") == nil)
+        #expect(DomainNormalizer.normalizeDomain("https://4294967296") == nil)
+        #expect(DomainNormalizer.normalizeDomain("https://0x17f000001") == nil)
+        #expect(DomainNormalizer.normalizeDomain("https://127.0.0.256") == nil)
+        #expect(DomainNormalizer.extractHost("https://08.0.0.1") == nil)
+        // Numeric / hex non-terminal labels remain valid DNS hostnames and RP IDs.
+        #expect(DomainNormalizer.normalizeRPID("123.example.com") == "123.example.com")
+        #expect(DomainNormalizer.normalizeRPID("0xdeadbeef.example.com") == "0xdeadbeef.example.com")
 
         // extractHost extracts normalized host, canonical IPs, and optional app IDs cleanly.
         #expect(DomainNormalizer.extractHost("https://Login.GitHub.COM:443/signin") == "login.github.com")

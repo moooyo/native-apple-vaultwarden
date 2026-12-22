@@ -1068,7 +1068,7 @@ public struct SendEditSheet: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
-                clearSensitiveFields()
+                password = ""
             }
         }
         .onDisappear {

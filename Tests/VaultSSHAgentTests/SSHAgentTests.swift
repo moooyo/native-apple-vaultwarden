@@ -1122,7 +1122,7 @@ struct SSHAgentTests {
 
     @Test("session-bind@openssh.com verifies Ed25519/ECDSA/RSA host keys and scopes approvals by (key, host)")
     func sessionBindVerificationAndHostScopedApprovals() async throws {
-        func buildEd25519HostBind(key: Curve25519.Signing.PrivateKey, sessionID: Data, forwarding: Bool) throws -> (payload: Data, fingerprint: String) {
+        func buildEd25519HostBind(key: Curve25519.Signing.PrivateKey, sessionID: Data, forwarding: Bool) throws -> (payload: Data, fingerprint: String, hostBlob: Data) {
             var pubW = SSHWireWriter()
             pubW.writeString("ssh-ed25519")
             pubW.writeLengthPrefixed(key.publicKey.rawRepresentation)
@@ -1138,13 +1138,13 @@ struct SSHAgentTests {
             bindW.writeLengthPrefixed(sessionID)
             bindW.writeLengthPrefixed(sigW.data)
             bindW.writeByte(forwarding ? 1 : 0)
-            return (bindW.data, SSHPublicKey.sha256Fingerprint(for: hostBlob))
+            return (bindW.data, SSHPublicKey.sha256Fingerprint(for: hostBlob), hostBlob)
         }
 
         // 1. Unit-verify Ed25519, ECDSA P-256, RSA-2048, OpenSSH host cert, multi-hop chain, and PROTOCOL.agent §4.7.
         let edKey = Curve25519.Signing.PrivateKey()
         let sid = Data("session-id-32-bytes-0123456789ab".utf8)
-        let (edPayload, edFP) = try buildEd25519HostBind(key: edKey, sessionID: sid, forwarding: false)
+        let (edPayload, edFP, _) = try buildEd25519HostBind(key: edKey, sessionID: sid, forwarding: false)
         var state = SSHSessionBindState()
         #expect(state.apply(payload: edPayload) == true)
         #expect(state.hostFingerprint == edFP)
@@ -1153,7 +1153,7 @@ struct SSHAgentTests {
         #expect(state.authorizationScopeKey == "local:\(edFP)")
 
         // PROTOCOL.agent §4.7: once a non-forwarding bind (forwarding == 0) is accepted, any further bind MUST be rejected.
-        let (secondEdPayload, _) = try buildEd25519HostBind(key: edKey, sessionID: Data("sid-2".utf8), forwarding: true)
+        let (secondEdPayload, _, _) = try buildEd25519HostBind(key: edKey, sessionID: Data("sid-2".utf8), forwarding: true)
         #expect(state.apply(payload: secondEdPayload) == false)
         #expect(state.hops.count == 1)
         #expect(state.isForwarding == false)
@@ -1201,7 +1201,7 @@ struct SSHAgentTests {
 
         // Second hop (non-forwarding target) preserves full hop chain in authorizationScopeKey and cannot clear isForwarding.
         let targetSID = Data("target-hop-session-id-0123456789".utf8)
-        let (targetBind, _) = try buildEd25519HostBind(key: edKey, sessionID: targetSID, forwarding: false)
+        let (targetBind, _, _) = try buildEd25519HostBind(key: edKey, sessionID: targetSID, forwarding: false)
         #expect(multiHop.apply(payload: targetBind) == true)
         #expect(multiHop.isForwarding == true)
         #expect(multiHop.hostFingerprint == edFP)
@@ -1372,23 +1372,31 @@ struct SSHAgentTests {
         let sidA2 = Data("sid-a-2".utf8)
         let sidB1 = Data("sid-b-1".utf8)
         let sidAFwd = Data("sid-a-fwd".utf8)
-        let (bindA1, _) = try buildEd25519HostBind(key: hostA, sessionID: sidA1, forwarding: false)
-        let (bindA2, _) = try buildEd25519HostBind(key: hostA, sessionID: sidA2, forwarding: false)
-        let (bindB1, _) = try buildEd25519HostBind(key: hostB, sessionID: sidB1, forwarding: false)
-        let (bindAFwd, _) = try buildEd25519HostBind(key: hostA, sessionID: sidAFwd, forwarding: true)
+        let sidDownstream = Data("sid-downstream-legacy".utf8)
+        let sidMultiTarget = Data("sid-multi-target".utf8)
+        let (bindA1, _, hostABlob) = try buildEd25519HostBind(key: hostA, sessionID: sidA1, forwarding: false)
+        let (bindA2, _, _) = try buildEd25519HostBind(key: hostA, sessionID: sidA2, forwarding: false)
+        let (bindB1, _, hostBBlob) = try buildEd25519HostBind(key: hostB, sessionID: sidB1, forwarding: false)
+        let (bindAFwd, _, _) = try buildEd25519HostBind(key: hostA, sessionID: sidAFwd, forwarding: true)
+        let (bindMultiTarget, _, _) = try buildEd25519HostBind(key: hostB, sessionID: sidMultiTarget, forwarding: false)
 
-        // Connection 1 -> Host A (local): prompts once (count = 1).
+        // Connection 1 -> Host A (local, forwarding == 0): prompts once (count = 1).
         let fd1 = Self.connectUnixSocket(at: sockPath)
         #expect(fd1 >= 0)
         defer { Darwin.close(fd1) }
         #expect(try sendSessionBind(fd: fd1, payload: bindA1) == SSHAgentMessageType.success)
-        // Mismatched session_id on bound connection MUST be rejected without prompting.
+        // Mismatched session_id, SSHSIG, generic, and mismatched hostbound hostKey MUST be rejected without prompting.
         let wrongSIDUserauth = Self.makeUserauthPayload(sessionID: Data("wrong-sid".utf8), user: "deploy", keyBlob: pubBlob)
         #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: wrongSIDUserauth)).first == SSHAgentMessageType.failure)
+        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: Self.makeSSHSIGPayload(namespace: "git"))).first == SSHAgentMessageType.failure)
+        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: Data("arbitrary".utf8))).first == SSHAgentMessageType.failure)
+        let wrongHostBound = Self.makeUserauthPayload(sessionID: sidA1, user: "deploy", keyBlob: pubBlob, hostKeyBlob: hostBBlob)
+        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: wrongHostBound)).first == SSHAgentMessageType.failure)
         #expect(promptCounter.current == 0)
 
-        let userauthA1 = Self.makeUserauthPayload(sessionID: sidA1, user: "deploy", keyBlob: pubBlob)
-        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: userauthA1)).first == SSHAgentMessageType.signResponse)
+        // Matching hostbound userauth succeeds and caches.
+        let rightHostBound = Self.makeUserauthPayload(sessionID: sidA1, user: "deploy", keyBlob: pubBlob, hostKeyBlob: hostABlob)
+        #expect(try Self.sendFrame(fd: fd1, payload: makeSignPayload(data: rightHostBound)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 1)
 
         // Connection 2 -> Same Host A (local, new connection): hits (key, hostA) cache without prompting (count = 1).
@@ -1409,21 +1417,53 @@ struct SSHAgentTests {
         #expect(try Self.sendFrame(fd: fd3, payload: makeSignPayload(data: userauthB1)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 2)
 
-        // Connection 4 -> Host A via agent forwarding (`ssh -A`): isolated from local direct auth (count = 3),
-        // and rejects arbitrary/non-userauth payloads and mismatched session_ids.
+        // Connection 4 -> Unbound forwarded hop (`ssh -A bastion`, forwarding == 1 with no subsequent forwarding == 0):
+        // - Rejects `.generic` and upstream session replay (`sidAFwd`) without prompting.
+        // - Allows `.sshsig` (remote `git commit -S`) and distinct downstream `.userauth` (OpenSSH < 8.9 / libssh2)
+        //   with caching DISABLED (every request prompts).
         let fd4 = Self.connectUnixSocket(at: sockPath)
         #expect(fd4 >= 0)
         defer { Darwin.close(fd4) }
         #expect(try sendSessionBind(fd: fd4, payload: bindAFwd) == SSHAgentMessageType.success)
-        // Non-userauth / arbitrary payload on forwarded bind MUST be rejected.
         #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: Data("arbitrary-payload".utf8))).first == SSHAgentMessageType.failure)
-        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: Self.makeSSHSIGPayload(namespace: "git"))).first == SSHAgentMessageType.failure)
-        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: userauthA1)).first == SSHAgentMessageType.failure)
+        let upstreamReplay = Self.makeUserauthPayload(sessionID: sidAFwd, user: "deploy", keyBlob: pubBlob)
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: upstreamReplay)).first == SSHAgentMessageType.failure)
         #expect(promptCounter.current == 2)
 
-        let userauthAFwd = Self.makeUserauthPayload(sessionID: sidAFwd, user: "deploy", keyBlob: pubBlob)
-        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: userauthAFwd)).first == SSHAgentMessageType.signResponse)
+        let remoteGitSig = Self.makeSSHSIGPayload(namespace: "git")
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: remoteGitSig)).first == SSHAgentMessageType.signResponse)
         #expect(promptCounter.current == 3)
+        // Caching is disabled on unbound forwarded hops: second identical SSHSIG MUST prompt again (count = 4).
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: remoteGitSig)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 4)
+
+        let downstreamUserauth = Self.makeUserauthPayload(sessionID: sidDownstream, user: "deploy", keyBlob: pubBlob)
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: downstreamUserauth)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 5)
+        // Caching is disabled on unbound forwarded hops: second downstream userauth MUST prompt again (count = 6).
+        #expect(try Self.sendFrame(fd: fd4, payload: makeSignPayload(data: downstreamUserauth)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 6)
+
+        // Connection 5 -> Multi-hop bound chain: bastion (forwarding == 1) -> target Host B (forwarding == 0).
+        // Final hop is `!last.isForwarding`: rejects upstream `sidAFwd`, SSHSIG, and wrong hostbound key,
+        // accepts `sidMultiTarget` + Host B key, and caches scoped to `forwarded:<A>-><B>`.
+        let fd5 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd5 >= 0)
+        defer { Darwin.close(fd5) }
+        #expect(try sendSessionBind(fd: fd5, payload: bindAFwd) == SSHAgentMessageType.success)
+        #expect(try sendSessionBind(fd: fd5, payload: bindMultiTarget) == SSHAgentMessageType.success)
+        #expect(try Self.sendFrame(fd: fd5, payload: makeSignPayload(data: upstreamReplay)).first == SSHAgentMessageType.failure)
+        #expect(try Self.sendFrame(fd: fd5, payload: makeSignPayload(data: remoteGitSig)).first == SSHAgentMessageType.failure)
+        let wrongMultiHost = Self.makeUserauthPayload(sessionID: sidMultiTarget, user: "deploy", keyBlob: pubBlob, hostKeyBlob: hostABlob)
+        #expect(try Self.sendFrame(fd: fd5, payload: makeSignPayload(data: wrongMultiHost)).first == SSHAgentMessageType.failure)
+        #expect(promptCounter.current == 6)
+
+        let rightMultiHost = Self.makeUserauthPayload(sessionID: sidMultiTarget, user: "deploy", keyBlob: pubBlob, hostKeyBlob: hostBBlob)
+        #expect(try Self.sendFrame(fd: fd5, payload: makeSignPayload(data: rightMultiHost)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 7)
+        // Second identical request on the bound multi-hop chain hits cache (count stays 7).
+        #expect(try Self.sendFrame(fd: fd5, payload: makeSignPayload(data: rightMultiHost)).first == SSHAgentMessageType.signResponse)
+        #expect(promptCounter.current == 7)
     }
 
     @Test("acquirePromptSlot cancellation with multiple queued waiters never deadlocks")
@@ -1631,6 +1671,175 @@ struct SSHAgentTests {
         let afterAsk = await server.activeApprovalSummary()
         #expect(afterAsk.untilVaultLocksCount == 0)
         #expect(afterAsk.timedRemainingSeconds.isEmpty)
+    }
+
+    @Test("Concurrent SIGN_REQUEST re-fetches liveCipher after prompt slot wait and never caches approvals for deleted or reprompt-escalated ciphers")
+    func concurrentSignRequestTOCTOUPrevention() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/ov-ssh-toctou-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("agent.sock").path
+        let db = VaultDatabase(directoryURL: dir)
+        let password = "MasterPassword123!"
+        let email = "toctou@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: password, email: email, parameters: kdf)
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        let userKey = try SymmetricCryptoKey.random()
+        let protectedUserKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        defer { mk.erase(); stretched.erase(); userKey.erase() }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-toctou",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUserKey.stringValue
+        ))
+
+        let (pem, pubLine, _, pubBlob) = Self.makeOpenSSHEd25519PEM(comment: "toctou-key")
+        let draft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: pem,
+                publicKey: pubLine,
+                keyFingerprint: SSHPublicKey.sha256Fingerprint(for: pubBlob)
+            )),
+            name: "TOCTOU Key"
+        )
+        let encReq = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let baseCipher = CipherResponse(
+            id: "ssh-toctou-1",
+            type: .sshKey,
+            name: encReq.name,
+            reprompt: 0,
+            sshKey: encReq.sshKey,
+            key: encReq.key,
+            revisionDate: Date()
+        )
+        _ = try await db.upsertCipher(baseCipher)
+
+        let (promptEnteredStream, promptEnteredCont) = AsyncStream.makeStream(of: Void.self)
+        actor ReleaseGate {
+            private var permits = 0
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func waitNext() async {
+                if permits > 0 {
+                    permits -= 1
+                    return
+                }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+            func signal() {
+                if !waiters.isEmpty {
+                    waiters.removeFirst().resume()
+                } else {
+                    permits += 1
+                }
+            }
+        }
+        let releaseGate = ReleaseGate()
+        final class AtomicCallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+        }
+        let callCounter = AtomicCallCounter()
+        let engine = VaultEngine(database: db, configuration: VaultEngine.Configuration(enableAutomaticBackgroundSync: false))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: sockPath, bitwardenCompatSocketPath: nil, approvalTimeout: .seconds(5)),
+            database: db,
+            engine: engine,
+            approvalPolicy: .cache1Hour,
+            approvalHandler: { _ in
+                let call = callCounter.next()
+                if call == 1 || call == 3 {
+                    promptEnteredCont.yield()
+                    await releaseGate.waitNext()
+                }
+                return SSHApprovalDecision(approved: true, ttl: .cache1Hour)
+            }
+        )
+        await engine.setSSHAgentManager(server)
+        _ = try await engine.unlockWithPassword(password)
+        _ = try await engine.setSSHAgentEnabled(true)
+        defer { Task { await engine.stopSSHAgentForTeardown() } }
+
+        let sigPayload = Self.makeSSHSIGPayload(namespace: "git")
+        var signW = SSHWireWriter()
+        signW.writeByte(SSHAgentMessageType.signRequest)
+        signW.writeLengthPrefixed(pubBlob)
+        signW.writeLengthPrefixed(sigPayload)
+        signW.writeUInt32(0)
+        let signReq = signW.data
+
+        var promptIter = promptEnteredStream.makeAsyncIterator()
+
+        // Case 1: Soft-delete cipher while req1's prompt is open and req2 is waiting on acquirePromptSlot().
+        let fd1 = Self.connectUnixSocket(at: sockPath)
+        let fd2 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd1 >= 0 && fd2 >= 0)
+        defer { Darwin.close(fd1); Darwin.close(fd2) }
+
+        let req1 = Task.detached { try Self.sendFrame(fd: fd1, payload: signReq).first }
+        _ = await promptIter.next()
+
+        let req2 = Task.detached { try Self.sendFrame(fd: fd2, payload: signReq).first }
+        try await Task.sleep(for: .milliseconds(40))
+
+        let deletedCipher = CipherResponse(
+            id: baseCipher.id,
+            type: .sshKey,
+            name: baseCipher.name,
+            reprompt: 0,
+            sshKey: baseCipher.sshKey,
+            key: baseCipher.key,
+            revisionDate: Date(),
+            deletedDate: Date()
+        )
+        _ = try await db.upsertCipher(deletedCipher)
+        await releaseGate.signal()
+
+        #expect(try await req1.value == SSHAgentMessageType.failure)
+        #expect(try await req2.value == SSHAgentMessageType.failure)
+        let summaryAfterDelete = await server.activeApprovalSummary()
+        #expect(summaryAfterDelete.untilVaultLocksCount == 0)
+        #expect(summaryAfterDelete.timedRemainingSeconds.isEmpty)
+
+        // Case 2: Restore cipher (reprompt == 0), then escalate to reprompt == 1 while req3's prompt is open
+        // and req4 is queued on acquirePromptSlot() -> both must fail and NO approval may be cached.
+        _ = try await db.upsertCipher(baseCipher)
+        await server.refreshPublicIdentities()
+
+        let fd3 = Self.connectUnixSocket(at: sockPath)
+        let fd4 = Self.connectUnixSocket(at: sockPath)
+        #expect(fd3 >= 0 && fd4 >= 0)
+        defer { Darwin.close(fd3); Darwin.close(fd4) }
+
+        let req3 = Task.detached { try Self.sendFrame(fd: fd3, payload: signReq).first }
+        _ = await promptIter.next()
+
+        let req4 = Task.detached { try Self.sendFrame(fd: fd4, payload: signReq).first }
+        try await Task.sleep(for: .milliseconds(40))
+
+        let repromptCipher = CipherResponse(
+            id: baseCipher.id,
+            type: .sshKey,
+            name: baseCipher.name,
+            reprompt: 1,
+            sshKey: baseCipher.sshKey,
+            key: baseCipher.key,
+            revisionDate: Date()
+        )
+        _ = try await db.upsertCipher(repromptCipher)
+        await releaseGate.signal()
+
+        #expect(try await req3.value == SSHAgentMessageType.failure)
+        #expect(try await req4.value == SSHAgentMessageType.failure)
+        let summaryAfterReprompt = await server.activeApprovalSummary()
+        #expect(summaryAfterReprompt.untilVaultLocksCount == 0)
+        #expect(summaryAfterReprompt.timedRemainingSeconds.isEmpty)
+        promptEnteredCont.finish()
     }
 }
 #endif

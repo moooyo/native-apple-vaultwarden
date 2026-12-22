@@ -18,6 +18,51 @@ private final class UIStubKeychainItemStore: KeychainItemStore, @unchecked Senda
     func remove(account: String, accessGroup: String) async throws { _ = lock.withLock { storage.removeValue(forKey: account) } }
 }
 
+private final class UIStubSecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: Set<String> = []
+    private var nextUnwrapError: SecurityBridgeError?
+
+    func injectNextUnwrapError(_ error: SecurityBridgeError?) {
+        lock.withLock { nextUnwrapError = error }
+    }
+
+    func createBiometricKey(tag: String, accessGroup: String) async throws {
+        _ = lock.withLock { keys.insert("\(accessGroup)|\(tag)") }
+    }
+
+    func hasKey(tag: String, accessGroup: String) async -> Bool {
+        lock.withLock { keys.contains("\(accessGroup)|\(tag)") }
+    }
+
+    func deleteKey(tag: String, accessGroup: String) async {
+        _ = lock.withLock { keys.remove("\(accessGroup)|\(tag)") }
+    }
+
+    func wrap(_ plaintext: Data, tag: String, accessGroup: String) async throws -> Data {
+        let present = lock.withLock { keys.contains("\(accessGroup)|\(tag)") }
+        guard present else { throw SecurityBridgeError.notFound }
+        return plaintext
+    }
+
+    func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String?
+    ) async throws -> Data {
+        let (present, err): (Bool, SecurityBridgeError?) = lock.withLock {
+            let e = nextUnwrapError
+            nextUnwrapError = nil
+            return (keys.contains("\(accessGroup)|\(tag)"), e)
+        }
+        if let err { throw err }
+        guard present else { throw SecurityBridgeError.notFound }
+        return ciphertext
+    }
+}
+
 private final class UIStubVaultURLProtocol: URLProtocol, @unchecked Sendable {
     static let cipherID = "sample-login"
 
@@ -749,5 +794,198 @@ struct VaultUIScreenTests {
         #expect(OTPRingMath.isResetting(fraction: 29.5 / 30.0, previousFraction: 29.8 / 30.0) == false)
         #expect(OTPRingMath.isResetting(fraction: 29.8 / 30.0, previousFraction: 0.2 / 30.0) == true)
         #expect(OTPRingMath.isResetting(fraction: 1.0, previousFraction: nil) == true)
+    }
+
+    @Test("LoginViewModel 2FA monotonic deadline expires across app suspension without relying on sleep timer")
+    func loginViewModelTwoFactorMonotonicDeadlineAcrossSuspension() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: ContinuousClock.Instant = .now
+            func now() -> ContinuousClock.Instant { lock.withLock { current } }
+            func advance(by duration: Duration) { lock.withLock { current = current.advanced(by: duration) } }
+        }
+
+        final class TwoFactorStubProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+
+            override func startLoading() {
+                let url = request.url!
+                let (status, body): (Int, String) = switch (request.httpMethod, url.path) {
+                case ("POST", "/identity/accounts/prelogin"):
+                    (200, #"{"kdf":0,"kdfIterations":5000}"#)
+                case ("POST", "/identity/connect/token"):
+                    (
+                        400,
+                        #"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"],"TwoFactorProviders2":{"0":null}}"#
+                    )
+                default:
+                    (404, "{}")
+                }
+                client?.urlProtocol(
+                    self,
+                    didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    cacheStoragePolicy: .notAllowed
+                )
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-2fa-deadline-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [TwoFactorStubProtocol.self]
+        let engine = VaultEngine(
+            database: VaultDatabase(directoryURL: root),
+            keychain: KeychainStore(configuration: .dataProtection(accessGroup: "test.ui", service: "test.2fa.deadline"), itemStore: UIStubKeychainItemStore()),
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: .init(urlSessionConfiguration: session, enableAutomaticBackgroundSync: false)
+        )
+        let store = VaultStore(engine: engine)
+        let suiteName = "ov-2fa-deadline-prefs-\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suiteName)!
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+
+        let clock = FakeClock()
+        let vm = LoginViewModel(
+            store: store,
+            preferences: prefs,
+            initialServerURL: "https://vault.example.com",
+            twoFactorBackgroundGraceDuration: .seconds(120),
+            now: { clock.now() }
+        )
+        vm.email = "user@example.com"
+        vm.password = "CorrectPassword!"
+        vm.customHeadersText = "X-Test: secret"
+        _ = await vm.submit()
+        #expect(vm.twoFactorChallenge != nil)
+        #expect(vm.hasPendingTwoFactorPassword == true)
+
+        // Returning before the 120s deadline preserves 2FA state.
+        vm.handleScenePhaseChange(isActive: false, isBackground: true)
+        clock.advance(by: .seconds(60))
+        vm.handleScenePhaseChange(isActive: true, isBackground: false)
+        #expect(vm.twoFactorChallenge != nil)
+        #expect(vm.hasPendingTwoFactorPassword == true)
+        #expect(vm.errorMessage == nil)
+
+        // Simulating OS suspension past the 120s monotonic deadline immediately expires 2FA on foreground return.
+        vm.handleScenePhaseChange(isActive: false, isBackground: true)
+        clock.advance(by: .seconds(121))
+        vm.handleScenePhaseChange(isActive: true, isBackground: false)
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.hasPendingTwoFactorPassword == false)
+        #expect(vm.hasPendingCustomHeaders == false)
+        #expect(vm.errorMessage != nil)
+
+        #if os(macOS)
+        // On macOS, losing active focus (.inactive) also enforces the 120s monotonic deadline.
+        vm.password = "CorrectPassword!"
+        _ = await vm.submit()
+        #expect(vm.twoFactorChallenge != nil)
+        vm.handleScenePhaseChange(isActive: false, isBackground: false)
+        clock.advance(by: .seconds(121))
+        vm.handleScenePhaseChange(isActive: true, isBackground: false)
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.hasPendingTwoFactorPassword == false)
+        #expect(vm.errorMessage != nil)
+        #endif
+    }
+
+    @Test("VaultStore.refreshAll atomically updates phase, projections, and contentGeneration under concurrent calls")
+    func vaultStoreRefreshAllAtomicContentGeneration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-atomic-gen-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        await store.lock()
+        let lockedGen = store.contentGeneration
+        #expect(!store.isUnlocked)
+        #expect(store.allItems.isEmpty)
+
+        // Unlock engine directly and fire overlapping refreshAll() calls; contentGeneration must bump exactly once.
+        _ = try await store.engine.unlockWithPassword(Self.fixturePassword)
+        let r1 = Task { @MainActor in await store.refreshAll() }
+        let r2 = Task { @MainActor in await store.refreshAll() }
+        await r1.value
+        await r2.value
+
+        #expect(store.isUnlocked)
+        #expect(store.contentGeneration == lockedGen + 1)
+        #expect(store.allItems.map(\.id) == [UIStubVaultURLProtocol.cipherID])
+
+        // Lock engine directly and fire overlapping refreshAll() calls; contentGeneration must bump again cleanly.
+        await store.engine.lock()
+        let l1 = Task { @MainActor in await store.refreshAll() }
+        let l2 = Task { @MainActor in await store.refreshAll() }
+        await l1.value
+        await l2.value
+
+        #expect(!store.isUnlocked)
+        #expect(store.contentGeneration == lockedGen + 2)
+        #expect(store.allItems.isEmpty)
+    }
+
+    @Test("VaultStore.unlockWithBiometrics refreshes biometricAvailable immediately on biometricInvalidated")
+    func vaultStoreUnlockWithBiometricsRefreshesOnInvalidation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-bio-inv-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = VaultDatabase(directoryURL: root)
+        let secureEnclave = UIStubSecureEnclaveKeyStore()
+        let keychain = KeychainStore(
+            configuration: .dataProtection(accessGroup: "test.ui", service: "test.bio.inv"),
+            itemStore: UIStubKeychainItemStore(),
+            secureEnclave: secureEnclave
+        )
+        let engine = VaultEngine(
+            database: database,
+            keychain: keychain,
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: .init(enableAutomaticBackgroundSync: false)
+        )
+        let email = "bio@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let masterKey = try KDF.deriveMasterKey(password: Self.fixturePassword, email: email, parameters: kdf)
+        defer { masterKey.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
+        defer { stretched.erase() }
+        let userKey = try UIStubVaultURLProtocol.fixtureKey()
+        defer { userKey.erase() }
+        let wrappedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        try await database.saveAccount(.init(id: "bio", email: email, serverURL: "https://vault.example.com", kdfConfig: kdf, protectedUserKey: wrappedKey.stringValue))
+
+        let store = VaultStore(engine: engine)
+        await store.bootstrap()
+        defer { store.suspendForBackground() }
+
+        try await store.unlockWithPassword(Self.fixturePassword)
+        try await store.engine.enableBiometricUnlock()
+        await store.refreshAll()
+        #expect(store.biometricAvailable == true)
+        #expect(store.activeAccount?.biometricUnlockEnabled == true)
+
+        await store.lock()
+        #expect(!store.isUnlocked)
+        #expect(store.biometricAvailable == true)
+        #expect(store.activeAccount?.biometricUnlockEnabled == true)
+
+        secureEnclave.injectNextUnwrapError(.biometricInvalidated)
+        var caughtError: VaultCoreError?
+        do {
+            try await store.unlockWithBiometrics()
+        } catch let error as VaultCoreError {
+            caughtError = error
+        }
+
+        #expect(caughtError == .securityBridge(.biometricInvalidated))
+        #expect(store.biometricAvailable == false)
+        #expect(store.activeAccount?.biometricUnlockEnabled == false)
     }
 }
