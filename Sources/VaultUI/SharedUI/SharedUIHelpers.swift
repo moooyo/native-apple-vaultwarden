@@ -303,17 +303,6 @@ extension GeneratorMode {
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
-extension UsernameStrategy {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .randomWord: "Random Word"
-        case .plusAddressedEmail: "Plus-Addressed Email"
-        case .catchAllEmail: "Catch-All Email"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
 extension TimeoutAction {
     var localizationKey: LocalizedStringKey { self == .lock ? "Lock Vault" : "Sign Out" }
     var labelText: Text { Text(localizationKey, bundle: .module) }

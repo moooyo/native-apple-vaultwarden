@@ -41,6 +41,14 @@ public struct SendFileModel: Codable, Sendable, Equatable {
         self.size = size
         self.sizeName = sizeName
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.fileName = try container.decodeIfPresent(EncString.self, forKey: .fileName)
+        self.size = try container.decodeLossyString(forKey: .size)
+        self.sizeName = try container.decodeIfPresent(String.self, forKey: .sizeName)
+    }
 }
 
 /// Wire representation of a Bitwarden Send returned by `/api/sync` and `/api/sends`.

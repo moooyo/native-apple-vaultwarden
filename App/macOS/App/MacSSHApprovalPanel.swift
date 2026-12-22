@@ -44,6 +44,7 @@ final class MacSSHApprovalCoordinator {
     static let shared = MacSSHApprovalCoordinator()
 
     private var activePanel: NSPanel?
+    private var activeRequestID: UUID?
     private var activeFinish: (@MainActor (SSHApprovalDecision) -> Void)?
     private var activeObservers: [NSObjectProtocol] = []
 
@@ -52,22 +53,28 @@ final class MacSSHApprovalCoordinator {
     func requestApproval(_ request: SSHApprovalRequest, store: VaultStore) async -> SSHApprovalDecision {
         // Safely deny any superseded request so its continuation never leaks.
         activeFinish?(SSHApprovalDecision(approved: false))
+        let requestID = UUID()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 var hasResumed = false
+                var verifiedRepromptPassword: String?
                 let finish: @MainActor (SSHApprovalDecision) -> Void = { [weak self] decision in
                     guard !hasResumed else { return }
                     hasResumed = true
-                    if let observers = self?.activeObservers {
-                        for observer in observers {
-                            NotificationCenter.default.removeObserver(observer)
+                    if self?.activeRequestID == requestID {
+                        if let observers = self?.activeObservers {
+                            for observer in observers {
+                                NotificationCenter.default.removeObserver(observer)
+                            }
+                            self?.activeObservers.removeAll()
                         }
-                        self?.activeObservers.removeAll()
+                        self?.activePanel?.contentViewController = nil
+                        self?.activePanel?.close()
+                        self?.activePanel = nil
+                        self?.activeFinish = nil
+                        self?.activeRequestID = nil
                     }
-                    self?.activePanel?.close()
-                    self?.activePanel = nil
-                    self?.activeFinish = nil
                     continuation.resume(returning: decision)
                 }
 
@@ -86,11 +93,17 @@ final class MacSSHApprovalCoordinator {
                     keyAlgorithm: request.keyAlgorithm,
                     fingerprint: request.fingerprint,
                     isVaultLocked: request.isVaultLocked,
+                    requiresReprompt: request.requiresReprompt,
                     defaultPolicy: request.defaultPolicy
                 )
-                let canBioUnlock = request.isVaultLocked
-                    ? (store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable)
-                    : SSHDeviceOwnerAuth.canEvaluateEmbeddedBiometrics()
+                let canBioUnlock: Bool
+                if request.requiresReprompt {
+                    canBioUnlock = false
+                } else {
+                    canBioUnlock = request.isVaultLocked
+                        ? (store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable)
+                        : SSHDeviceOwnerAuth.canEvaluateEmbeddedBiometrics()
+                }
 
                 let panel = NSPanel(
                     contentRect: NSRect(x: 0, y: 0, width: 400, height: 444),
@@ -155,7 +168,15 @@ final class MacSSHApprovalCoordinator {
                     },
                     onUnlockWithPassword: { pw in
                         do {
-                            try await store.unlockWithPassword(pw)
+                            if request.isVaultLocked || !store.isUnlocked {
+                                try await store.unlockWithPassword(pw)
+                            } else {
+                                let valid = try await store.engine.verifyMasterPassword(pw)
+                                guard valid else {
+                                    return String(localized: "Incorrect master password.", bundle: .vaultUI)
+                                }
+                            }
+                            verifiedRepromptPassword = pw
                             return nil
                         } catch {
                             return VaultCoreError.map(error).localizedDescription
@@ -163,10 +184,15 @@ final class MacSSHApprovalCoordinator {
                     },
                     onApprove: { ttl in
                         Task { @MainActor in
-                            if ttl != request.defaultPolicy {
-                                await store.setSSHApprovalPolicy(ttl)
+                            let effectiveTTL: SSHApprovalPolicyPreference = request.requiresReprompt ? .askEveryTime : ttl
+                            if !request.requiresReprompt && effectiveTTL != request.defaultPolicy {
+                                await store.setSSHApprovalPolicy(effectiveTTL)
                             }
-                            finish(SSHApprovalDecision(approved: true, ttl: ttl))
+                            finish(SSHApprovalDecision(
+                                approved: true,
+                                ttl: effectiveTTL,
+                                repromptPassword: verifiedRepromptPassword
+                            ))
                         }
                     },
                     onCancel: {
@@ -220,6 +246,7 @@ final class MacSSHApprovalCoordinator {
                     }
                 }
 
+                self.activeRequestID = requestID
                 self.activePanel = panel
                 self.activeFinish = finish
                 self.activeObservers = [didBecomeKey, didResignKey, appDidResignActive, appDidBecomeActive]
@@ -233,6 +260,7 @@ final class MacSSHApprovalCoordinator {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
+                guard self?.activeRequestID == requestID else { return }
                 self?.activeFinish?(SSHApprovalDecision(approved: false))
             }
         }

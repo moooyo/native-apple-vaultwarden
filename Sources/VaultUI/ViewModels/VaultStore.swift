@@ -144,6 +144,7 @@ public final class VaultStore {
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var eventsSuspendedForBackground = false
+    @ObservationIgnored private var suppressedSessionChangedEvents = 0
     @ObservationIgnored private var isBulkMutating = false
     @ObservationIgnored private var deferredVaultChangedDuringBulk = false
     @ObservationIgnored private var cachedQueryRevision: UInt64 = .max
@@ -187,8 +188,6 @@ public final class VaultStore {
     public var clipboardLifetime: TimeInterval? {
         policy.clipboardClearSeconds > 0 ? TimeInterval(policy.clipboardClearSeconds) : nil
     }
-
-    public var colorSchemeOverride: ColorScheme? { nil }
 
     public func clearSelection() { selectedCipherIDs.removeAll() }
 
@@ -354,6 +353,10 @@ public final class VaultStore {
         guard !eventsSuspendedForBackground else { return }
         switch event {
         case .sessionChanged:
+            if suppressedSessionChangedEvents > 0 {
+                suppressedSessionChangedEvents -= 1
+                return
+            }
             await refreshAll()
         case .vaultChanged:
             if isBulkMutating {
@@ -450,6 +453,7 @@ public final class VaultStore {
 
     public func unlockWithPassword(_ password: String) async throws {
         _ = try await engine.unlockWithPassword(password)
+        if eventTask != nil { suppressedSessionChangedEvents += 1 }
         await refreshAll()
     }
 
@@ -459,6 +463,7 @@ public final class VaultStore {
             fallbackTitle: String(localized: "Use Master Password", bundle: .module),
             context: context
         )
+        if eventTask != nil { suppressedSessionChangedEvents += 1 }
         await refreshAll()
     }
 
@@ -471,11 +476,14 @@ public final class VaultStore {
     }
 
     public func lock() async {
+        if eventTask != nil { suppressedSessionChangedEvents += 1 }
         await engine.lock()
         await refreshAll()
     }
 
     public func signOut() async {
+        // signOut() emits .sessionChanged twice (once inside lock() and once at end of signOut()).
+        if eventTask != nil { suppressedSessionChangedEvents += 2 }
         await engine.signOut()
         await refreshAll()
     }
@@ -519,7 +527,7 @@ public final class VaultStore {
 
     public func confirmReprompt(password: String) async throws {
         guard let pending = pendingReprompt else { return }
-        guard try await engine.verifyMasterPassword(password) else { throw VaultCoreError.invalidCredentials }
+        guard !password.isEmpty else { throw VaultCoreError.invalidCredentials }
         try await pending.action(password)
         pendingReprompt = nil
     }
@@ -673,9 +681,7 @@ public final class VaultStore {
         let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
         runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to permanently delete selected items", bundle: .module)) { pw in
             try await self.withCoalescedBulkRefresh {
-                for item in items {
-                    try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
-                }
+                try await self.engine.bulkDeleteCiphersPermanently(ids: items.map(\.id), repromptPassword: pw)
                 self.selectedCipherIDs.removeAll()
             }
             self.toastCoordinator.show(message: String(localized: "Deleted \(items.count) items", bundle: .module))
@@ -728,7 +734,7 @@ public final class VaultStore {
         let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
         runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to move selected items to Trash", bundle: .module)) { pw in
             try await self.withCoalescedBulkRefresh {
-                for item in items { try await self.engine.softDeleteCipher(id: item.id, repromptPassword: pw) }
+                try await self.engine.bulkSoftDeleteCiphers(ids: items.map(\.id), repromptPassword: pw)
                 self.selectedCipherIDs.removeAll()
             }
             self.toastCoordinator.show(message: String(localized: "Moved \(items.count) items to Trash", bundle: .module))
@@ -786,7 +792,7 @@ public final class VaultStore {
         defer { isMutating = false }
         let created = try await engine.createTextSend(draft)
         await ensureSyncedIfNotStreaming()
-        VaultClipboard.shared.copyPlaintext(created.shareURL)
+        VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
         toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
         return created
     }
@@ -797,7 +803,7 @@ public final class VaultStore {
         defer { isMutating = false }
         let created = try await engine.createFileSend(draft, fileURL: fileURL)
         await ensureSyncedIfNotStreaming()
-        VaultClipboard.shared.copyPlaintext(created.shareURL)
+        VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
         toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
         return created
     }

@@ -111,13 +111,10 @@ public struct CodesScreen: View {
 
     private var displayedEntries: [TOTPEntry] {
         let tokens = VaultStore.searchTokens(from: searchQuery)
-        let filtered: [TOTPEntry]
         if tokens.isEmpty {
-            filtered = entries
-        } else {
-            filtered = entries.filter { VaultStore.matchesSearch($0.item, tokens: tokens) }
+            return entries
         }
-        return sortedEntries(filtered)
+        return entries.filter { VaultStore.matchesSearch($0.item, tokens: tokens) }
     }
 
     private func sortedEntries(_ list: [TOTPEntry]) -> [TOTPEntry] {
@@ -140,90 +137,89 @@ public struct CodesScreen: View {
         let displayed = displayedEntries
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        Group {
-            if isLoading && entries.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = errorMessage, displayed.isEmpty {
-                ErrorBannerView(message: error) { Task { await loadCodes(at: Date()) } }
-                    .frame(maxWidth: 440)
-                    .padding(VaultTokens.Spacing.lg)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if displayed.isEmpty && trimmedQuery.isEmpty {
-                ContentUnavailableView {
-                    Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.fill") }
-                } description: {
-                    Text("Add an authenticator key to any Login item to see live 6-digit codes here.", bundle: .module)
-                } actions: {
-                    if let onAddCodeLogin {
-                        Button(action: onAddCodeLogin) {
-                            Label { Text("New Login", bundle: .module) } icon: { Image(systemName: "plus") }
+        TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+            Group {
+                if isLoading && entries.isEmpty {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error = errorMessage, displayed.isEmpty {
+                    ErrorBannerView(message: error) { Task { await loadCodes(at: Date()) } }
+                        .frame(maxWidth: 440)
+                        .padding(VaultTokens.Spacing.lg)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if displayed.isEmpty && trimmedQuery.isEmpty {
+                    ContentUnavailableView {
+                        Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.fill") }
+                    } description: {
+                        Text("Add an authenticator key to any Login item to see live 6-digit codes here.", bundle: .module)
+                    } actions: {
+                        if let onAddCodeLogin {
+                            Button(action: onAddCodeLogin) {
+                                Label { Text("New Login", bundle: .module) } icon: { Image(systemName: "plus") }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
                     }
-                }
-            } else if displayed.isEmpty {
-                ContentUnavailableView.search(text: trimmedQuery)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+                } else if displayed.isEmpty {
+                    ContentUnavailableView.search(text: trimmedQuery)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
                     codesWall(displayed: displayed, at: context.date)
                 }
             }
-        }
-        .navigationTitle(Text("Codes", bundle: .module))
-        #if os(macOS)
-        .navigationSubtitle(
-            trimmedQuery.isEmpty
-                ? Text("\(displayed.count) accounts", bundle: .module)
-                : Text("\(displayed.count) results", bundle: .module)
-        )
-        .searchable(
-            text: $searchQuery,
-            placement: .toolbar,
-            prompt: Text("Search name, account, or website", bundle: .module)
-        )
-        #else
-        .navigationBarTitleDisplayMode(isCompactPhone ? .large : .inline)
-        .searchable(
-            text: $searchQuery,
-            prompt: Text("Search name, account, or website", bundle: .module)
-        )
-        #endif
-        .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
-        .toolbar {
+            .navigationTitle(Text("Codes", bundle: .module))
             #if os(macOS)
-            ToolbarSpacer(.flexible, placement: .primaryAction)
-            if let standardEntry = standard30SecondEntry {
-                ToolbarItem(placement: .primaryAction) {
-                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
-                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
-                    }
-                }
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
-            ToolbarItemGroup(placement: .primaryAction) {
-                sortMenuButton
-                if let onAddCodeLogin {
-                    addCodeButton(action: onAddCodeLogin)
-                }
-            }
+            .navigationSubtitle(
+                trimmedQuery.isEmpty
+                    ? Text("\(displayed.count) accounts", bundle: .module)
+                    : Text("\(displayed.count) results", bundle: .module)
+            )
+            .searchable(
+                text: $searchQuery,
+                placement: .toolbar,
+                prompt: Text("Search name, account, or website", bundle: .module)
+            )
             #else
-            if !isCompactPhone, let standardEntry = standard30SecondEntry {
-                ToolbarItem(placement: .topBarTrailing) {
-                    TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
+            .navigationBarTitleDisplayMode(isCompactPhone ? .large : .inline)
+            .searchable(
+                text: $searchQuery,
+                prompt: Text("Search name, account, or website", bundle: .module)
+            )
+            #endif
+            .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
+            .toolbar {
+                #if os(macOS)
+                ToolbarSpacer(.flexible, placement: .primaryAction)
+                if let standardEntry = standard30SecondEntry {
+                    ToolbarItem(placement: .primaryAction) {
                         unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
                     }
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
                 }
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                sortMenuButton
-                if let onAddCodeLogin {
-                    addCodeButton(action: onAddCodeLogin)
+                ToolbarItemGroup(placement: .primaryAction) {
+                    sortMenuButton
+                    if let onAddCodeLogin {
+                        addCodeButton(action: onAddCodeLogin)
+                    }
                 }
+                #else
+                if !isCompactPhone, let standardEntry = standard30SecondEntry {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
+                    }
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    sortMenuButton
+                    if let onAddCodeLogin {
+                        addCodeButton(action: onAddCodeLogin)
+                    }
+                }
+                #endif
             }
-            #endif
+        }
+        .onChange(of: sortOrder) { _, _ in
+            entries = sortedEntries(entries)
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
@@ -584,10 +580,10 @@ public struct CodesScreen: View {
         errorMessage = nil
         do {
             let snapshots = try await store.engine.totpCodes(at: date)
-            entries = snapshots.compactMap { snap in
+            entries = sortedEntries(snapshots.compactMap { snap in
                 guard let item = store.item(for: snap.cipherID) else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
-            }
+            })
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
         }

@@ -161,7 +161,7 @@ struct SendAndImportExportTests {
         #expect(reparsed.items.count == 1)
         #expect(reparsed.items[0].cipher.login?.password == "SuperSecretPassword!")
 
-        // 2. Password-encrypted JSON uses PBKDF2 + EncString (using low iterations for fast unit test)
+        // 2. Password-encrypted JSON uses case-sensitive UTF-8 salt PBKDF2 + EncString (round-trip decrypt verified)
         let encData = try VaultExporter.exportPasswordEncryptedJSON(
             folders: [folder],
             items: [item],
@@ -171,7 +171,9 @@ struct SendAndImportExportTests {
         struct EncryptedExportCheck: Decodable {
             let encrypted: Bool
             let passwordProtected: Bool
+            let salt: String
             let kdfIterations: Int
+            let encKeyValidation_DO_NOT_EDIT: String
             let data: String
         }
         let encObj = try JSONDecoder().decode(EncryptedExportCheck.self, from: encData)
@@ -180,10 +182,96 @@ struct SendAndImportExportTests {
         #expect(encObj.kdfIterations == 5_000)
         #expect(encObj.data.hasPrefix("2.") == true)
 
+        // Verify exact Bitwarden decryption using verbatim (case-sensitive) UTF-8 salt bytes.
+        let mk = try KDF.deriveKey(
+            password: "ExportPassword123!",
+            rawSalt: Data(encObj.salt.utf8),
+            parameters: .pbkdf2(iterations: encObj.kdfIterations)
+        )
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let decryptedJSON = try SymmetricCrypto.decrypt(try EncString(parsing: encObj.data), using: stretched)
+        let decryptedImport = try VaultImporter.parse(data: decryptedJSON, source: .bitwardenJSON)
+        #expect(decryptedImport.items.count == 1)
+        #expect(decryptedImport.items[0].cipher.login?.password == "SuperSecretPassword!")
+
         // 3. CSV roundtrips back through VaultImporter
         let csvData = VaultExporter.exportCSV(folders: [folder], items: [item])
         let reparsedCSV = try VaultImporter.parse(data: csvData, source: .bitwardenCSV)
         #expect(reparsedCSV.items.count == 1)
         #expect(reparsedCSV.items[0].cipher.name == "GitHub")
+    }
+
+    @Test("CSV parser handles CRLF line endings, preserves password/note whitespace, and parses Bitwarden fields")
+    func csvCRLFWhitespaceAndFields() throws {
+        let crlfCSV = Data(
+            ("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\r\n" +
+             "Work,1,login,GitHub,\"  spaced note  \",\"PIN: 1234\nEnv: prod\",0,https://github.com,dev,\"  pw with spaces  \",\r\n" +
+             "Personal,0,note,Recovery,\"line1\r\nline2\",,0,,,,\r\n").utf8
+        )
+        let parsed = try VaultImporter.parse(data: crlfCSV, source: .bitwardenCSV)
+        #expect(parsed.items.count == 2)
+        #expect(parsed.items[0].cipher.login?.password == "  pw with spaces  ")
+        #expect(parsed.items[0].cipher.notes == "  spaced note  ")
+        #expect(parsed.items[0].cipher.fields.count == 2)
+        #expect(parsed.items[0].cipher.fields[0].name == "PIN")
+        #expect(parsed.items[0].cipher.fields[0].value == "1234")
+        #expect(parsed.items[1].cipher.type == .secureNote)
+        #expect(parsed.items[1].cipher.notes == "line1\r\nline2")
+    }
+
+    @Test("Bitwarden JSON export/import preserves passkeys and password history")
+    func jsonPasskeyAndPasswordHistoryRoundTrip() throws {
+        let created = Date(timeIntervalSince1970: 1_700_000_000)
+        let pk = PlaintextPasskey(
+            credentialID: "cred-1",
+            keyType: "public-key",
+            keyAlgorithm: "ECDSA",
+            keyCurve: "P-256",
+            keyValue: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
+            rpID: "example.com",
+            rpName: "Example",
+            userHandle: "dXNlcg",
+            userName: "alice@example.com",
+            userDisplayName: "Alice",
+            counter: "0",
+            discoverable: "true",
+            creationDate: created
+        )
+        let hist = PlaintextPasswordHistory(password: "OldPassword!", lastUsedDate: created)
+        let item = PlaintextCipher(
+            id: "c-pk",
+            body: .login(PlaintextLogin(username: "alice", password: "NewPassword!", passkeys: [pk])),
+            name: "Example",
+            passwordHistory: [hist]
+        )
+        let exported = try VaultExporter.exportPlaintextJSON(folders: [], items: [item])
+        let imported = try VaultImporter.parse(data: exported, source: .bitwardenJSON)
+        #expect(imported.items.count == 1)
+        #expect(imported.items[0].cipher.login?.passkeys.count == 1)
+        #expect(imported.items[0].cipher.login?.passkeys[0].rpID == "example.com")
+        #expect(imported.items[0].cipher.passwordHistory.count == 1)
+        #expect(imported.items[0].cipher.passwordHistory[0].password == "OldPassword!")
+    }
+
+    @Test("SendFileModel decodes numeric size and CredentialKey rejects raw SEC1 ECPrivateKey")
+    func sendFileNumericSizeAndCredentialKeyHeaderCheck() throws {
+        let json = Data(#"{"id":"f1","size":4096,"sizeName":"4 KB"}"#.utf8)
+        let model = try JSONDecoder().decode(SendFileModel.self, from: json)
+        #expect(model.size == "4096")
+
+        // Valid PKCS#8 v0 P-256 key round-trips
+        let validKey = try CredentialKey.generate(algorithm: .es256)
+        let reimported = try CredentialKey(pkcs8Representation: validKey.pkcs8Representation)
+        #expect(reimported.algorithm == .es256)
+
+        // Synthetic SEC1 ECPrivateKey (SEQUENCE + version INTEGER 1 + OCTET STRING + P-256 OID) must be rejected
+        let sec1Fake = Data([0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20] + [UInt8](repeating: 0x11, count: 32)
+            + [0xA0, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+            + [UInt8](repeating: 0x22, count: 32))
+        #expect(throws: Fido2Error.invalidKey) {
+            _ = try CredentialKey(pkcs8Representation: sec1Fake)
+        }
     }
 }

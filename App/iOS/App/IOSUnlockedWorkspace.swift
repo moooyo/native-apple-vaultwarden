@@ -16,6 +16,13 @@ enum IOSDestination: Hashable {
     case unfiled
     case archived
     case trashed
+
+    var isSidebarOnly: Bool {
+        switch self {
+        case .type, .folder, .unfiled, .archived, .trashed: true
+        case .vault, .codes, .send, .generator, .account: false
+        }
+    }
 }
 
 struct IOSUnlockedWorkspace: View {
@@ -26,6 +33,8 @@ struct IOSUnlockedWorkspace: View {
 
     @State private var selectedTab: IOSDestination = .vault
     @State private var editSheetToken: EditSheetToken?
+    @State private var cachedAvatarImage: UIImage?
+    @State private var cachedAvatarKey: String = ""
 
     private static let sidebarCipherTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
@@ -71,14 +80,46 @@ struct IOSUnlockedWorkspace: View {
         }
         .onChange(of: selectedTab) { _, _ in
             onActivity()
+            refreshAvatarCacheIfNeeded()
         }
-        .onChange(of: store.folders.map(\.id)) { _, folderIDs in
-            if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {
+        .onChange(of: horizontalSizeClass) { _, newClass in
+            if newClass != .regular, selectedTab.isSidebarOnly {
                 selectedTab = .vault
             }
         }
+        .onChange(of: store.vaultRevision) { _, _ in
+            if case .folder(let activeFolderID) = selectedTab,
+               !store.folders.contains(where: { $0.id == activeFolderID }) {
+                selectedTab = .vault
+            }
+        }
+        .onAppear {
+            refreshAvatarCacheIfNeeded()
+        }
+        .onChange(of: store.activeAccount?.email) { _, _ in
+            refreshAvatarCacheIfNeeded()
+        }
+        .onChange(of: store.activeAccount?.name) { _, _ in
+            refreshAvatarCacheIfNeeded()
+        }
         .vaultItemEditSheet(token: $editSheetToken, store: store)
         .workspaceAlertsAndReprompt(store: store, isActive: true)
+    }
+
+    private var currentAvatarKey: String {
+        "\(store.activeAccount?.email ?? "OV")|\(store.activeAccount?.name ?? "")|\(selectedTab == .account)"
+    }
+
+    private func refreshAvatarCacheIfNeeded() {
+        let key = currentAvatarKey
+        guard key != cachedAvatarKey || cachedAvatarImage == nil else { return }
+        cachedAvatarKey = key
+        cachedAvatarImage = AccountInitialsAvatar.renderTabImage(
+            email: store.activeAccount?.email ?? "OV",
+            name: store.activeAccount?.name,
+            size: 30,
+            isSelected: selectedTab == .account
+        )
     }
 
     private var tabViewContent: some View {
@@ -148,7 +189,7 @@ struct IOSUnlockedWorkspace: View {
                 }
             } label: {
                 Image(
-                    uiImage: AccountInitialsAvatar.renderTabImage(
+                    uiImage: cachedAvatarImage ?? AccountInitialsAvatar.renderTabImage(
                         email: store.activeAccount?.email ?? "OV",
                         name: store.activeAccount?.name,
                         size: 30,

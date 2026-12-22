@@ -329,6 +329,10 @@ public actor VaultEngine {
             client.invalidateAndCancel()
             throw VaultCoreError.locked
         }
+        if let existing = cachedAPIClient {
+            client.invalidateAndCancel()
+            return existing
+        }
         pendingInitialGrant = nil
         cachedAPIClient = client
         return client
@@ -378,11 +382,14 @@ public actor VaultEngine {
         let ciphers = try await database.allCiphers()
         let folders = try await database.allFolders()
         let sends = (try? await database.allSends()) ?? []
+        let localState = (try? await database.loadLocalState()) ?? AccountLocalState()
         try requireEpoch(expectedEpoch)
 
         let items = try await VaultCrypto.buildItemIndicesOffloaded(from: ciphers, using: userKey)
         try requireEpoch(expectedEpoch)
 
+        recentUseCache = localState.recentUse
+        didLoadRecentUse = true
         applyProjections(items: items, folders: folders, sends: sends, userKey: userKey)
         lastLoadedDBRevision = dbRev
     }

@@ -124,11 +124,33 @@ public enum VaultImporter {
         let match: Int?
     }
 
+    private struct BWJSONFido2Credential: Decodable {
+        let credentialId: String?
+        let keyType: String?
+        let keyAlgorithm: String?
+        let keyCurve: String?
+        let keyValue: String?
+        let rpId: String?
+        let rpName: String?
+        let userHandle: String?
+        let userName: String?
+        let userDisplayName: String?
+        let counter: String?
+        let discoverable: String?
+        let creationDate: String?
+    }
+
+    private struct BWJSONPasswordHistory: Decodable {
+        let password: String?
+        let lastUsedDate: String?
+    }
+
     private struct BWJSONLogin: Decodable {
         let username: String?
         let password: String?
         let totp: String?
         let uris: [BWJSONURI]?
+        let fido2Credentials: [BWJSONFido2Credential]?
     }
 
     private struct BWJSONCard: Decodable {
@@ -186,6 +208,7 @@ public enum VaultImporter {
         let identity: BWJSONIdentity?
         let sshKey: BWJSONSshKey?
         let fields: [BWJSONField]?
+        let passwordHistory: [BWJSONPasswordHistory]?
     }
 
     private static func parseBitwardenJSON(_ data: Data) throws -> ParsedVaultImport {
@@ -221,11 +244,29 @@ public enum VaultImporter {
                     guard let raw = entry.uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
                     return PlaintextUri(uri: raw, match: entry.match.flatMap(UriMatchType.init(rawValue:)))
                 }
+                let passkeys = (item.login?.fido2Credentials ?? []).map { pk in
+                    PlaintextPasskey(
+                        credentialID: pk.credentialId,
+                        keyType: pk.keyType,
+                        keyAlgorithm: pk.keyAlgorithm,
+                        keyCurve: pk.keyCurve,
+                        keyValue: pk.keyValue,
+                        rpID: pk.rpId,
+                        rpName: pk.rpName,
+                        userHandle: pk.userHandle,
+                        userName: pk.userName,
+                        userDisplayName: pk.userDisplayName,
+                        counter: pk.counter,
+                        discoverable: pk.discoverable,
+                        creationDate: pk.creationDate.flatMap(BitwardenJSON.parseISO8601Date)
+                    )
+                }
                 body = .login(PlaintextLogin(
                     username: item.login?.username,
                     password: item.login?.password,
                     totp: item.login?.totp,
-                    uris: uris
+                    uris: uris,
+                    passkeys: passkeys
                 ))
             case .secureNote:
                 body = .secureNote(PlaintextSecureNote(type: .generic))
@@ -275,13 +316,20 @@ public enum VaultImporter {
                     linkedID: $0.linkedId
                 )
             }
+            let history = (item.passwordHistory ?? []).compactMap { entry -> PlaintextPasswordHistory? in
+                guard let pw = entry.password, !pw.isEmpty,
+                      let dateStr = entry.lastUsedDate,
+                      let date = BitwardenJSON.parseISO8601Date(dateStr) else { return nil }
+                return PlaintextPasswordHistory(password: pw, lastUsedDate: date)
+            }
             let cipher = PlaintextCipher(
                 body: body,
                 name: name,
                 notes: item.notes,
                 favorite: item.favorite ?? false,
                 reprompt: item.reprompt ?? 0,
-                fields: fields
+                fields: fields,
+                passwordHistory: history
             )
             let folderName = item.folderId.flatMap { folderNamesByID[$0] }
             parsedItems.append(.init(cipher: cipher, sourceFolderName: folderName))
@@ -310,7 +358,8 @@ public enum VaultImporter {
             let favorite = (row.value(for: ["favorite"]) ?? "").lowercased() == "1"
                 || (row.value(for: ["favorite"]) ?? "").lowercased() == "true"
             let reprompt = Int(row.value(for: ["reprompt"]) ?? "") ?? 0
-            let notes = row.value(for: ["notes"])
+            let notes = row.rawValue(for: ["notes"])
+            let fields = parseBitwardenCSVFields(row.rawValue(for: ["fields"]))
 
             let body: CipherBody
             if typeRaw == "note" || typeRaw == "securenote" {
@@ -323,7 +372,7 @@ public enum VaultImporter {
                     .map { PlaintextUri(uri: $0) }
                 body = .login(PlaintextLogin(
                     username: row.value(for: ["login_username"]),
-                    password: row.value(for: ["login_password"]),
+                    password: row.rawValue(for: ["login_password"]),
                     totp: row.value(for: ["login_totp"]),
                     uris: rawURIs
                 ))
@@ -334,13 +383,34 @@ public enum VaultImporter {
                 name: name,
                 notes: notes,
                 favorite: favorite,
-                reprompt: reprompt
+                reprompt: reprompt,
+                fields: fields
             )
             items.append(.init(cipher: cipher, sourceFolderName: folder))
         }
 
         guard !items.isEmpty else { throw VaultImportError.emptyImport }
         return ParsedVaultImport(folderNames: folders, items: items)
+    }
+
+    private static func parseBitwardenCSVFields(_ raw: String?) -> [PlaintextField] {
+        guard let raw, !raw.isEmpty else { return [] }
+        var result: [PlaintextField] = []
+        raw.enumerateLines { line, _ in
+            guard !line.isEmpty else { return }
+            if let range = line.range(of: ": ") {
+                let name = String(line[..<range.lowerBound])
+                let value = String(line[range.upperBound...])
+                guard !name.isEmpty else { return }
+                result.append(PlaintextField(type: .text, name: name, value: value))
+            } else if let colon = line.firstIndex(of: ":") {
+                let name = String(line[..<colon])
+                let value = String(line[line.index(after: colon)...])
+                guard !name.isEmpty else { return }
+                result.append(PlaintextField(type: .text, name: name, value: value))
+            }
+        }
+        return result
     }
 
     // MARK: Apple Passwords CSV
@@ -358,7 +428,7 @@ public enum VaultImporter {
             let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
             let login = PlaintextLogin(
                 username: row.value(for: ["username", "user name"]),
-                password: row.value(for: ["password"]),
+                password: row.rawValue(for: ["password"]),
                 totp: row.value(for: ["otpauth", "otp"]),
                 uris: uris
             )
@@ -366,7 +436,7 @@ public enum VaultImporter {
                 cipher: PlaintextCipher(
                     body: .login(login),
                     name: title,
-                    notes: row.value(for: ["notes", "note"])
+                    notes: row.rawValue(for: ["notes", "note"])
                 ),
                 sourceFolderName: nil
             ))
@@ -391,14 +461,14 @@ public enum VaultImporter {
             let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
             let login = PlaintextLogin(
                 username: row.value(for: ["username"]),
-                password: row.value(for: ["password"]),
+                password: row.rawValue(for: ["password"]),
                 uris: uris
             )
             items.append(.init(
                 cipher: PlaintextCipher(
                     body: .login(login),
                     name: name,
-                    notes: row.value(for: ["note", "notes"])
+                    notes: row.rawValue(for: ["note", "notes"])
                 ),
                 sourceFolderName: nil
             ))
@@ -601,6 +671,16 @@ public enum VaultImporter {
             }
             return nil
         }
+
+        /// Returns the first non-empty column value verbatim without stripping leading/trailing whitespace.
+        func rawValue(for keys: [String]) -> String? {
+            for key in keys {
+                if let raw = map[key], !raw.isEmpty {
+                    return raw
+                }
+            }
+            return nil
+        }
     }
 
     private static func parseCSVTable(_ data: Data) throws -> [CSVRow] {
@@ -667,7 +747,7 @@ public enum VaultImporter {
                     field = ""
                     records.append(row)
                     row = []
-                case "\n":
+                case "\r\n", "\n":
                     row.append(field)
                     field = ""
                     records.append(row)
@@ -717,9 +797,11 @@ public enum VaultExporter {
 
         let saltBytes = try SecureRandom.bytes(32)
         let saltString = saltBytes.base64EncodedString()
-        let masterKey = try KDF.deriveMasterKey(
+        // Bitwarden password-encrypted JSON exports derive PBKDF2 with the exact UTF-8 salt string
+        // (case-sensitive; must NOT be lowercased like account email).
+        let masterKey = try KDF.deriveKey(
             password: filePassword,
-            email: saltString,
+            rawSalt: Data(saltString.utf8),
             parameters: .pbkdf2(iterations: iterations)
         )
         defer { masterKey.erase() }
@@ -818,11 +900,33 @@ public enum VaultExporter {
         let uri: String
     }
 
+    private struct ExportFido2Credential: Encodable {
+        let credentialId: String?
+        let keyType: String?
+        let keyAlgorithm: String?
+        let keyCurve: String?
+        let keyValue: String?
+        let rpId: String?
+        let rpName: String?
+        let userHandle: String?
+        let userName: String?
+        let userDisplayName: String?
+        let counter: String?
+        let discoverable: String?
+        let creationDate: String?
+    }
+
+    private struct ExportPasswordHistory: Encodable {
+        let password: String
+        let lastUsedDate: String
+    }
+
     private struct ExportLogin: Encodable {
         let uris: [ExportURI]
         let username: String?
         let password: String?
         let totp: String?
+        let fido2Credentials: [ExportFido2Credential]?
     }
 
     private struct ExportSecureNote: Encodable {
@@ -881,6 +985,7 @@ public enum VaultExporter {
         let notes: String?
         let favorite: Bool
         let fields: [ExportField]?
+        let passwordHistory: [ExportPasswordHistory]?
         let login: ExportLogin?
         let secureNote: ExportSecureNote?
         let card: ExportCard?
@@ -898,13 +1003,37 @@ public enum VaultExporter {
             self.fields = cipher.fields.isEmpty ? nil : cipher.fields.map {
                 ExportField(name: $0.name, value: $0.value, type: $0.type.rawValue, linkedId: $0.linkedID)
             }
+            self.passwordHistory = cipher.passwordHistory.isEmpty ? nil : cipher.passwordHistory.map {
+                ExportPasswordHistory(
+                    password: $0.password,
+                    lastUsedDate: BitwardenJSON.formatISO8601Date($0.lastUsedDate)
+                )
+            }
             switch cipher.body {
             case .login(let l):
+                let exportedPasskeys: [ExportFido2Credential]? = l.passkeys.isEmpty ? nil : l.passkeys.map { pk in
+                    ExportFido2Credential(
+                        credentialId: pk.credentialID,
+                        keyType: pk.keyType,
+                        keyAlgorithm: pk.keyAlgorithm,
+                        keyCurve: pk.keyCurve,
+                        keyValue: pk.keyValue,
+                        rpId: pk.rpID,
+                        rpName: pk.rpName,
+                        userHandle: pk.userHandle,
+                        userName: pk.userName,
+                        userDisplayName: pk.userDisplayName,
+                        counter: pk.counter,
+                        discoverable: pk.discoverable,
+                        creationDate: pk.creationDate.map(BitwardenJSON.formatISO8601Date)
+                    )
+                }
                 self.login = ExportLogin(
                     uris: l.uris.map { ExportURI(match: $0.match?.rawValue, uri: $0.uri) },
                     username: l.username,
                     password: l.password,
-                    totp: l.totp
+                    totp: l.totp,
+                    fido2Credentials: exportedPasskeys
                 )
                 self.secureNote = nil
                 self.card = nil

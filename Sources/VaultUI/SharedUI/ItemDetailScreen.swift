@@ -44,6 +44,7 @@ public struct ItemDetailScreen: View {
     @State private var cipher: PlaintextCipher?
     @State private var currentTOTP: TOTPCodeSnapshot?
     @State private var inlineEditor: ItemEditViewModel?
+    @State private var pendingEditAfterLoad = false
     @State private var pinnedRevealedFields: Set<DetailSecretFieldKind> = []
     @State private var isLoading = false
     @State private var requiresReprompt = false
@@ -150,12 +151,29 @@ public struct ItemDetailScreen: View {
         .environment(\.vaultDetailResetToken, "\(cipherID):\(store.contentGeneration)")
         .toolbar { detailToolbar }
         .task(id: "\(cipherID):\(store.vaultRevision)") {
-            inlineEditor = nil
-            clearTransientState()
-            if cipher?.id != cipherID {
+            let switchedItem = (cipher?.id != cipherID)
+            if switchedItem {
+                inlineEditor = nil
+                clearTransientState()
                 verifiedRepromptPassword = nil
+            } else if inlineEditor != nil {
+                // Preserve unsaved inline edits across periodic background syncs unless the item was deleted.
+                if store.item(for: cipherID) == nil {
+                    inlineEditor = nil
+                    clearTransientState()
+                } else {
+                    return
+                }
+            } else {
+                clearTransientState()
             }
             await load(repromptPassword: verifiedRepromptPassword)
+            if pendingEditAfterLoad, cipher?.id == cipherID {
+                pendingEditAfterLoad = false
+                if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
+                    beginEditingFlow()
+                }
+            }
         }
         .task(id: totpRefreshLoopKey) {
             guard totpRefreshLoopKey != nil else { return }
@@ -165,8 +183,8 @@ public struct ItemDetailScreen: View {
                 let rem = period - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: period)
                 try? await Task.sleep(for: .seconds(max(0.1, rem + 0.05)))
                 guard !Task.isCancelled, scenePhase == .active else { break }
-                if let c = cipher, c.id == cipherID, c.type == .login, c.login?.totp?.isEmpty == false {
-                    currentTOTP = try? await store.engine.totpCode(cipherID: cipherID, at: Date(), repromptPassword: verifiedRepromptPassword)
+                if let c = cipher, c.id == cipherID {
+                    currentTOTP = makeLocalTOTPSnapshot(for: c, at: Date())
                 } else {
                     break
                 }
@@ -174,8 +192,12 @@ public struct ItemDetailScreen: View {
         }
         .onChange(of: infoCommandTrigger) { _, _ in showItemInfoPopover.toggle() }
         .onChange(of: editCommandTrigger) { _, _ in
-            if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
-                beginEditingFlow()
+            if cipher?.id == cipherID {
+                if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
+                    beginEditingFlow()
+                }
+            } else {
+                pendingEditAfterLoad = true
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -251,13 +273,7 @@ public struct ItemDetailScreen: View {
             cipher = loaded
             requiresReprompt = loaded.reprompt != 0
             verifiedRepromptPassword = loaded.reprompt != 0 ? repromptPassword : nil
-            if loaded.type == .login, loaded.login?.totp?.isEmpty == false {
-                let snap = try? await store.engine.totpCode(cipherID: cipherID, at: Date(), repromptPassword: repromptPassword)
-                guard !Task.isCancelled else { return }
-                currentTOTP = snap
-            } else {
-                currentTOTP = nil
-            }
+            currentTOTP = makeLocalTOTPSnapshot(for: loaded, at: Date())
         } catch VaultCoreError.repromptRequired {
             guard !Task.isCancelled else { return }
             cipher = nil
@@ -270,6 +286,35 @@ public struct ItemDetailScreen: View {
             currentTOTP = nil
             errorMessage = VaultCoreError.map(error).localizedDescription
         }
+    }
+
+    private func makeLocalTOTPSnapshot(for loaded: PlaintextCipher, at date: Date) -> TOTPCodeSnapshot? {
+        guard loaded.type == .login,
+              let secret = loaded.login?.totp,
+              !secret.isEmpty,
+              var cfg = try? TOTP.parse(secret) else {
+            return nil
+        }
+        defer { cfg.eraseSecret() }
+        let code = TOTP.code(for: cfg, at: date)
+        let rem = TOTP.secondsRemaining(for: cfg, at: date)
+        let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
+        let nextCode = TOTP.code(for: cfg, at: exp)
+        let indexed = store.item(for: cipherID)
+        return TOTPCodeSnapshot(
+            cipherID: cipherID,
+            name: loaded.name,
+            subtitle: indexed?.subtitle ?? loaded.login?.username,
+            primaryWebsiteHost: indexed?.uris.first?.host ?? indexed?.domains.first,
+            primaryWebsiteURL: indexed?.uris.first?.rawURI ?? loaded.login?.uris.first?.uri,
+            reprompt: loaded.reprompt,
+            code: code,
+            nextCode: nextCode,
+            period: cfg.period,
+            remainingSeconds: rem,
+            expirationDate: exp,
+            lastUsedDate: nil
+        )
     }
 
     private func clearSecretsOnBackground() {
@@ -648,6 +693,8 @@ public struct ItemDetailScreen: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(.body, design: .monospaced))
                                 .autocorrectionDisabled()
+                                .disablePasswordAutoFill()
+                                .privacySensitive()
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 #endif
@@ -724,7 +771,11 @@ public struct ItemDetailScreen: View {
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Security Code", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.cardCode).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                            TextField("", text: $editor.cardCode)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .disablePasswordAutoFill()
+                                .privacySensitive()
                         }
 
                     case .identity:
@@ -758,7 +809,11 @@ public struct ItemDetailScreen: View {
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Private Key", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.sshPrivateKey).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                            TextField("", text: $editor.sshPrivateKey)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .disablePasswordAutoFill()
+                                .privacySensitive()
                         }
 
                     case .secureNote:
@@ -1433,10 +1488,9 @@ public struct ItemDetailScreen: View {
             reason: String(localized: "Confirm your master password to edit this protected item.", bundle: .module)
         ) { pw in
             await load(repromptPassword: pw)
-            if let loaded = cipher {
-                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                    inlineEditor = ItemEditViewModel(store: store, existing: loaded, repromptPassword: pw)
-                }
+            guard let loaded = cipher else { throw VaultCoreError.invalidCredentials }
+            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                inlineEditor = ItemEditViewModel(store: store, existing: loaded, repromptPassword: pw)
             }
         }
     }
@@ -1444,11 +1498,13 @@ public struct ItemDetailScreen: View {
     private func saveInlineEdit(_ editor: ItemEditViewModel) {
         Task {
             do {
-                _ = try await editor.save()
+                let saved = try await editor.save()
+                cipher = saved
+                requiresReprompt = saved.reprompt != 0
+                currentTOTP = makeLocalTOTPSnapshot(for: saved, at: Date())
                 withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                     inlineEditor = nil
                 }
-                await load(repromptPassword: verifiedRepromptPassword)
                 store.toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
             } catch {
                 // Error is displayed inline inside `editor.errorMessage`.

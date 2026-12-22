@@ -12,6 +12,9 @@ public struct ImportExportScreen: View {
         public var id: String { rawValue }
     }
 
+    private static let maxImportFileBytes = 50 * 1024 * 1024
+
+    @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let embedded: Bool
     @State private var mode: Mode = .importVault
@@ -62,11 +65,23 @@ public struct ImportExportScreen: View {
             defaultFilename: exportFilename
         ) { result in
             exportDocument = nil
+            masterPassword = ""
+            filePassword = ""
             if case .success = result {
                 statusMessage = String(localized: "Saved to Files", bundle: .module)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
                 masterPassword = ""
                 filePassword = ""
+                exportDocument = nil
             }
+        }
+        .onDisappear {
+            masterPassword = ""
+            filePassword = ""
+            exportDocument = nil
         }
     }
 
@@ -307,9 +322,14 @@ public struct ImportExportScreen: View {
         defer { isBusy = false }
 
         do {
+            let maxBytes = Self.maxImportFileBytes
             let data = try await Task.detached(priority: .userInitiated) {
                 let scoped = fileURL.startAccessingSecurityScopedResource()
                 defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+                if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > maxBytes {
+                    throw VaultCoreError.invalidInput("The selected import file exceeds the 50 MB limit.")
+                }
                 return try Data(contentsOf: fileURL)
             }.value
             let outcome = try await store.importVault(from: data, source: importSource, targetFolder: resolvedTargetFolder())
@@ -477,9 +497,14 @@ public struct MacImportSheet: View {
             .existing(id: targetSelection)
         }
         do {
+            let maxBytes = 50 * 1024 * 1024
             let data = try await Task.detached(priority: .userInitiated) {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > maxBytes {
+                    throw VaultCoreError.invalidInput("The selected import file exceeds the 50 MB limit.")
+                }
                 return try Data(contentsOf: url)
             }.value
             _ = try await store.importVault(from: data, source: source, targetFolder: target)
@@ -493,6 +518,7 @@ public struct MacImportSheet: View {
 // MARK: - macOS Dedicated Export Sheet (`Mac-Export.dc.html`, `560×336`, `CHANGES-2026-12-18.md §3`)
 
 public struct MacExportSheet: View {
+    @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let onDismiss: () -> Void
 
@@ -676,11 +702,28 @@ public struct MacExportSheet: View {
             defaultFilename: exportFilename
         ) { result in
             exportDocument = nil
+            clearPasswords()
             if case .success = result {
                 store.toastCoordinator.show(message: String(localized: "Vault exported", bundle: .module))
                 onDismiss()
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                clearPasswords()
+                exportDocument = nil
+            }
+        }
+        .onDisappear {
+            clearPasswords()
+            exportDocument = nil
+        }
+    }
+
+    private func clearPasswords() {
+        masterPassword = ""
+        filePassword = ""
+        confirmFilePassword = ""
     }
 
     private func runExport() async {

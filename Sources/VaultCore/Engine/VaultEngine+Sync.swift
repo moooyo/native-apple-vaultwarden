@@ -41,54 +41,14 @@ extension VaultEngine {
                 let response = try await client.sync(excludeDomains: false)
                 try requireEpoch(expectedEpoch)
 
-                guard response.hasCompleteCiphers else {
-                    throw VaultCoreError.conflict("Server returned an incomplete sync inventory; local vault preserved.")
-                }
-
-                let personalCiphers = response.ciphers.filter { $0.organizationId == nil }
-                let personalFolders = response.folders
-                let items = try await VaultCrypto.buildItemIndicesOffloaded(from: personalCiphers, using: userKey)
-                try requireEpoch(expectedEpoch)
-
-                let equivalentDomains = Self.extractEquivalentDomains(from: response.domains)
-                let now = Date()
-
-                let syncResult = try await database.saveVaultSync(
-                    ciphers: personalCiphers,
-                    folders: personalFolders,
-                    sends: response.sends,
-                    equivalentDomains: equivalentDomains,
-                    lastSyncDate: now,
-                    lastRevisionDate: preSyncRevision,
-                    accountName: response.profile.name,
-                    securityStamp: response.profile.securityStamp
+                let outcome = try await commitFullSyncResponse(
+                    response,
+                    revision: preSyncRevision,
+                    account: account,
+                    userKey: userKey,
+                    expectedEpoch: expectedEpoch
                 )
-                try requireEpoch(expectedEpoch)
-
-                applyProjections(
-                    items: items,
-                    folders: personalFolders,
-                    sends: response.sends,
-                    serverBaseURL: account.serverURL,
-                    userKey: userKey
-                )
-                lastLoadedDBRevision = syncResult.mutationRevision
-                if let updatedAccount = syncResult.account {
-                    unlockedAccount = updatedAccount
-                }
-
-                let outcome = SyncOutcome(
-                    skippedUnchanged: false,
-                    cipherCount: items.count,
-                    folderCount: cachedFolders.count,
-                    syncedAt: now,
-                    revisionDate: preSyncRevision
-                )
-                emit(.vaultChanged)
                 emit(.syncCompleted(outcome))
-
-                await publishCredentialIdentities()
-                await sshAgentManager.refreshPublicIdentities()
                 return outcome
             } catch {
                 let mapped = VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes)
@@ -96,6 +56,63 @@ extension VaultEngine {
                 throw mapped
             }
         }
+    }
+
+    /// Validates, persists, and applies a full `/api/sync` response atomically (shared by `sync` and `importVault`).
+    func commitFullSyncResponse(
+        _ response: SyncResponse,
+        revision: String?,
+        account: StoredAccount,
+        userKey: SymmetricCryptoKey,
+        expectedEpoch: UInt64
+    ) async throws -> SyncOutcome {
+        guard response.hasCompleteCiphers else {
+            throw VaultCoreError.conflict("Server returned an incomplete sync inventory; local vault preserved.")
+        }
+
+        let personalCiphers = response.ciphers.filter { $0.organizationId == nil }
+        let personalFolders = response.folders
+        let items = try await VaultCrypto.buildItemIndicesOffloaded(from: personalCiphers, using: userKey)
+        try requireEpoch(expectedEpoch)
+
+        let equivalentDomains = Self.extractEquivalentDomains(from: response.domains)
+        let now = Date()
+
+        let syncResult = try await database.saveVaultSync(
+            ciphers: personalCiphers,
+            folders: personalFolders,
+            sends: response.sends,
+            equivalentDomains: equivalentDomains,
+            lastSyncDate: now,
+            lastRevisionDate: revision,
+            accountName: response.profile.name,
+            securityStamp: response.profile.securityStamp
+        )
+        try requireEpoch(expectedEpoch)
+
+        applyProjections(
+            items: items,
+            folders: personalFolders,
+            sends: response.sends,
+            serverBaseURL: account.serverURL,
+            userKey: userKey
+        )
+        lastLoadedDBRevision = syncResult.mutationRevision
+        if let updatedAccount = syncResult.account {
+            unlockedAccount = updatedAccount
+        }
+
+        emit(.vaultChanged)
+        await publishCredentialIdentities()
+        await sshAgentManager.refreshPublicIdentities()
+
+        return SyncOutcome(
+            skippedUnchanged: false,
+            cipherCount: items.count,
+            folderCount: cachedFolders.count,
+            syncedAt: now,
+            revisionDate: revision
+        )
     }
 
     static func extractEquivalentDomains(from domains: DomainsResponse?) -> [[String]] {

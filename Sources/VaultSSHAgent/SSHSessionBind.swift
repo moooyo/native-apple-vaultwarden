@@ -210,10 +210,15 @@ public struct SSHSessionBindState: Sendable, Equatable {
         ]
         var keyError: Unmanaged<CFError>?
         guard let secKey = SecKeyCreateWithData(pkcs1DER as CFData, attrs as CFDictionary, &keyError) else {
+            _ = keyError?.takeRetainedValue()
             return false
         }
         var verifyError: Unmanaged<CFError>?
-        return SecKeyVerifySignature(secKey, secAlg, sessionID as CFData, rawSignature as CFData, &verifyError)
+        let verified = SecKeyVerifySignature(secKey, secAlg, sessionID as CFData, rawSignature as CFData, &verifyError)
+        if !verified {
+            _ = verifyError?.takeRetainedValue()
+        }
+        return verified
     }
 
     private static func decodePositiveMPInt(_ mpint: Data, fixedWidth: Int) -> Data? {

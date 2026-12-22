@@ -148,7 +148,8 @@ extension VaultEngine {
         }
 
         var totpCode: String?
-        if includeTOTP, let totpRaw = login.totp, let cfg = try? TOTP.parse(totpRaw) {
+        if includeTOTP, let totpRaw = login.totp, var cfg = try? TOTP.parse(totpRaw) {
+            defer { cfg.eraseSecret() }
             totpCode = TOTP.code(for: cfg)
         }
         await recordItemUse(cipherID: cipherID)
@@ -169,9 +170,10 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
         guard let secret = try VaultCrypto.decryptLoginTOTP(raw, using: key),
-              let cfg = try? TOTP.parse(secret) else {
+              var cfg = try? TOTP.parse(secret) else {
             throw AutoFillError.invalidCredentialMaterial
         }
+        defer { cfg.eraseSecret() }
         await recordItemUse(cipherID: cipherID)
         return FilledTOTPCredential(
             cipherID: cipherID,
@@ -207,8 +209,11 @@ extension VaultEngine {
 
         let pk = login.passkeys[pkIndex]
         guard let keyVal = pk.keyValue,
-              let der = Base64URL.decode(keyVal) ?? Data(base64Encoded: keyVal),
-              let credKey = try? CredentialKey(pkcs8Representation: der) else {
+              var der = Base64URL.decode(keyVal) ?? Data(base64Encoded: keyVal) else {
+            throw AutoFillError.invalidCredentialMaterial
+        }
+        defer { der.withUnsafeMutableBytes(SecureBytes.erase) }
+        guard let credKey = try? CredentialKey(pkcs8Representation: der) else {
             throw AutoFillError.invalidCredentialMaterial
         }
 
@@ -289,6 +294,9 @@ extension VaultEngine {
         if let existingID = existingCipherID,
            let existingRaw = try await database.cipher(id: existingID) {
             try requireAutoFillEpoch(expectedEpoch)
+            guard existingRaw.deletedDate == nil, existingRaw.archivedDate == nil else {
+                throw AutoFillError.itemNotFound
+            }
             guard existingRaw.reprompt == 0 else { throw AutoFillError.repromptRequired }
             var detail = try VaultCrypto.decryptCipher(existingRaw, using: key)
             guard case .login(var login) = detail.body else { throw AutoFillError.itemNotFound }
@@ -315,7 +323,8 @@ extension VaultEngine {
             return updated.id
         }
 
-        let itemTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? title! : (norm?.host ?? domain)
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle! : (norm?.host ?? domain)
         let draft = PlaintextCipher(
             body: .login(PlaintextLogin(
                 username: trimmedUser.isEmpty ? nil : trimmedUser,
@@ -367,14 +376,19 @@ extension VaultEngine {
             backupState: true
         ))
 
+        var pkcs8 = regResult.credentialKey.pkcs8Representation
+        let encodedKeyValue = pkcs8.base64EncodedString()
+        pkcs8.withUnsafeMutableBytes(SecureBytes.erase)
+
+        let trimmedRPName = rpName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let newPasskey = PlaintextPasskey(
             credentialID: Base64URL.encode(regResult.credentialId),
             keyType: "public-key",
             keyAlgorithm: algorithm == .edDSA ? "EdDSA" : "ECDSA",
             keyCurve: algorithm == .edDSA ? "Ed25519" : "P-256",
-            keyValue: regResult.credentialKey.pkcs8Representation.base64EncodedString(),
+            keyValue: encodedKeyValue,
             rpID: normalizedRP,
-            rpName: rpName,
+            rpName: trimmedRPName?.isEmpty == false ? trimmedRPName : nil,
             userHandle: userHandle.base64EncodedString(),
             userName: userName,
             userDisplayName: userDisplayName ?? userName,
@@ -387,6 +401,9 @@ extension VaultEngine {
         if let targetID = targetCipherID,
            let existingRaw = try await database.cipher(id: targetID) {
             try requireAutoFillEpoch(expectedEpoch)
+            guard existingRaw.deletedDate == nil, existingRaw.archivedDate == nil else {
+                throw AutoFillError.itemNotFound
+            }
             guard existingRaw.reprompt == 0 else { throw AutoFillError.repromptRequired }
             var detail = try VaultCrypto.decryptCipher(existingRaw, using: key)
             guard case .login(var login) = detail.body else { throw AutoFillError.itemNotFound }
@@ -405,7 +422,7 @@ extension VaultEngine {
                     uris: [PlaintextUri(uri: "https://\(normalizedRP)")],
                     passkeys: [newPasskey]
                 )),
-                name: (rpName?.isEmpty == false ? rpName! : normalizedRP),
+                name: (trimmedRPName?.isEmpty == false ? trimmedRPName! : normalizedRP),
                 usesPerItemKey: true
             )
             let created = try await autoFillCreateCipherOnline(account: account, request: try VaultCrypto.encryptCipher(draft, using: key))

@@ -99,6 +99,10 @@ final class MacAppState {
 
     private(set) var bootstrapError: String?
     @ObservationIgnored private var isBootstrapping = false
+    @ObservationIgnored private var isObservingStore = false
+    @ObservationIgnored private var lastObservedGeneration: UInt64 = 0
+    @ObservationIgnored private var lastObservedPhase: VaultStore.Phase = .signedOut
+    @ObservationIgnored private var lastObservedHotKeyEnabled: Bool = false
 
     var sidebarSelection: MacSidebarDestination? = .allItems
     var searchQuery: String = ""
@@ -173,6 +177,7 @@ final class MacAppState {
             activity.start()
             await store.bootstrap()
             await handlePhaseChanged()
+            startObservingStoreLifecycle()
             Self.logger.notice("OpenVault macOS composition root initialized.")
         } catch {
             Self.logger.error("OpenVault macOS bootstrap failed: \(error.localizedDescription, privacy: .public)")
@@ -181,9 +186,63 @@ final class MacAppState {
     }
 
     func shutdownForTermination() async {
+        isObservingStore = false
         await engine?.stopSSHAgentForTeardown()
         await engine?.lock()
         await database?.closeConnection()
+    }
+
+    /// Observes `VaultStore` session/policy transitions directly on `MacAppState` so clipboard clearing,
+    /// global hotkey registration, and phase reconciliation continue working even when the main window is closed.
+    private func startObservingStoreLifecycle() {
+        guard !isObservingStore, let store else { return }
+        isObservingStore = true
+        lastObservedGeneration = store.contentGeneration
+        lastObservedPhase = store.phase
+        lastObservedHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+        trackNextStoreLifecycleChange()
+    }
+
+    private func trackNextStoreLifecycleChange() {
+        guard isObservingStore, let store else { return }
+        withObservationTracking {
+            _ = store.contentGeneration
+            _ = store.phase
+            _ = store.policy.globalLockHotKeyEnabled
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.processObservedStoreLifecycleChange()
+            }
+        }
+    }
+
+    private func processObservedStoreLifecycleChange() async {
+        guard isObservingStore, let store else { return }
+        let currentGeneration = store.contentGeneration
+        let currentPhase = store.phase
+        let currentHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+
+        if currentGeneration != lastObservedGeneration {
+            lastObservedGeneration = currentGeneration
+            handleContentGenerationChanged()
+        }
+        if currentHotKeyEnabled != lastObservedHotKeyEnabled {
+            lastObservedHotKeyEnabled = currentHotKeyEnabled
+            syncGlobalHotKeyRegistration()
+        }
+        if currentPhase != lastObservedPhase {
+            let sameUnlockedAccount: Bool = {
+                if case (.unlocked(let oldAcc), .unlocked(let newAcc)) = (lastObservedPhase, currentPhase) {
+                    return oldAcc.id == newAcc.id
+                }
+                return false
+            }()
+            lastObservedPhase = currentPhase
+            if !sameUnlockedAccount {
+                await handlePhaseChanged()
+            }
+        }
+        trackNextStoreLifecycleChange()
     }
 
     // MARK: - State Reconciliation & Lifecycle

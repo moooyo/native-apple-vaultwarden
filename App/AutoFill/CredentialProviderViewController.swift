@@ -20,6 +20,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var engine: VaultEngine?
     private var activeTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var cancelPendingMasterPasswordUnlock: (@MainActor () -> Void)?
 
     private var activeDomains: [String] = []
     private var activePasskeyParams: ASPasskeyCredentialRequestParameters?
@@ -54,10 +55,25 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        let domainLabel: String = {
+            switch credentialRequest {
+            case let req as ASPasswordCredentialRequest:
+                return (req.credentialIdentity as? ASPasswordCredentialIdentity)?.serviceIdentifier.identifier ?? "OpenVault"
+            case let req as ASPasskeyCredentialRequest:
+                return (req.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier ?? "OpenVault"
+            case let req as ASOneTimeCodeCredentialRequest:
+                return (req.credentialIdentity as? ASOneTimeCodeCredentialIdentity)?.serviceIdentifier.identifier ?? "OpenVault"
+            default:
+                return "OpenVault"
+            }
+        }()
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to fill your credential.", bundle: .vaultUI))
+                let engine = try await self.unlockEngineWithFallback(
+                    domain: domainLabel,
+                    reason: String(localized: "Authenticate to fill your credential.", bundle: .vaultUI)
+                )
                 guard !Task.isCancelled else { return }
 
                 switch credentialRequest {
@@ -120,7 +136,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save a new passkey in OpenVault.", bundle: .vaultUI))
+                let engine = try await self.unlockEngineWithFallback(
+                    domain: identity.relyingPartyIdentifier,
+                    reason: String(localized: "Authenticate to save a new passkey in OpenVault.", bundle: .vaultUI)
+                )
                 guard !Task.isCancelled else { return }
 
                 let algorithms = request.supportedAlgorithms.compactMap { COSEAlgorithm(rawValue: $0.rawValue) }
@@ -128,6 +147,17 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     throw AutoFillError.unsupportedAlgorithm
                 }
                 let excluded = (request.excludedCredentials ?? []).map(\.credentialID)
+
+                // Attach to an existing matching login for the same RP + username instead of creating a duplicate item.
+                var targetCipherID: String?
+                let normalizedUser = identity.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !normalizedUser.isEmpty,
+                   let existing = try? await engine.candidates(forDomains: [identity.relyingPartyIdentifier], kind: .password) {
+                    targetCipherID = existing.first { candidate in
+                        candidate.username?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedUser
+                    }?.cipherID
+                }
+
                 let output = try await engine.registerPasskey(
                     rpID: identity.relyingPartyIdentifier,
                     rpName: identity.relyingPartyIdentifier,
@@ -136,7 +166,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     userDisplayName: identity.userName,
                     clientDataHash: request.clientDataHash,
                     supportedAlgorithms: algorithms.isEmpty ? [.es256, .edDSA] : algorithms,
-                    excludedCredentialIDs: excluded
+                    excludedCredentialIDs: excluded,
+                    targetCipherID: targetCipherID
                 )
                 guard !Task.isCancelled else { return }
 
@@ -335,7 +366,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         runTask { [weak self] in
             guard let self else { return }
             do {
-                let engine = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI))
+                let engine = try await self.unlockEngineWithFallback(
+                    domain: host,
+                    reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI)
+                )
                 guard !Task.isCancelled else { return }
                 let matches = (try? await engine.candidates(forDomains: [host], kind: .password)) ?? []
                 guard !Task.isCancelled else { return }
@@ -347,32 +381,28 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     initialUsername: initialUser,
                     password: password,
                     onSave: { [weak self] title, user, targetCipherID in
-                        guard let self else { return }
-                        self.runTask { [weak self] in
-                            guard let self else { return }
-                            do {
-                                let active = try await self.unlockEngine(reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI))
-                                let savedID = try await active.savePassword(
-                                    domain: host,
-                                    username: user,
-                                    password: password,
-                                    title: title,
-                                    existingCipherID: targetCipherID
-                                )
-                                await SystemCredentialIdentityPublisher.saveBestEffort([
-                                    PublishedCredentialIdentity(
-                                        recordIdentifier: savedID,
-                                        kind: .password,
-                                        serviceIdentifier: host,
-                                        user: user.isEmpty ? title : user,
-                                        rank: 10
-                                    ),
-                                ])
-                                await self.extensionContext.completeSavePasswordRequest()
-                            } catch {
-                                self.cancel(for: error)
-                            }
-                        }
+                        guard let self else { throw AutoFillError.cancelled }
+                        let active = try await self.unlockEngineWithFallback(
+                            domain: host,
+                            reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI)
+                        )
+                        let savedID = try await active.savePassword(
+                            domain: host,
+                            username: user,
+                            password: password,
+                            title: title,
+                            existingCipherID: targetCipherID
+                        )
+                        await SystemCredentialIdentityPublisher.saveBestEffort([
+                            PublishedCredentialIdentity(
+                                recordIdentifier: savedID,
+                                kind: .password,
+                                serviceIdentifier: host,
+                                user: user.isEmpty ? title : user,
+                                rank: 10
+                            ),
+                        ])
+                        await self.extensionContext.completeSavePasswordRequest()
                     },
                     onCancel: { [weak self] in self?.cancel(code: .userCanceled) }
                 )
@@ -467,6 +497,70 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         return activeEngine
     }
 
+    /// Unlocks via biometrics when enrolled and available, automatically falling back to an interactive
+    /// Master Password prompt when biometrics is disabled, unavailable, invalidated, or fails.
+    private func unlockEngineWithFallback(domain: String, reason: String) async throws -> VaultEngine {
+        if let engine, await engine.isUnlocked { return engine }
+        let activeEngine = try ensureEngine()
+        var initialError: String?
+
+        if await activeEngine.isBiometricUnlockAvailable() {
+            do {
+                _ = try await activeEngine.unlockWithBiometrics(reason: reason, fallbackTitle: nil)
+                return activeEngine
+            } catch VaultCoreError.cancelled, VaultCoreError.securityBridge(.userCancelled) {
+                throw VaultCoreError.cancelled
+            } catch {
+                initialError = error.localizedDescription
+            }
+        }
+
+        return try await presentMasterPasswordUnlock(
+            engine: activeEngine,
+            domain: domain,
+            initialError: initialError
+        )
+    }
+
+    private func presentMasterPasswordUnlock(
+        engine: VaultEngine,
+        domain: String,
+        initialError: String?
+    ) async throws -> VaultEngine {
+        cancelPendingMasterPasswordUnlock?()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var resumed = false
+                let finish: @MainActor (Result<VaultEngine, Error>) -> Void = { [weak self] result in
+                    guard !resumed else { return }
+                    resumed = true
+                    self?.cancelPendingMasterPasswordUnlock = nil
+                    continuation.resume(with: result)
+                }
+                self.cancelPendingMasterPasswordUnlock = {
+                    finish(.failure(VaultCoreError.cancelled))
+                }
+                embedRootView(
+                    AutoFillMasterPasswordUnlockView(
+                        domain: domain,
+                        initialError: initialError,
+                        onUnlock: { password in
+                            _ = try await engine.unlockWithPassword(password)
+                            finish(.success(engine))
+                        },
+                        onCancel: {
+                            finish(.failure(VaultCoreError.cancelled))
+                        }
+                    )
+                )
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPendingMasterPasswordUnlock?()
+            }
+        }
+    }
+
     private func presentUnlocking(domain: String) {
         embedRootView(
             NavigationStack {
@@ -540,6 +634,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     private func teardown() {
+        cancelPendingMasterPasswordUnlock?()
+        cancelPendingMasterPasswordUnlock = nil
         activeTask?.cancel()
         activeTask = nil
         searchTask?.cancel()
@@ -547,6 +643,116 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         if let engine {
             self.engine = nil
             Task { await engine.lock() }
+        }
+    }
+}
+
+private struct AutoFillMasterPasswordUnlockView: View {
+    let domain: String
+    let initialError: String?
+    let onUnlock: @MainActor (String) async throws -> Void
+    let onCancel: @MainActor () -> Void
+
+    @State private var password = ""
+    @State private var isUnlocking = false
+    @State private var errorMessage: String?
+    @FocusState private var isFocused: Bool
+
+    init(
+        domain: String,
+        initialError: String?,
+        onUnlock: @escaping @MainActor (String) async throws -> Void,
+        onCancel: @escaping @MainActor () -> Void
+    ) {
+        self.domain = domain
+        self.initialError = initialError
+        self.onUnlock = onUnlock
+        self.onCancel = onCancel
+        _errorMessage = State(initialValue: initialError)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: VaultTokens.Spacing.lg) {
+                OpenVaultAppIconTile(size: 56)
+
+                VStack(spacing: VaultTokens.Spacing.xs) {
+                    Text("Unlock OpenVault", bundle: .vaultUI)
+                        .font(VaultTokens.Typography.title)
+                    if !domain.isEmpty {
+                        Text(domain)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                SecureField(text: $password) {
+                    Text("Master Password", bundle: .vaultUI)
+                }
+                .textFieldStyle(.roundedBorder)
+                .disablePasswordAutoFill()
+                .privacySensitive()
+                .focused($isFocused)
+                .onSubmit { submit() }
+                .frame(maxWidth: 320)
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                }
+
+                Button { submit() } label: {
+                    if isUnlocking {
+                        ProgressView().controlSize(.small)
+                            .frame(maxWidth: 260)
+                    } else {
+                        Text("Unlock", bundle: .vaultUI)
+                            .frame(maxWidth: 260)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .disabled(isUnlocking || password.isEmpty)
+            }
+            .padding(VaultTokens.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(VaultTokens.Colors.groupedBackground)
+            #if os(macOS)
+            .frame(minWidth: 380, minHeight: 420)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .cancel) {
+                        password = ""
+                        onCancel()
+                    }
+                    .disabled(isUnlocking)
+                }
+            }
+            .onAppear { isFocused = true }
+            .onDisappear { password = "" }
+        }
+    }
+
+    private func submit() {
+        let candidate = password
+        guard !candidate.isEmpty, !isUnlocking else { return }
+        isUnlocking = true
+        errorMessage = nil
+        password = ""
+        Task { @MainActor in
+            do {
+                try await onUnlock(candidate)
+            } catch {
+                isUnlocking = false
+                errorMessage = error.localizedDescription
+                isFocused = true
+            }
         }
     }
 }

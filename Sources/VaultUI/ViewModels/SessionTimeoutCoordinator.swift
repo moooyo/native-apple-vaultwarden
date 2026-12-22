@@ -139,24 +139,38 @@ public final class SessionTimeoutCoordinator {
         }
     }
 
+    private struct PendingWake: @unchecked Sendable {
+        var continuation: CheckedContinuation<Void, Never>?
+        var completed = false
+    }
+
     private func sleepUntilDeadlineOrStateChange(_ delay: Duration) async {
         let clamped = delay < .seconds(1) ? .seconds(1) : delay
-        let pending = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let pending = Mutex<PendingWake>(PendingWake())
+        let wake: @Sendable () -> Void = {
+            let cont = pending.withLock { box -> CheckedContinuation<Void, Never>? in
+                box.completed = true
+                let c = box.continuation
+                box.continuation = nil
+                return c
+            }
+            cont?.resume()
+        }
+
         let sleepTask = Task {
             try? await Task.sleep(for: clamped)
-            pending.withLock { slot in
-                let cont = slot
-                slot = nil
-                return cont
-            }?.resume()
+            wake()
         }
         defer { sleepTask.cancel() }
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let shouldResumeNow = pending.withLock { slot -> Bool in
-                    if Task.isCancelled || sleepTask.isCancelled { return true }
-                    slot = continuation
+                let shouldResumeNow = pending.withLock { box -> Bool in
+                    if box.completed || Task.isCancelled || sleepTask.isCancelled {
+                        box.completed = true
+                        return true
+                    }
+                    box.continuation = continuation
                     return false
                 }
                 if shouldResumeNow {
@@ -167,30 +181,35 @@ public final class SessionTimeoutCoordinator {
                     _ = store.isUnlocked
                     _ = store.policy.autoLockPolicy
                 } onChange: {
-                    pending.withLock { slot in
-                        let cont = slot
-                        slot = nil
-                        return cont
-                    }?.resume()
+                    wake()
                 }
             }
         } onCancel: {
             sleepTask.cancel()
-            pending.withLock { slot in
-                let cont = slot
-                slot = nil
-                return cont
-            }?.resume()
+            wake()
         }
     }
 
     private func waitForUnlockOrPolicyChange() async {
-        let pending = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let pending = Mutex<PendingWake>(PendingWake())
+        let wake: @Sendable () -> Void = {
+            let cont = pending.withLock { box -> CheckedContinuation<Void, Never>? in
+                box.completed = true
+                let c = box.continuation
+                box.continuation = nil
+                return c
+            }
+            cont?.resume()
+        }
+
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let shouldResumeNow = pending.withLock { slot -> Bool in
-                    if Task.isCancelled { return true }
-                    slot = continuation
+                let shouldResumeNow = pending.withLock { box -> Bool in
+                    if box.completed || Task.isCancelled {
+                        box.completed = true
+                        return true
+                    }
+                    box.continuation = continuation
                     return false
                 }
                 if shouldResumeNow {
@@ -201,19 +220,11 @@ public final class SessionTimeoutCoordinator {
                     _ = store.isUnlocked
                     _ = store.policy.autoLockPolicy
                 } onChange: {
-                    pending.withLock { slot in
-                        let cont = slot
-                        slot = nil
-                        return cont
-                    }?.resume()
+                    wake()
                 }
             }
         } onCancel: {
-            pending.withLock { slot in
-                let cont = slot
-                slot = nil
-                return cont
-            }?.resume()
+            wake()
         }
     }
 

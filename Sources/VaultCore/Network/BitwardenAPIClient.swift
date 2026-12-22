@@ -32,6 +32,7 @@ public final class BitwardenAPIClient: Sendable {
     private actor TokenCache {
         private var grant: AccessGrant?
         private var inFlightRefresh: Task<AccessGrant, Error>?
+        private var generation: UInt64 = 0
 
         init(grant: AccessGrant? = nil) {
             self.grant = grant
@@ -42,16 +43,17 @@ public final class BitwardenAPIClient: Sendable {
         }
 
         func clear() {
+            generation &+= 1
             grant = nil
             inFlightRefresh?.cancel()
             inFlightRefresh = nil
         }
 
         func validToken(
-            forceRefresh: Bool,
+            failedToken: String? = nil,
             refreshHandler: TokenRefreshHandler?
         ) async throws -> String {
-            if !forceRefresh, let grant, grant.isValid() {
+            if let grant, grant.isValid(), failedToken == nil || grant.token != failedToken {
                 return grant.token
             }
             guard let refreshHandler else {
@@ -60,15 +62,20 @@ public final class BitwardenAPIClient: Sendable {
             if let existing = inFlightRefresh {
                 return try await existing.value.token
             }
+            let startGeneration = generation
             let task = Task { try await refreshHandler() }
             inFlightRefresh = task
             do {
                 let fresh = try await task.value
-                grant = fresh
-                inFlightRefresh = nil
+                if generation == startGeneration {
+                    grant = fresh
+                    inFlightRefresh = nil
+                }
                 return fresh.token
             } catch {
-                inFlightRefresh = nil
+                if generation == startGeneration {
+                    inFlightRefresh = nil
+                }
                 throw error
             }
         }
@@ -360,35 +367,7 @@ public final class BitwardenAPIClient: Sendable {
         preformattedMultipartBoundary: String? = nil
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
-        let boundary: String
-        let uploadURL: URL
-        let ownedStagedURL: URL?
-        if let preformattedMultipartBoundary {
-            boundary = preformattedMultipartBoundary
-            uploadURL = fileURL
-            ownedStagedURL = nil
-        } else {
-            boundary = Self.makeMultipartBoundary()
-            let staged = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
-            uploadURL = staged
-            ownedStagedURL = staged
-        }
-        defer {
-            if let ownedStagedURL {
-                try? FileManager.default.removeItem(at: ownedStagedURL)
-            }
-        }
-
-        try await executeAuthenticated { [self] bearer in
-            var request = self.makeRequest(
-                url: url,
-                method: "POST",
-                contentType: "multipart/form-data; boundary=\(boundary)"
-            )
-            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await self.transport.uploadFile(request, fileURL: uploadURL)
-            try self.checkHTTPStatus(response, data: data)
-        }
+        try await uploadMultipartFile(to: url, fileURL: fileURL, preformattedMultipartBoundary: preformattedMultipartBoundary)
     }
 
     public func attachmentDownloadInfo(cipherID: String, attachmentID: String) async throws -> AttachmentModel {
@@ -408,7 +387,12 @@ public final class BitwardenAPIClient: Sendable {
             applyCustomHeaders: isSameOrigin,
             maximumResponseBytes: maximumBytes
         )
-        try checkHTTPStatus(response, data: Data())
+        do {
+            try checkHTTPStatus(response, data: Data())
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw error
+        }
     }
 
     public func deleteAttachment(cipherID: String, attachmentID: String) async throws {
@@ -443,6 +427,14 @@ public final class BitwardenAPIClient: Sendable {
         preformattedMultipartBoundary: String? = nil
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["sends", sendID, "file", fileID])
+        try await uploadMultipartFile(to: url, fileURL: fileURL, preformattedMultipartBoundary: preformattedMultipartBoundary)
+    }
+
+    private func uploadMultipartFile(
+        to url: URL,
+        fileURL: URL,
+        preformattedMultipartBoundary: String?
+    ) async throws {
         let boundary: String
         let uploadURL: URL
         let ownedStagedURL: URL?
@@ -511,12 +503,12 @@ public final class BitwardenAPIClient: Sendable {
     private func executeAuthenticated<T: Sendable>(
         _ operation: @Sendable (String) async throws -> T
     ) async throws -> T {
-        let token = try await tokenCache.validToken(forceRefresh: false, refreshHandler: refreshHandler)
+        let token = try await tokenCache.validToken(failedToken: nil, refreshHandler: refreshHandler)
         do {
             return try await operation(token)
         } catch NetworkingError.unauthorized {
             guard refreshHandler != nil else { throw NetworkingError.unauthorized(message: nil) }
-            let refreshed = try await tokenCache.validToken(forceRefresh: true, refreshHandler: refreshHandler)
+            let refreshed = try await tokenCache.validToken(failedToken: token, refreshHandler: refreshHandler)
             return try await operation(refreshed)
         }
     }

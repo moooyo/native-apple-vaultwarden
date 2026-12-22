@@ -93,8 +93,11 @@ public struct CodeCardView: View {
     private var websiteURL: URL? {
         if let raw = entry.snapshot.primaryWebsiteURL ?? entry.item.uris.first?.rawURI {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return URL(string: trimmed.contains("://") ? trimmed : "https://\(trimmed)")
+            if !trimmed.isEmpty,
+               let candidate = URL(string: trimmed.contains("://") ? trimmed : "https://\(trimmed)"),
+               let scheme = candidate.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                return candidate
             }
         }
         if let host = entry.snapshot.primaryWebsiteHost ?? entry.item.uris.first?.host ?? entry.item.domains.first,

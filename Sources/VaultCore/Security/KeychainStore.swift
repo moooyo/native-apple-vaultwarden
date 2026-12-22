@@ -116,7 +116,12 @@ public final class DataProtectionKeychainItemStore: KeychainItemStore, Sendable 
             insert[kSecValueData as String] = data
             insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             let addStatus = SecItemAdd(insert as CFDictionary, nil)
-            if addStatus != errSecSuccess {
+            if addStatus == errSecDuplicateItem {
+                let retryStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+                if retryStatus != errSecSuccess {
+                    throw Self.mapStatus(retryStatus)
+                }
+            } else if addStatus != errSecSuccess {
                 throw Self.mapStatus(addStatus)
             }
         }
@@ -220,6 +225,7 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 [.privateKeyUsage, .biometryCurrentSet],
                 &accessError
             ) else {
+                _ = accessError?.takeRetainedValue()
                 throw SecurityBridgeError.unavailable
             }
 
@@ -238,6 +244,7 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
 
             var keyError: Unmanaged<CFError>?
             guard SecKeyCreateRandomKey(attributes as CFDictionary, &keyError) != nil else {
+                _ = keyError?.takeRetainedValue()
                 throw SecurityBridgeError.unavailable
             }
         }
@@ -283,6 +290,7 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 plaintext as CFData,
                 &error
             ) as Data? else {
+                _ = error?.takeRetainedValue()
                 throw SecurityBridgeError.unavailable
             }
             return encrypted
@@ -461,7 +469,8 @@ public final class KeychainStore: Sendable {
     }
 
     public func refreshToken() async throws -> String? {
-        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.refreshToken) else { return nil }
+        guard var data = try await getSecret(item: OpenVaultConstants.KeychainItem.refreshToken) else { return nil }
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
         return String(data: data, encoding: .utf8)
     }
 
@@ -470,11 +479,14 @@ public final class KeychainStore: Sendable {
             try await removeSecret(item: OpenVaultConstants.KeychainItem.refreshToken)
             return
         }
-        try await setSecret(Data(token.utf8), item: OpenVaultConstants.KeychainItem.refreshToken)
+        var data = Data(token.utf8)
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
+        try await setSecret(data, item: OpenVaultConstants.KeychainItem.refreshToken)
     }
 
     public func rememberedDevice() async throws -> String? {
-        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice) else { return nil }
+        guard var data = try await getSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice) else { return nil }
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
         return String(data: data, encoding: .utf8)
     }
 
@@ -483,11 +495,14 @@ public final class KeychainStore: Sendable {
             try await removeSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice)
             return
         }
-        try await setSecret(Data(token.utf8), item: OpenVaultConstants.KeychainItem.rememberedDevice)
+        var data = Data(token.utf8)
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
+        try await setSecret(data, item: OpenVaultConstants.KeychainItem.rememberedDevice)
     }
 
     public func customHeaders() async throws -> [String: String] {
-        guard let data = try await getSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders) else { return [:] }
+        guard var data = try await getSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders) else { return [:] }
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
         return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
     }
 
@@ -496,7 +511,8 @@ public final class KeychainStore: Sendable {
         if sanitized.isEmpty {
             try await removeSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders)
         } else {
-            let encoded = try JSONEncoder().encode(sanitized)
+            var encoded = try JSONEncoder().encode(sanitized)
+            defer { encoded.withUnsafeMutableBytes(SecureBytes.erase) }
             try await setSecret(encoded, item: OpenVaultConstants.KeychainItem.homelabHeaders)
         }
     }

@@ -59,6 +59,12 @@ public actor VaultDatabase {
                     withIntermediateDirectories: true,
                     attributes: [.posixPermissions: 0o700]
                 )
+                // Pre-create with 0600 permissions before SQLite opens it so there is no umask window.
+                _ = FileManager.default.createFile(
+                    atPath: databaseURL.path,
+                    contents: nil,
+                    attributes: [.posixPermissions: 0o600]
+                )
             } catch {
                 throw VaultStorageError.directoryCreationFailed(error.localizedDescription)
             }
@@ -440,11 +446,16 @@ public actor VaultDatabase {
                 try FolderRecord.deleteOne(db, key: id)
                 let decoder = BitwardenJSON.localDecoder()
                 let encoder = BitwardenJSON.encoder()
-                for var rec in try CipherRecord.fetchAll(db) {
+                var updatedRecords: [CipherRecord] = []
+                let cursor = try CipherRecord.fetchCursor(db)
+                while var rec = try cursor.next() {
                     var cipher = try self.decodeCipher(rec.enc_json, using: decoder)
                     guard cipher.folderId == id else { continue }
                     cipher.folderId = nil
                     rec.enc_json = try self.encodeCipher(cipher, using: encoder)
+                    updatedRecords.append(rec)
+                }
+                for rec in updatedRecords {
                     try rec.save(db)
                 }
                 try self.bumpMutationRevision(db)

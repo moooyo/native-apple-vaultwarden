@@ -38,13 +38,17 @@ public enum TOTPError: Error, Equatable, Sendable {
 
 /// Parsed configuration for generating time-based (TOTP) or Steam Guard one-time passwords.
 public struct TOTPConfiguration: Sendable, Equatable, Hashable {
-    public let secret: Data
+    public private(set) var secret: Data
     public let algorithm: TOTPAlgorithm
     public let digits: Int
     public let period: Int
     public let isSteam: Bool
     public let issuer: String?
     public let accountName: String?
+
+    public mutating func eraseSecret() {
+        secret.withUnsafeMutableBytes(SecureBytes.erase)
+    }
 
     public init(
         secret: Data,
@@ -155,9 +159,10 @@ public enum TOTP: Sendable {
         return formatNumericCode(binaryCode, digits: safeDigits)
     }
 
-    /// Parses `input` and generates a TOTP or Steam Guard code at `date`.
+    /// Parses `input` and generates a TOTP or Steam Guard code at `date`, erasing the decoded secret buffer before returning.
     public static func code(for input: String, at date: Date = Date()) throws -> String {
-        let configuration = try parse(input)
+        var configuration = try parse(input)
+        defer { configuration.eraseSecret() }
         return code(for: configuration, at: date)
     }
 

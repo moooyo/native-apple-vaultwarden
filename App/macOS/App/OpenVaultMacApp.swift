@@ -28,14 +28,20 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
         }
         isTerminatingAsync = true
         Task { @MainActor [weak self] in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await onShutdown() }
-                group.addTask { try? await Task.sleep(for: .milliseconds(1500)) }
-                _ = await group.next()
-                group.cancelAll()
+            var didReply = false
+            let replyOnce: @MainActor () -> Void = { [weak self] in
+                guard !didReply else { return }
+                didReply = true
+                self?.hasCompletedTerminationShutdown = true
+                sender.reply(toApplicationShouldTerminate: true)
             }
-            self?.hasCompletedTerminationShutdown = true
-            sender.reply(toApplicationShouldTerminate: true)
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                replyOnce()
+            }
+            await onShutdown()
+            timeoutTask.cancel()
+            replyOnce()
         }
         return .terminateLater
     }
@@ -201,6 +207,7 @@ private struct OpenVaultCommands: Commands {
             let selected = appState.selectedItem
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
             let hasActiveSelection = isUnlocked && selected != nil && !isTrashSelection
+            let isEditableSelection = hasActiveSelection && selected?.isArchived != true && appState.sidebarSelection != .archive
 
             Button {
                 if let item = selected {
@@ -209,7 +216,7 @@ private struct OpenVaultCommands: Commands {
                 }
             } label: { Text("Edit", bundle: .vaultUI) }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!hasActiveSelection)
+            .disabled(!isEditableSelection)
 
             Button {
                 if let item = selected, !item.isTrashed {
@@ -316,19 +323,6 @@ private struct MacRootSceneView: View {
             if phase == .active, store.isUnlocked {
                 Task { _ = await store.engine.reloadFromDatabaseIfStale() }
             }
-        }
-        .onChange(of: store.contentGeneration) { _, _ in
-            appState.handleContentGenerationChanged()
-        }
-        .onChange(of: store.policy.globalLockHotKeyEnabled) { _, _ in
-            appState.syncGlobalHotKeyRegistration()
-        }
-        .onChange(of: store.phase) { oldPhase, newPhase in
-            if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
-               oldAccount.id == newAccount.id {
-                return
-            }
-            Task { await appState.handlePhaseChanged() }
         }
     }
 }

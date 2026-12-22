@@ -21,7 +21,6 @@ public struct GeneratorScreen: View {
     @State private var copiedHistoryID: String?
     @State private var copyBadgeTask: Task<Void, Never>?
     @State private var historyBadgeTask: Task<Void, Never>?
-    @State private var showClearHistoryConfirmation = false
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
     @State private var showHistoryPopover = false
@@ -162,12 +161,12 @@ public struct GeneratorScreen: View {
 
     private func padGeneratorBody(viewModel: GeneratorViewModel) -> some View {
         @Bindable var viewModel = viewModel
-        return ScrollView {
-            GeometryReader { proxy in
-                let available = max(0, proxy.size.width - 56 - 28)
-                let leftWidth = available * (1.1 / 2.1)
-                let rightWidth = available * (1.0 / 2.1)
+        return GeometryReader { proxy in
+            let available = max(0, proxy.size.width - 56 - 28)
+            let leftWidth = available * (1.1 / 2.1)
+            let rightWidth = available * (1.0 / 2.1)
 
+            ScrollView {
                 HStack(alignment: .top, spacing: 28) {
                     VStack(alignment: .leading, spacing: 16) {
                         modePicker(viewModel: viewModel)
@@ -188,8 +187,8 @@ public struct GeneratorScreen: View {
                 .padding(.horizontal, 28)
                 .padding(.top, 12)
                 .padding(.bottom, 40)
+                .frame(maxWidth: .infinity, alignment: .top)
             }
-            .frame(minHeight: 560)
         }
     }
 

@@ -9,19 +9,11 @@ public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseI
     case username
 }
 
-public enum UsernameStrategy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case plusAddressedEmail
-    case catchAllEmail
-    case randomWord
-}
-
 @MainActor
 @Observable
 public final class GeneratorViewModel {
     public static let passwordLengthRange: ClosedRange<Int> = PasswordGenerator.validLengthRange.lowerBound...64
     public static let passphraseWordCountRange: ClosedRange<Int> = PassphraseGenerator.validWordCountRange
-    public static let usernameRandomLengthRange: ClosedRange<Int> = UsernameGenerator.validRandomLengthRange
-    public static let usernameDigitCountRange: ClosedRange<Int> = UsernameGenerator.validDigitCountRange
 
     public var mode: GeneratorMode = .password {
         didSet { if !suppressAutoRegenerate, mode != oldValue { _ = generate() } }
@@ -48,9 +40,6 @@ public final class GeneratorViewModel {
         didSet { if !suppressAutoRegenerate, passphraseOptions != oldValue, mode == .passphrase { _ = generate() } }
     }
 
-    public var usernameStrategy: UsernameStrategy = .plusAddressedEmail {
-        didSet { if !suppressAutoRegenerate, usernameStrategy != oldValue, mode == .username { _ = generate() } }
-    }
     public var aliasBaseName: String = "" {
         didSet { if !suppressAutoRegenerate, aliasBaseName != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
     }
@@ -64,24 +53,6 @@ public final class GeneratorViewModel {
             if !suppressAutoRegenerate, aliasSuffixLength != oldValue, mode == .username { _ = generate() }
         }
     }
-    public var usernameBaseEmail: String = "" {
-        didSet { if !suppressAutoRegenerate, usernameBaseEmail != oldValue, mode == .username { refreshUsernamePreservingRandomPart() } }
-    }
-    public var usernameRandomLength: Int = 8 {
-        didSet { if !suppressAutoRegenerate, usernameRandomLength != oldValue, mode == .username { _ = generate() } }
-    }
-    public var usernameCatchAllDomain: String = "" {
-        didSet { if !suppressAutoRegenerate, usernameCatchAllDomain != oldValue, mode == .username { refreshUsernamePreservingRandomPart() } }
-    }
-    public var usernameCapitalize: Bool = false {
-        didSet { if !suppressAutoRegenerate, usernameCapitalize != oldValue, mode == .username { _ = generate() } }
-    }
-    public var usernameIncludeNumber: Bool = true {
-        didSet { if !suppressAutoRegenerate, usernameIncludeNumber != oldValue, mode == .username { _ = generate() } }
-    }
-    public var usernameDigitCount: Int = 4 {
-        didSet { if !suppressAutoRegenerate, usernameDigitCount != oldValue, mode == .username { _ = generate() } }
-    }
 
     public private(set) var generatedValue: String = ""
     public private(set) var entropyBits: Double = 0
@@ -92,8 +63,6 @@ public final class GeneratorViewModel {
 
     @ObservationIgnored private let engine: VaultEngine?
     @ObservationIgnored private var lastAliasSuffix: String?
-    @ObservationIgnored private var lastPlusTag: String?
-    @ObservationIgnored private var lastCatchAllLocalPart: String?
     @ObservationIgnored private var suppressAutoRegenerate = false
 
     public init(engine: VaultEngine? = nil, defaultEmail: String? = nil) {
@@ -145,43 +114,8 @@ public final class GeneratorViewModel {
     private func randomAliasSuffix(length: Int) -> String {
         let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
         let count = max(2, min(12, length))
-        let bytes = (try? SecureRandom.bytes(count)) ?? Data((0..<count).map { _ in UInt8.random(in: 0...255) })
-        return String(bytes.map { alphabet[Int($0) % alphabet.count] })
-    }
-
-    public func refreshUsernamePreservingRandomPart() {
-        guard mode == .username else { return }
-        errorMessage = nil
-        let previousValue = generatedValue
-
-        switch usernameStrategy {
-        case .plusAddressedEmail:
-            let trimmed = usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let atIndex = trimmed.firstIndex(of: "@") else { generatedValue = ""; return }
-            let local = String(trimmed[..<atIndex])
-            let domain = String(trimmed[trimmed.index(after: atIndex)...])
-            guard !local.isEmpty, !domain.isEmpty else { generatedValue = ""; return }
-            if let tag = lastPlusTag, !tag.isEmpty { generatedValue = "\(local)+\(tag)@\(domain)" }
-            else if domain.contains(".") { _ = generate() }
-            else { generatedValue = "\(local)@\(domain)" }
-
-        case .catchAllEmail:
-            let domain = usernameCatchAllDomain
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            guard !domain.isEmpty else { generatedValue = ""; return }
-            if let local = lastCatchAllLocalPart, !local.isEmpty { generatedValue = "\(local)@\(domain)" }
-            else if domain.contains(".") { _ = generate() }
-            else { generatedValue = "" }
-
-        case .randomWord:
-            break
-        }
-
-        if !generatedValue.isEmpty, !previousValue.isEmpty, generatedValue != previousValue,
-           let first = history.first, first.value == previousValue {
-            history[0] = GeneratorHistoryItem(id: first.id, value: generatedValue, createdAt: first.createdAt)
-        }
+        var rng = SystemRandomNumberGenerator()
+        return String((0..<count).map { _ in alphabet[Int.random(in: 0..<alphabet.count, using: &rng)] })
     }
 
     @discardableResult
@@ -221,19 +155,6 @@ public final class GeneratorViewModel {
             strengthLevel = .veryWeak
             errorMessage = error.localizedDescription
             return ""
-        }
-    }
-
-    private func captureUsernameRandomPart(from value: String) {
-        switch usernameStrategy {
-        case .plusAddressedEmail:
-            if let plus = value.firstIndex(of: "+"), let at = value.firstIndex(of: "@"), plus < at {
-                lastPlusTag = String(value[value.index(after: plus)..<at])
-            }
-        case .catchAllEmail:
-            if let at = value.firstIndex(of: "@") { lastCatchAllLocalPart = String(value[..<at]) }
-        case .randomWord:
-            break
         }
     }
 
@@ -278,20 +199,6 @@ public final class GeneratorViewModel {
         history = []
         isLoadingHistory = false
         errorMessage = nil
-        usernameBaseEmail = ""
-        usernameCatchAllDomain = ""
-        lastPlusTag = nil
-        lastCatchAllLocalPart = nil
-    }
-
-    private func buildUsernameMode() -> UsernameMode {
-        switch usernameStrategy {
-        case .plusAddressedEmail:
-            return .plusAddressedEmail(baseEmail: usernameBaseEmail, randomLength: usernameRandomLength)
-        case .catchAllEmail:
-            return .catchAllEmail(domain: usernameCatchAllDomain, capitalize: usernameCapitalize, includeNumber: usernameIncludeNumber)
-        case .randomWord:
-            return .randomWord(capitalize: usernameCapitalize, includeNumber: usernameIncludeNumber, digitCount: usernameDigitCount)
-        }
+        lastAliasSuffix = nil
     }
 }
