@@ -99,6 +99,8 @@ public struct OTPRingCountdown: View {
     private let lineWidthOverride: CGFloat?
     private let showsLabel: Bool
     private let centerLabel: String?
+    private let primaryLabelColor: Bool
+    private let scalesWithDynamicType: Bool
     private let accessibilityLabelOverride: Text?
 
     public init(
@@ -108,6 +110,8 @@ public struct OTPRingCountdown: View {
         lineWidth: CGFloat? = nil,
         showsLabel: Bool = true,
         centerLabel: String? = nil,
+        primaryLabelColor: Bool = false,
+        scalesWithDynamicType: Bool = true,
         accessibilityLabel: Text? = nil
     ) {
         self.secondsRemaining = secondsRemaining
@@ -116,6 +120,8 @@ public struct OTPRingCountdown: View {
         self.lineWidthOverride = lineWidth
         self.showsLabel = showsLabel
         self.centerLabel = centerLabel
+        self.primaryLabelColor = primaryLabelColor
+        self.scalesWithDynamicType = scalesWithDynamicType
         self.accessibilityLabelOverride = accessibilityLabel
     }
 
@@ -126,7 +132,7 @@ public struct OTPRingCountdown: View {
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
         let isResetting = OTPRingMath.isResetting(fraction: fraction, previousFraction: fractionTracker.last)
-        let resolvedSize = showsLabel ? max(size, size * min(scaleFactor, 1.35)) : size
+        let resolvedSize = (showsLabel && scalesWithDynamicType) ? max(size, size * min(scaleFactor, 1.35)) : size
         let lineWidth = lineWidthOverride ?? max(2.0, resolvedSize * 0.085)
 
         ZStack {
@@ -147,9 +153,13 @@ public struct OTPRingCountdown: View {
             if showsLabel {
                 let labelText = centerLabel ?? "\(wholeSeconds)"
                 Text(labelText)
-                    .font(.system(size: max(9, resolvedSize * 0.35), weight: .semibold, design: .rounded))
+                    .font(.system(size: max(9, resolvedSize * 0.37), weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : (centerLabel != nil ? .primary : .secondary))
+                    .foregroundStyle(
+                        expiring
+                            ? VaultTokens.Colors.expiring
+                            : ((centerLabel != nil || primaryLabelColor) ? .primary : .secondary)
+                    )
                     .contentTransition(
                         (reduceMotion || centerLabel != nil) ? .identity : .numericText(countsDown: true)
                     )
