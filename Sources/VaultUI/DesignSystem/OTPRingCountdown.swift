@@ -90,6 +90,7 @@ public struct OTPProgressBar: View {
 /// Compact circular OTP countdown ring that turns orange at `<= 5s`.
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .caption) private var scaleFactor: CGFloat = 1
     @State private var fractionTracker = OTPFractionTracker()
 
@@ -130,15 +131,16 @@ public struct OTPRingCountdown: View {
         let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
-        let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
+        let ringColor: Color = expiring ? VaultTokens.Colors.expiring : Color.accentColor.opacity(0.92)
+        let trackOpacity: Double = colorScheme == .dark ? 0.22 : 0.13
         let isResetting = OTPRingMath.isResetting(fraction: fraction, previousFraction: fractionTracker.last)
         let resolvedSize = (showsLabel && scalesWithDynamicType) ? max(size, size * min(scaleFactor, 1.35)) : size
-        let lineWidth = lineWidthOverride ?? max(2.0, resolvedSize * 0.085)
+        let lineWidth = lineWidthOverride ?? max(1.8, resolvedSize * 0.08)
 
         ZStack {
             Circle()
                 .inset(by: lineWidth / 2)
-                .stroke(Color.primary.opacity(0.10), lineWidth: lineWidth)
+                .stroke(Color.primary.opacity(trackOpacity), lineWidth: lineWidth)
 
             Circle()
                 .inset(by: lineWidth / 2)
@@ -153,7 +155,7 @@ public struct OTPRingCountdown: View {
             if showsLabel {
                 let labelText = centerLabel ?? "\(wholeSeconds)"
                 Text(labelText)
-                    .font(.system(size: max(9, resolvedSize * 0.37), weight: .semibold, design: .rounded))
+                    .font(.system(size: max(9, resolvedSize * 0.40), weight: .semibold, design: .default))
                     .monospacedDigit()
                     .foregroundStyle(
                         expiring

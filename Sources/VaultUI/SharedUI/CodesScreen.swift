@@ -221,6 +221,7 @@ public struct CodesScreen: View {
                 ToolbarItem(placement: .primaryAction) {
                     unifiedCountdownRing(entry: standardEntry, inToolbar: true)
                 }
+                .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -234,6 +235,7 @@ public struct CodesScreen: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     unifiedCountdownRing(entry: standardEntry, inToolbar: true)
                 }
+                .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -362,11 +364,11 @@ public struct CodesScreen: View {
         let wholeSeconds = TOTPRemainingTime.wholeSecondsRemaining(for: entry.snapshot, at: now)
 
         #if os(macOS)
-        let ringSize: CGFloat = 24
-        let ringLineWidth: CGFloat = 2.2
+        let ringSize: CGFloat = 26
+        let ringLineWidth: CGFloat = 2.0
         #else
         let ringSize: CGFloat = inToolbar ? 26 : 28
-        let ringLineWidth: CGFloat = inToolbar ? 2.2 : 2.4
+        let ringLineWidth: CGFloat = inToolbar ? 2.0 : 2.2
         #endif
 
         OTPRingCountdown(
@@ -378,6 +380,7 @@ public struct CodesScreen: View {
             primaryLabelColor: true,
             scalesWithDynamicType: !inToolbar
         )
+        .frame(width: inToolbar ? ringSize + 4 : nil, height: inToolbar ? ringSize + 4 : nil)
         #if os(macOS)
         .help(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
         #endif
