@@ -46,10 +46,11 @@ public enum KdfParameters: Sendable, Equatable, Hashable, Codable {
         case 0:
             return .pbkdf2(iterations: iterations)
         case 1:
+            guard let memory, let parallelism else { return nil }
             return .argon2id(
                 iterations: iterations,
-                memoryMiB: memory ?? 64,
-                parallelism: parallelism ?? 4
+                memoryMiB: memory,
+                parallelism: parallelism
             )
         default:
             return nil
@@ -134,10 +135,10 @@ public enum KDF {
 
         switch parameters {
         case .pbkdf2(let iterations):
-            var output = SecretBox(count: 32)
+            let output = SecretBox(count: 32)
             try passwordBytes.withUnsafeBytes { pwBuf in
                 try rawSalt.withUnsafeBytes { saltBuf in
-                    try pbkdf2SHA256(password: pwBuf, salt: saltBuf, iterations: iterations, into: &output)
+                    try pbkdf2SHA256(password: pwBuf, salt: saltBuf, iterations: iterations, into: output)
                 }
             }
             return output
@@ -173,22 +174,18 @@ public enum KDF {
         guard masterKey.count == 32 else { throw CryptoError.invalidKeyLength }
         var passwordBytes = Array(password.utf8)
         defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        var derived = SecretBox(count: 32)
+        let derived = SecretBox(count: 32)
         try masterKey.withLiveBytes { mkBuf in
             try passwordBytes.withUnsafeBytes { pwBuf in
                 try pbkdf2SHA256(
                     password: mkBuf,
                     salt: pwBuf,
                     iterations: purpose.rawValue,
-                    into: &derived
+                    into: derived
                 )
             }
         }
-        return try derived.withLiveBytes { raw in
-            var copy = Data(raw)
-            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
-            return copy.base64EncodedString()
-        }
+        return try derived.base64EncodedString()
     }
 
     /// Low-level RFC 9106 Argon2id entry point for test vector verification.
@@ -232,21 +229,15 @@ public enum KDF {
         password: UnsafeRawBufferPointer,
         salt: UnsafeRawBufferPointer,
         iterations: Int,
-        into output: inout SecretBox
+        into output: SecretBox
     ) throws {
         let keyLength = output.count
         guard keyLength > 0 else { throw CryptoError.invalidKeyLength }
         guard iterations > 0 else { throw CryptoError.insufficientKdfParameters }
         guard iterations <= maximumPBKDF2Iterations else { throw CryptoError.excessiveKdfParameters }
 
-        func withNonNil<R>(_ buf: UnsafeRawBufferPointer, _ body: (UnsafeRawPointer, Int) -> R) -> R {
-            if let base = buf.baseAddress, !buf.isEmpty { return body(base, buf.count) }
-            var zero: UInt8 = 0
-            return withUnsafePointer(to: &zero) { body(UnsafeRawPointer($0), 0) }
-        }
-
-        let status: Int32 = withNonNil(password) { pwPtr, pwLen in
-            withNonNil(salt) { saltPtr, saltLen in
+        let status: Int32 = SecureBytes.withNonNilBytes(password) { pwPtr, pwLen in
+            SecureBytes.withNonNilBytes(salt) { saltPtr, saltLen in
                 output.withUnsafeMutableBytes { outPtr in
                     pwPtr.assumingMemoryBound(to: UInt8.self)
                         .withMemoryRebound(to: Int8.self, capacity: max(1, pwLen)) { pwInt8 in

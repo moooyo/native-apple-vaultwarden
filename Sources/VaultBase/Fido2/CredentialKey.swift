@@ -38,7 +38,9 @@ public struct CredentialKey: Sendable {
         case .edDSA(let key):
             var out = Data(capacity: Self.ed25519PKCS8v1Prefix.count + 32)
             out.append(contentsOf: Self.ed25519PKCS8v1Prefix)
-            out.append(key.rawRepresentation)
+            // Note: CryptoKit's `rawRepresentation` is backed by the key's internal erasable buffer,
+            // so it must be read-only (never mutated/erased in place, which would zero the live key).
+            key.rawRepresentation.withUnsafeBytes { out.append(contentsOf: $0) }
             return out
         }
     }
@@ -98,8 +100,12 @@ public struct CredentialKey: Sendable {
         self.storage = .es256(key)
     }
 
-    private static let ecPublicKeyOID = Data([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01])
-    private static let prime256v1OID = Data([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+    /// Exact DER encoding of `AlgorithmIdentifier SEQUENCE { id-ecPublicKey, prime256v1 }`.
+    private static let ecP256AlgorithmIdentifierDER: [UInt8] = [
+        0x30, 0x13,
+        0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,       // id-ecPublicKey (1.2.840.10045.2.1)
+        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, // prime256v1 (1.2.840.10045.3.1.7)
+    ]
 
     private static func hasPKCS8v0ECP256Header(_ der: Data) -> Bool {
         guard der.count >= 60 else { return false }
@@ -116,15 +122,18 @@ public struct CredentialKey: Sendable {
         } else {
             return false
         }
-        guard der.count > versionOffset + 4 else { return false }
-        // Version INTEGER 0 followed by AlgorithmIdentifier SEQUENCE
+        let algStart = versionOffset + 3
+        let algEnd = algStart + Self.ecP256AlgorithmIdentifierDER.count
+        guard der.count > algEnd else { return false }
+        // Version INTEGER 0 immediately followed by AlgorithmIdentifier SEQUENCE and privateKey OCTET STRING
         guard der[base + versionOffset] == 0x02,
               der[base + versionOffset + 1] == 0x01,
               der[base + versionOffset + 2] == 0x00,
-              der[base + versionOffset + 3] == 0x30 else {
+              der[(base + algStart)..<(base + algEnd)].elementsEqual(Self.ecP256AlgorithmIdentifierDER),
+              der[base + algEnd] == 0x04 else {
             return false
         }
-        return der.contains(ecPublicKeyOID) && der.contains(prime256v1OID)
+        return true
     }
 
     private init(storage: Storage) {

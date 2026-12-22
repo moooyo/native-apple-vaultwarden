@@ -50,10 +50,68 @@ final class MacSSHApprovalCoordinator {
 
     private init() {}
 
+    func cancelActivePrompt() {
+        activeFinish?(SSHApprovalDecision(approved: false))
+    }
+
+    private func observeStoreLifecycleForActivePrompt(
+        requestID: UUID,
+        store: VaultStore,
+        initialGeneration: UInt64,
+        wasInitiallyLocked: Bool,
+        hasUnlockedDuringPrompt: Bool
+    ) {
+        guard activeRequestID == requestID else { return }
+
+        var observedPhase: VaultStore.Phase = store.phase
+        var observedGeneration: UInt64 = store.contentGeneration
+
+        withObservationTracking {
+            observedPhase = store.phase
+            observedGeneration = store.contentGeneration
+        } onChange: { [weak self, weak store] in
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store, self.activeRequestID == requestID else { return }
+                let unlockedNow = store.isUnlocked
+                let updatedUnlockedDuringPrompt = hasUnlockedDuringPrompt || unlockedNow
+                self.observeStoreLifecycleForActivePrompt(
+                    requestID: requestID,
+                    store: store,
+                    initialGeneration: initialGeneration,
+                    wasInitiallyLocked: wasInitiallyLocked,
+                    hasUnlockedDuringPrompt: updatedUnlockedDuringPrompt
+                )
+            }
+        }
+
+        let isSignedOut: Bool
+        let isUnlocked: Bool
+        switch observedPhase {
+        case .signedOut:
+            isSignedOut = true
+            isUnlocked = false
+        case .locked:
+            isSignedOut = false
+            isUnlocked = false
+        case .unlocked:
+            isSignedOut = false
+            isUnlocked = true
+        }
+
+        // Cancel immediately on sign-out, or if an unlocked prompt's vault locks/rotates session,
+        // or if a locked prompt unlocked and then re-locked before approval completed.
+        let unlockedPromptInvalidated = !wasInitiallyLocked && (!isUnlocked || observedGeneration != initialGeneration)
+        let relockedAfterUnlock = wasInitiallyLocked && hasUnlockedDuringPrompt && !isUnlocked
+        if isSignedOut || unlockedPromptInvalidated || relockedAfterUnlock {
+            activeFinish?(SSHApprovalDecision(approved: false))
+        }
+    }
+
     func requestApproval(_ request: SSHApprovalRequest, store: VaultStore) async -> SSHApprovalDecision {
         // Safely deny any superseded request so its continuation never leaks.
-        activeFinish?(SSHApprovalDecision(approved: false))
+        cancelActivePrompt()
         let requestID = UUID()
+        let initialGeneration = store.contentGeneration
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -62,6 +120,7 @@ final class MacSSHApprovalCoordinator {
                 let finish: @MainActor (SSHApprovalDecision) -> Void = { [weak self] decision in
                     guard !hasResumed else { return }
                     hasResumed = true
+                    verifiedRepromptPassword = nil
                     if self?.activeRequestID == requestID {
                         if let observers = self?.activeObservers {
                             for observer in observers {
@@ -112,6 +171,7 @@ final class MacSSHApprovalCoordinator {
                     defer: false
                 )
                 panel.isReleasedWhenClosed = false
+                panel.sharingType = .none
                 panel.titleVisibility = .hidden
                 panel.titlebarAppearsTransparent = true
                 panel.isMovableByWindowBackground = true
@@ -176,7 +236,9 @@ final class MacSSHApprovalCoordinator {
                                     return String(localized: "Incorrect master password.", bundle: .vaultUI)
                                 }
                             }
-                            verifiedRepromptPassword = pw
+                            if request.requiresReprompt {
+                                verifiedRepromptPassword = pw
+                            }
                             return nil
                         } catch {
                             return VaultCoreError.map(error).localizedDescription
@@ -188,10 +250,11 @@ final class MacSSHApprovalCoordinator {
                             if !request.requiresReprompt && effectiveTTL != request.defaultPolicy {
                                 await store.setSSHApprovalPolicy(effectiveTTL)
                             }
+                            let forwardedPassword = request.requiresReprompt ? verifiedRepromptPassword : nil
                             finish(SSHApprovalDecision(
                                 approved: true,
                                 ttl: effectiveTTL,
-                                repromptPassword: verifiedRepromptPassword
+                                repromptPassword: forwardedPassword
                             ))
                         }
                     },
@@ -245,16 +308,34 @@ final class MacSSHApprovalCoordinator {
                         focusState?.isKey = panel.isKeyWindow && NSApp.isActive
                     }
                 }
+                let willClose = center.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: panel,
+                    queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        finish(SSHApprovalDecision(approved: false))
+                    }
+                }
 
                 self.activeRequestID = requestID
                 self.activePanel = panel
                 self.activeFinish = finish
-                self.activeObservers = [didBecomeKey, didResignKey, appDidResignActive, appDidBecomeActive]
+                self.activeObservers = [didBecomeKey, didResignKey, appDidResignActive, appDidBecomeActive, willClose]
 
                 if Task.isCancelled {
                     finish(SSHApprovalDecision(approved: false))
                     return
                 }
+
+                self.observeStoreLifecycleForActivePrompt(
+                    requestID: requestID,
+                    store: store,
+                    initialGeneration: initialGeneration,
+                    wasInitiallyLocked: request.isVaultLocked,
+                    hasUnlockedDuringPrompt: !request.isVaultLocked && store.isUnlocked
+                )
+                guard !hasResumed else { return }
 
                 bringPanelToFront()
             }

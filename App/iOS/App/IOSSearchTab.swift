@@ -11,7 +11,6 @@ struct IOSSearchScreen: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     let store: VaultStore
-    let onPresentEdit: (IOSEditPresentation) -> Void
     let onActivity: () -> Void
     var onClose: (() -> Void)? = nil
 
@@ -78,7 +77,10 @@ struct IOSSearchScreen: View {
         .toolbar {
             if let onClose {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onClose) {
+                    Button {
+                        onActivity()
+                        onClose()
+                    } label: {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel(Text("Close", bundle: .vaultUI))
@@ -91,22 +93,6 @@ struct IOSSearchScreen: View {
             prompt: Text("Name, username, or website", bundle: .vaultUI)
         )
         .onChange(of: searchText) { _, _ in onActivity() }
-        .navigationDestination(for: IOSSearchRoute.self) { route in
-            switch route {
-            case .item(let id):
-                ItemDetailScreen(
-                    store: store,
-                    cipherID: id,
-                    dismissOnDelete: true,
-                    onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
-                )
-                .vaultToastHost(coordinator: store.toastCoordinator)
-            }
-        }
-    }
-
-    private enum IOSSearchRoute: Hashable {
-        case item(String)
     }
 
     private func phoneSearchBody(items: [VaultItemIndex]) -> some View {
@@ -129,7 +115,7 @@ struct IOSSearchScreen: View {
                         .listRowBackground(Color.clear)
                 } else {
                     ForEach(items) { item in
-                        NavigationLink(value: IOSSearchRoute.item(item.id)) {
+                        NavigationLink(value: IOSVaultRoute.item(item.id)) {
                             VaultItemRow(
                                 summary: item,
                                 showUsername: store.policy.showUsernamesInList,
@@ -172,7 +158,7 @@ struct IOSSearchScreen: View {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { item in
                                 if item.id != firstID { Divider().padding(.leading, 68) }
-                                NavigationLink(value: IOSSearchRoute.item(item.id)) {
+                                NavigationLink(value: IOSVaultRoute.item(item.id)) {
                                     VaultItemRow(
                                         summary: item,
                                         showUsername: store.policy.showUsernamesInList,
@@ -203,6 +189,7 @@ struct IOSSearchScreen: View {
                 let isSelected = selectedChip == chip
                 let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
                 Button {
+                    onActivity()
                     selectedChip = isSelected ? nil : chip
                 } label: {
                     HStack(spacing: 6) {
@@ -219,8 +206,14 @@ struct IOSSearchScreen: View {
                         isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
                         in: Capsule()
                     )
+                    .overlay {
+                        if !isSelected && contrast == .increased {
+                            Capsule().strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

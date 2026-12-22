@@ -45,8 +45,6 @@
 				<true/>
 				<key>ProvidesOneTimeCodes</key>
 				<true/>
-				<key>ShowsConfigurationUI</key>
-				<false/>
 			</dict>
 		</dict>
 		<key>NSExtensionPointIdentifier</key>

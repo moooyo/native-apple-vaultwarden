@@ -1,7 +1,95 @@
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 import VaultBase
 import VaultCore
+
+/// Reads a local regular file with symlink rejection (`O_NOFOLLOW`), FIFO/device/directory rejection (`S_ISREG`),
+/// and a hard byte cap to prevent OOM DoS during import or QR image decoding.
+enum VaultBoundedFileReader {
+    static func readRegularFile(at url: URL, maxBytes: Int) throws -> Data {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        guard url.isFileURL else {
+            throw VaultCoreError.invalidInput(
+                String(localized: "The selected item is not a local file.", bundle: .module)
+            )
+        }
+
+        let fd = url.withUnsafeFileSystemRepresentation { fsPath -> Int32 in
+            guard let fsPath else { return -1 }
+            return Darwin.open(fsPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        if fd < 0 {
+            let err = errno
+            if err == ELOOP {
+                throw VaultCoreError.invalidInput(
+                    String(localized: "Symbolic links cannot be imported.", bundle: .module)
+                )
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw VaultCoreError.invalidInput(
+                String(localized: "Only regular files can be imported.", bundle: .module)
+            )
+        }
+
+        let maxMB = max(1, maxBytes / (1024 * 1024))
+        if st.st_size > Int64(maxBytes) {
+            throw VaultCoreError.invalidInput(
+                String(localized: "The selected file exceeds the \(maxMB) MB limit.", bundle: .module)
+            )
+        }
+
+        let initialCapacity = min(max(0, Int(st.st_size)), maxBytes)
+        var data = Data()
+        data.reserveCapacity(initialCapacity)
+
+        let chunkSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var totalRead = 0
+        let readLimit = maxBytes + 1
+
+        while true {
+            let remaining = readLimit - totalRead
+            if remaining <= 0 {
+                throw VaultCoreError.invalidInput(
+                    String(localized: "The selected file exceeds the \(maxMB) MB limit.", bundle: .module)
+                )
+            }
+            let toRead = min(chunkSize, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalRead += bytesRead
+            if totalRead > maxBytes {
+                throw VaultCoreError.invalidInput(
+                    String(localized: "The selected file exceeds the \(maxMB) MB limit.", bundle: .module)
+                )
+            }
+            data.append(buffer, count: bytesRead)
+        }
+
+        return data
+    }
+}
 
 /// Cross-platform Import & Export screen for iPhone (`iPhone-ImportExport`) and iPad Settings (`iPad-Settings`),
 /// plus dedicated macOS Import (`560×264`, `CHANGES §4`) and Export (`560×336`, `CHANGES §3`) sheets.
@@ -54,8 +142,11 @@ public struct ImportExportScreen: View {
             }
         }
         .fileImporter(isPresented: $isPickingImportFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
-            if case .success(let url) = result {
+            switch result {
+            case .success(let url):
                 Task { await performImport(fileURL: url) }
+            case .failure(let error):
+                errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
         .fileExporter(
@@ -67,20 +158,35 @@ public struct ImportExportScreen: View {
             exportDocument = nil
             masterPassword = ""
             filePassword = ""
-            if case .success = result {
+            switch result {
+            case .success:
                 statusMessage = String(localized: "Saved to Files", bundle: .module)
+            case .failure(let error):
+                errorMessage = VaultCoreError.map(error).localizedDescription
             }
+        }
+        .onChange(of: mode) { _, _ in
+            masterPassword = ""
+            filePassword = ""
+            errorMessage = nil
+            statusMessage = nil
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 masterPassword = ""
                 filePassword = ""
+            }
+            if phase == .background {
+                isExportingFile = false
+                exportDocument = nil
+            } else if phase == .inactive && !isExportingFile {
                 exportDocument = nil
             }
         }
         .onDisappear {
             masterPassword = ""
             filePassword = ""
+            isExportingFile = false
             exportDocument = nil
         }
     }
@@ -259,6 +365,7 @@ public struct ImportExportScreen: View {
                             .labelsHidden()
                             .textFieldStyle(.plain)
                             .disablePasswordAutoFill()
+                            .privacySensitive()
                     }
                     .padding(.horizontal, 16)
                     .frame(minHeight: 52)
@@ -273,6 +380,7 @@ public struct ImportExportScreen: View {
                         .labelsHidden()
                         .textFieldStyle(.plain)
                         .disablePasswordAutoFill()
+                        .privacySensitive()
                 }
                 .padding(.horizontal, 16)
                 .frame(minHeight: 52)
@@ -324,13 +432,7 @@ public struct ImportExportScreen: View {
         do {
             let maxBytes = Self.maxImportFileBytes
             let data = try await Task.detached(priority: .userInitiated) {
-                let scoped = fileURL.startAccessingSecurityScopedResource()
-                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
-                let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-                if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > maxBytes {
-                    throw VaultCoreError.invalidInput("The selected import file exceeds the 50 MB limit.")
-                }
-                return try Data(contentsOf: fileURL)
+                try VaultBoundedFileReader.readRegularFile(at: fileURL, maxBytes: maxBytes)
             }.value
             let outcome = try await store.importVault(from: data, source: importSource, targetFolder: resolvedTargetFolder())
             statusMessage = String(localized: "Imported \(outcome.importedCount) items", bundle: .module)
@@ -350,6 +452,8 @@ public struct ImportExportScreen: View {
                 masterPassword: masterPassword,
                 filePassword: exportFormat == .encryptedJSON ? filePassword : nil
             )
+            masterPassword = ""
+            filePassword = ""
             exportDocument = ExportBinaryDocument(data: artifact.data)
             exportFilename = artifact.suggestedFilename
             isExportingFile = true
@@ -480,7 +584,13 @@ public struct MacImportSheet: View {
         .frame(width: 560, height: 264)
         .background(VaultTokens.Colors.groupedBackground)
         .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
-            if case .success(let url) = result { selectedFileURL = url }
+            switch result {
+            case .success(let url):
+                selectedFileURL = url
+                errorMessage = nil
+            case .failure(let error):
+                errorMessage = VaultCoreError.map(error).localizedDescription
+            }
         }
     }
 
@@ -499,13 +609,7 @@ public struct MacImportSheet: View {
         do {
             let maxBytes = 50 * 1024 * 1024
             let data = try await Task.detached(priority: .userInitiated) {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-                if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > maxBytes {
-                    throw VaultCoreError.invalidInput("The selected import file exceeds the 50 MB limit.")
-                }
-                return try Data(contentsOf: url)
+                try VaultBoundedFileReader.readRegularFile(at: url, maxBytes: maxBytes)
             }.value
             _ = try await store.importVault(from: data, source: source, targetFolder: target)
             onDismiss()
@@ -590,6 +694,7 @@ public struct MacExportSheet: View {
                             .labelsHidden()
                             .textFieldStyle(.plain)
                             .disablePasswordAutoFill()
+                            .privacySensitive()
                             .multilineTextAlignment(.trailing)
                             .macPlaceholder(when: filePassword.isEmpty, alignment: .trailing) {
                                 Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
@@ -608,6 +713,7 @@ public struct MacExportSheet: View {
                             .labelsHidden()
                             .textFieldStyle(.plain)
                             .disablePasswordAutoFill()
+                            .privacySensitive()
                             .multilineTextAlignment(.trailing)
                             .macPlaceholder(when: confirmFilePassword.isEmpty, alignment: .trailing) {
                                 Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
@@ -653,6 +759,7 @@ public struct MacExportSheet: View {
                         .labelsHidden()
                         .textFieldStyle(.plain)
                         .disablePasswordAutoFill()
+                        .privacySensitive()
                         .multilineTextAlignment(.trailing)
                         .macPlaceholder(when: masterPassword.isEmpty, alignment: .trailing) {
                             Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
@@ -703,19 +810,28 @@ public struct MacExportSheet: View {
         ) { result in
             exportDocument = nil
             clearPasswords()
-            if case .success = result {
+            switch result {
+            case .success:
                 store.toastCoordinator.show(message: String(localized: "Vault exported", bundle: .module))
                 onDismiss()
+            case .failure(let error):
+                errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 clearPasswords()
+            }
+            if phase == .background {
+                showExporter = false
+                exportDocument = nil
+            } else if phase == .inactive && !showExporter {
                 exportDocument = nil
             }
         }
         .onDisappear {
             clearPasswords()
+            showExporter = false
             exportDocument = nil
         }
     }
@@ -736,6 +852,7 @@ public struct MacExportSheet: View {
                 masterPassword: masterPassword,
                 filePassword: format == .encryptedJSON ? filePassword : nil
             )
+            clearPasswords()
             exportDocument = ExportBinaryDocument(data: artifact.data)
             exportFilename = artifact.suggestedFilename
             showExporter = true

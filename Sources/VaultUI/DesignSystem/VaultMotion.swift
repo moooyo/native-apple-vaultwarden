@@ -6,7 +6,7 @@ public enum VaultMotion: Sendable {
     public static let undoToastDuration: Duration = .milliseconds(4000)
     public static let resultToastDuration: Duration = .milliseconds(2400)
     public static let unlockExitDelay: Duration = .milliseconds(140)
-    public static let reducedFadeDuration: TimeInterval = 0.20
+    private static let reducedFadeDuration: TimeInterval = 0.20
 
     public static func smooth(reduceMotion: Bool, duration: TimeInterval = 0.34) -> Animation {
         reduceMotion ? .easeInOut(duration: reducedFadeDuration) : .smooth(duration: duration)
@@ -16,16 +16,8 @@ public enum VaultMotion: Sendable {
         reduceMotion ? .easeInOut(duration: reducedFadeDuration) : .snappy
     }
 
-    public static func popoverSpring(reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeInOut(duration: reducedFadeDuration) : .spring(duration: 0.44, bounce: 0.3)
-    }
-
     public static func toastSpring(reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: reducedFadeDuration) : .spring(duration: 0.48, bounce: 0.3)
-    }
-
-    public static func feedback(reduceMotion: Bool) -> Animation {
-        snappy(reduceMotion: reduceMotion)
     }
 
     public static func countdownStep(reduceMotion: Bool, duration: TimeInterval = 1.0) -> Animation? {

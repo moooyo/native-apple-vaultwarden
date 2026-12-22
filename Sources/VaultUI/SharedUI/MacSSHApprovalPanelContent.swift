@@ -69,8 +69,10 @@ public struct MacSSHApprovalPanelContent: View {
     @State private var password = ""
     @State private var showPasswordField: Bool
     @State private var isPasswordBusy = false
+    @State private var passwordUnlockTask: Task<Void, Never>?
     @State private var hasAttemptedUnlockedFallback = false
     @State private var biometrics = MacEmbeddedBiometricController()
+    @State private var callingAppIcon: NSImage
     @State private var errorMessage: String?
     @State private var shakeTrigger = 0
     @FocusState private var isKeyCaptureFocused: Bool
@@ -103,13 +105,8 @@ public struct MacSSHApprovalPanelContent: View {
         self.onCancel = onCancel
         _selectedTTL = State(initialValue: prompt.requiresReprompt ? .askEveryTime : prompt.defaultPolicy)
         _showPasswordField = State(initialValue: initialShowPasswordField ?? (prompt.requiresReprompt || (prompt.isVaultLocked && !canUseBiometrics)))
-    }
-
-    private var callingAppIcon: NSImage {
-        if let bundlePath = prompt.callingAppBundlePath {
-            return NSWorkspace.shared.icon(forFile: bundlePath)
-        }
-        return NSWorkspace.shared.icon(forFile: "/System/Applications/Utilities/Terminal.app")
+        let iconPath = prompt.callingAppBundlePath ?? "/System/Applications/Utilities/Terminal.app"
+        _callingAppIcon = State(initialValue: NSWorkspace.shared.icon(forFile: iconPath))
     }
 
     private var isWindowForeground: Bool {
@@ -157,8 +154,7 @@ public struct MacSSHApprovalPanelContent: View {
             }
         }
         .onDisappear {
-            biometrics.cancel()
-            password = ""
+            cancelAllAuth()
         }
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
@@ -172,13 +168,13 @@ public struct MacSSHApprovalPanelContent: View {
             }
         }
         .onKeyPress { keyPress in
-            let isBlockingBusy = isBusy && !isShowingEmbeddedTouchID
-            guard !showPasswordField, !isBlockingBusy else { return .ignored }
             if keyPress.key == .escape {
-                biometrics.cancel()
+                cancelAllAuth()
                 onCancel()
                 return .handled
             }
+            let isBlockingBusy = isBusy && !isShowingEmbeddedTouchID
+            guard !showPasswordField, !isBlockingBusy else { return .ignored }
             if keyPress.key == .return {
                 if !isShowingEmbeddedTouchID {
                     biometrics.resetRetries()
@@ -212,8 +208,7 @@ public struct MacSSHApprovalPanelContent: View {
                 .foregroundStyle(.primary)
             Spacer()
             Button {
-                biometrics.cancel()
-                password = ""
+                cancelAllAuth()
                 onCancel()
             } label: {
                 Text("Cancel", bundle: .module)
@@ -409,6 +404,9 @@ public struct MacSSHApprovalPanelContent: View {
                             biometrics.resetRetries()
                             if !isWindowForeground, let onRequestFocus {
                                 onRequestFocus()
+                                if !supportsEmbeddedBiometrics || !autoPromptBiometrics {
+                                    startBiometricAuth(automatic: false)
+                                }
                             } else {
                                 startBiometricAuth(automatic: false)
                             }
@@ -485,11 +483,16 @@ public struct MacSSHApprovalPanelContent: View {
         }
     }
 
-    private func startBiometricAuth(automatic: Bool, preserveError: Bool = false) {
+    private func cancelAllAuth() {
+        biometrics.cancel()
+        passwordUnlockTask?.cancel()
+        passwordUnlockTask = nil
+        password = ""
+    }
+
+    private func startBiometricAuth(automatic: Bool) {
         guard !isBusy else { return }
-        if !preserveError {
-            errorMessage = nil
-        }
+        errorMessage = nil
         let useEmbedded = supportsEmbeddedBiometrics && isWindowForeground && !showPasswordField
         biometrics.start(
             automatic: automatic,
@@ -529,12 +532,18 @@ public struct MacSSHApprovalPanelContent: View {
         let pw = password
         guard !pw.isEmpty, !isBusy else { return }
         biometrics.cancel()
+        passwordUnlockTask?.cancel()
         isPasswordBusy = true
         errorMessage = nil
-        Task {
-            defer { isPasswordBusy = false }
-            password = ""
-            if let error = await onUnlockWithPassword(pw) {
+        password = ""
+        passwordUnlockTask = Task {
+            defer {
+                isPasswordBusy = false
+                passwordUnlockTask = nil
+            }
+            let error = await onUnlockWithPassword(pw)
+            guard !Task.isCancelled else { return }
+            if let error {
                 errorMessage = error
                 shakeTrigger &+= 1
             } else {

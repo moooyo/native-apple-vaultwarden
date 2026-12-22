@@ -38,7 +38,7 @@ struct MacMainWorkspaceView: View {
                     MacSidebarColumnView(appState: appState, store: store, account: account)
                         .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
                 } detail: {
-                    MacVaultDetailColumnView(appState: appState, store: store, account: account)
+                    MacVaultDetailColumnView(appState: appState, store: store)
                         .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                 }
             } else {
@@ -49,7 +49,6 @@ struct MacMainWorkspaceView: View {
                     MacVaultListColumnView(
                         appState: appState,
                         store: store,
-                        account: account,
                         isSidebarCollapsed: isSidebarCollapsed
                     )
                     .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
@@ -57,7 +56,6 @@ struct MacMainWorkspaceView: View {
                     MacVaultDetailColumnView(
                         appState: appState,
                         store: store,
-                        account: account,
                         toolbarSearch: MacToolbarSearchConfig(
                             text: $appState.searchQuery,
                             isPresented: $appState.isSearchPresented,
@@ -71,9 +69,11 @@ struct MacMainWorkspaceView: View {
         .vaultToastHost(coordinator: store.toastCoordinator)
         .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
         .vaultItemEditSheet(token: $appState.editSheetToken, store: store) { saved in
-            if appState.sidebarSelection?.isWorkspaceOnly == true,
-               !(appState.sidebarSelection == .codes && saved.login?.totp?.isEmpty == false) {
-                appState.sidebarSelection = .allItems
+            let shouldLeaveWorkspace = appState.sidebarSelection?.isWorkspaceOnly == true
+                && !(appState.sidebarSelection == .codes && saved.login?.totp?.isEmpty == false)
+            let isHiddenScope = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
+            if shouldLeaveWorkspace || isHiddenScope {
+                appState.switchSidebarPreservingSelection(to: .allItems)
             }
         }
         .sheet(isPresented: $appState.isImportSheetPresented) {
@@ -82,10 +82,12 @@ struct MacMainWorkspaceView: View {
         .sheet(isPresented: $appState.isExportSheetPresented) {
             MacExportSheet(store: store, onDismiss: { appState.isExportSheetPresented = false })
         }
-        .onChange(of: appState.sidebarSelection) { _, newValue in
-            if newValue?.isWorkspaceOnly == true {
-                store.clearSelection()
+        .onChange(of: appState.sidebarSelection) { _, _ in
+            if appState.consumePreserveSelectionOnSidebarChange() {
+                return
             }
+            store.clearSelection()
+            appState.clearPendingDetailCommands()
         }
         .onChange(of: store.vaultRevision) { _, _ in
             appState.reconcileSidebarSelectionAfterVaultReload()
@@ -96,14 +98,9 @@ struct MacMainWorkspaceView: View {
 // MARK: - Sidebar Column with Persistent Bottom Account Row (`Mac-Vault.dc.html` & `HANDOFF.md §9`)
 
 private struct MacSidebarColumnView: View {
-    @Environment(\.openSettings) private var openSettings
     @Bindable var appState: MacAppState
     let store: VaultStore
     let account: AccountInfo
-    @State private var isAccountMenuOpen = false
-    @State private var showSignOutAlert = false
-    @State private var isHoveringAccount = false
-    @State private var isHoveringLock = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -188,54 +185,32 @@ private struct MacSidebarColumnView: View {
 
             Divider()
 
-            // Dedicated non-overlapping bottom account footer (`Mac-Vault.dc.html:188-204`)
-            HStack(spacing: 4) {
-                Button {
-                    isAccountMenuOpen.toggle()
-                } label: {
-                    HStack(spacing: 9) {
-                        AccountInitialsAvatar(email: account.email, name: account.name, size: 26)
-                        Text(account.email)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 4)
-                    .padding(.trailing, 6)
-                    .frame(height: 34)
-                    .background(
-                        (isHoveringAccount || isAccountMenuOpen) ? Color.primary.opacity(0.08) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { isHoveringAccount = $0 }
-                .popover(isPresented: $isAccountMenuOpen, arrowEdge: .top) {
-                    accountPopoverContent
-                }
-
-                Button { Task { await store.lock() } } label: {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            isHoveringLock ? Color.primary.opacity(0.08) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { isHoveringLock = $0 }
-                .help(Text("Lock Vault (⌘L)", bundle: .vaultUI))
-                .accessibilityLabel(Text("Lock Vault", bundle: .vaultUI))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            // Dedicated non-overlapping bottom account footer (`Mac-Vault.dc.html:188-204`),
+            // isolated in child views so hover state never invalidates the sidebar `List`.
+            MacSidebarFooterView(appState: appState, store: store, account: account)
         }
+    }
+}
+
+private struct MacSidebarFooterView: View {
+    let appState: MacAppState
+    let store: VaultStore
+    let account: AccountInfo
+    @State private var showSignOutAlert = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            MacSidebarAccountButton(
+                appState: appState,
+                store: store,
+                account: account,
+                onRequestSignOut: { showSignOutAlert = true }
+            )
+
+            MacSidebarLockButton(onLock: { Task { await store.lock() } })
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .alert(Text("Sign Out?", bundle: .vaultUI), isPresented: $showSignOutAlert) {
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .vaultUI) }
             Button(role: .destructive) {
@@ -245,6 +220,45 @@ private struct MacSidebarColumnView: View {
             }
         } message: {
             Text("The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .vaultUI)
+        }
+    }
+}
+
+private struct MacSidebarAccountButton: View {
+    @Environment(\.openSettings) private var openSettings
+    let appState: MacAppState
+    let store: VaultStore
+    let account: AccountInfo
+    let onRequestSignOut: () -> Void
+    @State private var isAccountMenuOpen = false
+    @State private var isHovering = false
+
+    var body: some View {
+        Button {
+            isAccountMenuOpen.toggle()
+        } label: {
+            HStack(spacing: 9) {
+                AccountInitialsAvatar(email: account.email, name: account.name, size: 26)
+                Text(account.email)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 6)
+            .frame(height: 34)
+            .background(
+                (isHovering || isAccountMenuOpen) ? Color.primary.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .popover(isPresented: $isAccountMenuOpen, arrowEdge: .top) {
+            accountPopoverContent
         }
     }
 
@@ -267,45 +281,59 @@ private struct MacSidebarColumnView: View {
 
             Divider().padding(.vertical, 3)
 
-            accountMenuButton(title: "Settings…", systemImage: "gearshape", shortcut: "⌘,") {
+            SidebarAccountMenuRow(title: "Settings…", systemImage: "gearshape", shortcut: "⌘,") {
                 isAccountMenuOpen = false
                 openSettings()
             }
-            accountMenuButton(title: "Import…", systemImage: "square.and.arrow.down") {
+            SidebarAccountMenuRow(title: "Import…", systemImage: "square.and.arrow.down", shortcut: nil) {
                 isAccountMenuOpen = false
                 appState.isImportSheetPresented = true
             }
-            accountMenuButton(title: "Export…", systemImage: "square.and.arrow.up") {
+            SidebarAccountMenuRow(title: "Export…", systemImage: "square.and.arrow.up", shortcut: nil) {
                 isAccountMenuOpen = false
                 appState.isExportSheetPresented = true
             }
-            accountMenuButton(title: "Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+            SidebarAccountMenuRow(title: "Sync Now", systemImage: "arrow.triangle.2.circlepath", shortcut: nil) {
                 isAccountMenuOpen = false
                 Task { _ = await store.sync(forceFullSync: true) }
             }
 
             Divider().padding(.vertical, 3)
 
-            accountMenuButton(title: "Lock Vault", systemImage: "lock.fill", shortcut: "⌘L") {
+            SidebarAccountMenuRow(title: "Lock Vault", systemImage: "lock.fill", shortcut: "⌘L") {
                 isAccountMenuOpen = false
                 Task { await store.lock() }
             }
-            accountMenuButton(title: "Sign Out…", systemImage: "power") {
+            SidebarAccountMenuRow(title: "Sign Out…", systemImage: "power", shortcut: nil) {
                 isAccountMenuOpen = false
-                showSignOutAlert = true
+                onRequestSignOut()
             }
         }
         .padding(6)
         .frame(width: 224)
     }
+}
 
-    private func accountMenuButton(
-        title: LocalizedStringKey,
-        systemImage: String,
-        shortcut: String? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        SidebarAccountMenuRow(title: title, systemImage: systemImage, shortcut: shortcut, action: action)
+private struct MacSidebarLockButton: View {
+    let onLock: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onLock) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .background(
+                    isHovering ? Color.primary.opacity(0.08) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(Text("Lock Vault (⌘L)", bundle: .vaultUI))
+        .accessibilityLabel(Text("Lock Vault", bundle: .vaultUI))
     }
 }
 

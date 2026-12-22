@@ -189,30 +189,34 @@ public enum TOTP: Sendable {
 
     // MARK: - Private Helpers
 
+    private static func truncateDigest(_ raw: UnsafeRawBufferPointer) -> UInt32 {
+        let offset = Int(raw[raw.count - 1] & 0x0F)
+        return (UInt32(raw[offset] & 0x7F) << 24)
+            | (UInt32(raw[offset + 1]) << 16)
+            | (UInt32(raw[offset + 2]) << 8)
+            | UInt32(raw[offset + 3])
+    }
+
     private static func dynamicTruncatedHMAC(
         secret: Data,
         counter: UInt64,
         algorithm: TOTPAlgorithm
     ) -> UInt32 {
         var bigEndianCounter = counter.bigEndian
-        let counterData = withUnsafeBytes(of: &bigEndianCounter) { Data($0) }
-
         let key = SymmetricKey(data: secret)
-        let digest: Data
-        switch algorithm {
-        case .sha1:
-            digest = Data(HMAC<Insecure.SHA1>.authenticationCode(for: counterData, using: key))
-        case .sha256:
-            digest = Data(HMAC<SHA256>.authenticationCode(for: counterData, using: key))
-        case .sha512:
-            digest = Data(HMAC<SHA512>.authenticationCode(for: counterData, using: key))
+        return withUnsafeBytes(of: &bigEndianCounter) { counterBytes in
+            switch algorithm {
+            case .sha1:
+                let mac = HMAC<Insecure.SHA1>.authenticationCode(for: counterBytes, using: key)
+                return mac.withUnsafeBytes(truncateDigest)
+            case .sha256:
+                let mac = HMAC<SHA256>.authenticationCode(for: counterBytes, using: key)
+                return mac.withUnsafeBytes(truncateDigest)
+            case .sha512:
+                let mac = HMAC<SHA512>.authenticationCode(for: counterBytes, using: key)
+                return mac.withUnsafeBytes(truncateDigest)
+            }
         }
-
-        let offset = Int(digest[digest.count - 1] & 0x0F)
-        return (UInt32(digest[offset] & 0x7F) << 24)
-            | (UInt32(digest[offset + 1]) << 16)
-            | (UInt32(digest[offset + 2]) << 8)
-            | UInt32(digest[offset + 3])
     }
 
     private static func formatNumericCode(_ binaryCode: UInt32, digits: Int) -> String {
@@ -334,8 +338,9 @@ public enum TOTP: Sendable {
                     algorithm = parsed
                 }
             case "digits":
-                if !value.isEmpty {
-                    guard let parsed = Int(value) else {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    guard let parsed = Int(trimmed) else {
                         throw TOTPError.invalidParameter("digits")
                     }
                     guard validDigitsRange.contains(parsed) else {
@@ -344,8 +349,9 @@ public enum TOTP: Sendable {
                     explicitDigits = parsed
                 }
             case "period":
-                if !value.isEmpty {
-                    guard let parsed = Int(value) else {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    guard let parsed = Int(trimmed) else {
                         throw TOTPError.invalidParameter("period")
                     }
                     guard parsed > 0 else {

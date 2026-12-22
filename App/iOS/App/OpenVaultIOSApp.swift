@@ -26,16 +26,29 @@ private struct IOSRootView: View {
     let root: IOSCompositionRoot
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isScreenCaptured = false
+
+    private var isUnlocked: Bool {
+        root.store?.isUnlocked == true
+    }
 
     private var showPrivacyShield: Bool {
-        scenePhase != .active || !root.foregroundReady
+        scenePhase != .active || !root.foregroundReady || (isUnlocked && isScreenCaptured)
     }
 
     var body: some View {
         content
             .allowsHitTesting(!showPrivacyShield)
             .accessibilityHidden(showPrivacyShield)
-            .background(IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield).allowsHitTesting(false))
+            .background(
+                IOSWindowPrivacyShieldOverlay(
+                    isVisible: showPrivacyShield,
+                    protectScreenCapture: isUnlocked,
+                    dismissKeyboard: scenePhase == .background,
+                    onScreenCaptureChanged: { isScreenCaptured = $0 }
+                )
+                .allowsHitTesting(false)
+            )
             .onChange(of: scenePhase, initial: true) { _, newPhase in
                 root.updateScenePhase(newPhase)
             }

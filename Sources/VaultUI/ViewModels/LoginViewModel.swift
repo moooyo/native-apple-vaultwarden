@@ -25,13 +25,18 @@ public final class LoginViewModel {
     public private(set) var emailCodeSentMessage: String?
     public private(set) var passwordHintMessage: String?
     public private(set) var hasPendingTwoFactorPassword: Bool = false
+    public private(set) var hasPendingCustomHeaders: Bool = false
 
     @ObservationIgnored private let store: VaultStore
     @ObservationIgnored private let preferences: UserDefaults
+    @ObservationIgnored private let twoFactorBackgroundGraceDuration: Duration
+    @ObservationIgnored private var twoFactorBackgroundGraceTask: Task<Void, Never>?
     @ObservationIgnored private var pendingTwoFactorPassword: String? {
         didSet { hasPendingTwoFactorPassword = pendingTwoFactorPassword != nil }
     }
-    @ObservationIgnored private var pendingCustomHeaders: [String: String] = [:]
+    @ObservationIgnored private var pendingCustomHeaders: [String: String] = [:] {
+        didSet { hasPendingCustomHeaders = !pendingCustomHeaders.isEmpty }
+    }
 
     public var isEmailValid: Bool {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,7 +85,7 @@ public final class LoginViewModel {
     }
 
     public var hasHomelabOverrides: Bool {
-        !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingCustomHeaders.isEmpty
+        !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasPendingCustomHeaders
     }
 
     public var canSubmit: Bool {
@@ -111,27 +116,85 @@ public final class LoginViewModel {
     public init(
         store: VaultStore,
         preferences: UserDefaults = OpenVaultConstants.Preference.defaults,
-        initialServerURL: String = OpenVaultConstants.defaultServerURL
+        initialServerURL: String = OpenVaultConstants.defaultServerURL,
+        twoFactorBackgroundGraceDuration: Duration = .seconds(120)
     ) {
         self.store = store
         self.preferences = preferences
+        self.twoFactorBackgroundGraceDuration = twoFactorBackgroundGraceDuration
         self.serverURL = initialServerURL.isEmpty ? (preferences.string(forKey: Self.lastServerURLKey) ?? "") : initialServerURL
     }
 
+    isolated deinit {
+        twoFactorBackgroundGraceTask?.cancel()
+    }
+
+    /// Immediately clears all transient authentication secrets and exits any active 2FA step
+    /// so the form never remains on a deadlocked 2FA screen without a pending password.
     public func clearSecretsOnBackground() {
+        cancelTwoFactorBackgroundGracePeriod()
         password = ""
         pendingTwoFactorPassword = nil
+        twoFactorChallenge = nil
+        twoFactorProvider = nil
+        twoFactorCode = ""
         customHeadersText = ""
         pendingCustomHeaders = [:]
-        twoFactorCode = ""
+        emailCodeSentMessage = nil
+    }
+
+    /// Scene-phase-aware secret hygiene supporting a 2-minute background grace period during 2FA
+    /// so users can briefly switch to an authenticator/mail app or present a system WebAuthn sheet.
+    public func handleScenePhaseChange(isActive: Bool, isBackground: Bool) {
+        if isActive {
+            cancelTwoFactorBackgroundGracePeriod()
+            return
+        }
+        if twoFactorChallenge == nil {
+            password = ""
+            pendingTwoFactorPassword = nil
+            customHeadersText = ""
+            pendingCustomHeaders = [:]
+            return
+        }
+        password = ""
+        if isBackground {
+            beginTwoFactorBackgroundGracePeriod()
+        }
+    }
+
+    public func beginTwoFactorBackgroundGracePeriod() {
+        guard twoFactorChallenge != nil, twoFactorBackgroundGraceTask == nil else { return }
+        let grace = twoFactorBackgroundGraceDuration
+        twoFactorBackgroundGraceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: grace)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.twoFactorChallenge != nil else { return }
+            self.twoFactorBackgroundGraceTask = nil
+            self.clearSecretsOnBackground()
+            self.errorMessage = String(
+                localized: "Two-factor verification timed out while the app was in the background. Please enter your master password again.",
+                bundle: .module
+            )
+        }
+    }
+
+    public func cancelTwoFactorBackgroundGracePeriod() {
+        twoFactorBackgroundGraceTask?.cancel()
+        twoFactorBackgroundGraceTask = nil
     }
 
     public func cancelTwoFactor() {
+        cancelTwoFactorBackgroundGracePeriod()
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""
         pendingTwoFactorPassword = nil
         pendingCustomHeaders = [:]
+        emailCodeSentMessage = nil
         errorMessage = nil
     }
 
@@ -171,21 +234,23 @@ public final class LoginViewModel {
             return nil
         }
 
-        password = ""
-        customHeadersText = ""
-
         guard !trimmedServer.isEmpty, !trimmedEmail.isEmpty, !capturedPassword.isEmpty else {
+            password = ""
             errorMessage = VaultCoreError.invalidInput("Server URL, email, and master password are required.").localizedDescription
             return nil
         }
 
         var twoFactorRequest: TwoFactorLoginRequest?
         if is2FA {
-            guard let provider = twoFactorProvider else { return nil }
+            guard let provider = twoFactorProvider else {
+                errorMessage = VaultCoreError.invalidInput("Please choose a two-factor verification method.").localizedDescription
+                return nil
+            }
             let code = Self.normalizedTwoFactorCode(twoFactorCode, provider: provider)
             twoFactorRequest = TwoFactorLoginRequest(provider: provider, token: code, remember: rememberTwoFactor)
         }
 
+        password = ""
         isSubmitting = true
         defer { isSubmitting = false }
 
@@ -197,8 +262,10 @@ public final class LoginViewModel {
                 customHeaders: headers,
                 twoFactor: twoFactorRequest
             )
+            cancelTwoFactorBackgroundGracePeriod()
             serverURL = account.serverURL
             preferences.set(account.serverURL, forKey: Self.lastServerURLKey)
+            customHeadersText = ""
             pendingTwoFactorPassword = nil
             pendingCustomHeaders = [:]
             twoFactorChallenge = nil
@@ -210,6 +277,7 @@ public final class LoginViewModel {
         } catch VaultCoreError.twoFactorRequired(let challenge) {
             pendingTwoFactorPassword = capturedPassword
             pendingCustomHeaders = headers
+            customHeadersText = ""
             twoFactorChallenge = challenge
             if let cur = twoFactorProvider, challenge.providers.contains(cur) {
                 twoFactorProvider = cur
@@ -221,7 +289,6 @@ public final class LoginViewModel {
         } catch {
             if !is2FA {
                 pendingTwoFactorPassword = nil
-                pendingCustomHeaders = [:]
             }
             errorMessage = VaultCoreError.map(error).localizedDescription
             return nil
@@ -240,8 +307,8 @@ public final class LoginViewModel {
         errorMessage = nil
         emailCodeSentMessage = nil
 
-        let headers = resolvedActiveCustomHeaders()
         do {
+            let headers = try resolvedActiveCustomHeaders()
             try await store.engine.sendTwoFactorEmail(
                 serverURL: trimmedServer,
                 email: trimmedEmail,
@@ -265,8 +332,8 @@ public final class LoginViewModel {
         errorMessage = nil
         passwordHintMessage = nil
 
-        let headers = resolvedActiveCustomHeaders()
         do {
+            let headers = try resolvedActiveCustomHeaders()
             try await store.engine.requestPasswordHint(
                 serverURL: trimmedServer,
                 email: trimmedEmail,
@@ -278,10 +345,9 @@ public final class LoginViewModel {
         }
     }
 
-    private func resolvedActiveCustomHeaders() -> [String: String] {
-        if !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let parsed = try? parseCustomHeadersText(customHeadersText) {
-            return parsed
+    private func resolvedActiveCustomHeaders() throws -> [String: String] {
+        if !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return try parseCustomHeadersText(customHeadersText)
         }
         return pendingCustomHeaders
     }

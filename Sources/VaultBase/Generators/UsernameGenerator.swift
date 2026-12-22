@@ -134,11 +134,22 @@ public enum UsernameGenerator: Sendable {
     }
 
     private static func isValidDomain(_ domain: String) -> Bool {
-        !domain.isEmpty
-            && !domain.contains(where: \.isWhitespace)
-            && !domain.contains("@")
-            && !domain.hasPrefix(".")
-            && !domain.hasSuffix(".")
-            && !domain.contains("..")
+        guard !domain.isEmpty,
+              !domain.contains(where: \.isWhitespace),
+              !domain.contains("@"),
+              !domain.contains("/"),
+              !domain.contains("\\"),
+              !domain.contains(":"),
+              !domain.hasPrefix("."),
+              !domain.hasSuffix("."),
+              !domain.contains("..") else {
+            return false
+        }
+        for byte in domain.utf8 {
+            if byte <= 0x1F || byte == 0x7F {
+                return false
+            }
+        }
+        return true
     }
 }

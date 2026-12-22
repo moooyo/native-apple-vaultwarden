@@ -47,56 +47,96 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
             let userVerification: String?
             let timeout: Int?
         }
-        struct WrappedString: Decodable { let data: String? }
-        struct WrappedObject: Decodable { let data: WireChallenge? }
+        struct WireEnvelope: Decodable {
+            let wire: WireChallenge?
 
-        let decoder = BitwardenJSON.decoder()
-        let wire: WireChallenge?
-        if let wrapped = try? decoder.decode(WrappedString.self, from: jsonData),
-           let inner = wrapped.data,
-           let innerData = inner.data(using: .utf8),
-           let decoded = try? decoder.decode(WireChallenge.self, from: innerData),
-           decoded.challenge != nil {
-            wire = decoded
-        } else if let wrapped = try? decoder.decode(WrappedObject.self, from: jsonData),
-                  let inner = wrapped.data,
-                  inner.challenge != nil {
-            wire = inner
-        } else if let direct = try? decoder.decode(WireChallenge.self, from: jsonData),
-                  direct.challenge != nil {
-            wire = direct
-        } else {
-            wire = nil
+            enum CodingKeys: String, CodingKey {
+                case data
+                case challenge
+                case rpId
+                case allowCredentials
+                case userVerification
+                case timeout
+            }
+
+            init(from decoder: any Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                if let directChallenge = try c.decodeIfPresent(String.self, forKey: .challenge) {
+                    self.wire = WireChallenge(
+                        challenge: directChallenge,
+                        rpId: try c.decodeIfPresent(String.self, forKey: .rpId),
+                        allowCredentials: try c.decodeIfPresent([WireCredential].self, forKey: .allowCredentials),
+                        userVerification: try c.decodeIfPresent(String.self, forKey: .userVerification),
+                        timeout: try c.decodeIfPresent(Int.self, forKey: .timeout)
+                    )
+                    return
+                }
+                if c.contains(.data) {
+                    if let innerObj = try? c.decode(WireChallenge.self, forKey: .data), innerObj.challenge != nil {
+                        self.wire = innerObj
+                        return
+                    }
+                    if let innerStr = try? c.decode(String.self, forKey: .data),
+                       let innerData = innerStr.data(using: .utf8),
+                       let innerObj = try? BitwardenJSON.decoder().decode(WireChallenge.self, from: innerData),
+                       innerObj.challenge != nil {
+                        self.wire = innerObj
+                        return
+                    }
+                }
+                self.wire = nil
+            }
         }
 
-        guard let wire,
+        let decoder = BitwardenJSON.decoder()
+        guard let envelope = try? decoder.decode(WireEnvelope.self, from: jsonData),
+              let wire = envelope.wire,
               let challengeStr = wire.challenge,
-              let challengeBytes = decodeBinary(challengeStr),
+              let challengeBytes = CredentialIDCodec.decodeBinary(challengeStr),
               !challengeBytes.isEmpty else {
             return nil
         }
 
+        // Fail closed whenever caller supplied a fallbackServerURL that cannot yield a valid RP ID origin host.
+        let normalizedOriginHost: String?
+        if let fallbackServerURL {
+            guard let rawHost = URL(string: fallbackServerURL)?.host,
+                  !rawHost.isEmpty,
+                  let normalized = DomainNormalizer.normalizeRPID(rawHost) else {
+                return nil
+            }
+            normalizedOriginHost = normalized
+        } else {
+            normalizedOriginHost = nil
+        }
+
         let explicitRPID = wire.rpId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackHost = fallbackServerURL.flatMap { URL(string: $0)?.host }
         let resolvedRPID: String
         if let explicitRPID, !explicitRPID.isEmpty {
             guard let normalizedRPID = DomainNormalizer.normalizeRPID(explicitRPID) else { return nil }
-            if let fallbackHost, !fallbackHost.isEmpty {
-                guard let normalizedHost = DomainNormalizer.normalizeRPID(fallbackHost),
-                      isValidRPID(normalizedRPID, forOriginHost: normalizedHost) else {
+            if let normalizedOriginHost {
+                guard isValidRPID(normalizedRPID, forOriginHost: normalizedOriginHost) else {
                     return nil
                 }
             }
             resolvedRPID = normalizedRPID
-        } else if let fallbackHost, let normalizedHost = DomainNormalizer.normalizeRPID(fallbackHost) {
-            resolvedRPID = normalizedHost
+        } else if let normalizedOriginHost {
+            resolvedRPID = normalizedOriginHost
         } else {
             return nil
         }
 
-        let credentials: [AllowedCredential] = (wire.allowCredentials ?? []).compactMap { entry in
-            guard let idBytes = decodeBinary(entry.id), !idBytes.isEmpty else { return nil }
-            return AllowedCredential(id: idBytes, transports: entry.transports ?? [])
+        let credentials: [AllowedCredential]
+        if let wireCredentials = wire.allowCredentials, !wireCredentials.isEmpty {
+            let parsed: [AllowedCredential] = wireCredentials.compactMap { entry in
+                guard let idBytes = CredentialIDCodec.decode(entry.id), !idBytes.isEmpty else { return nil }
+                return AllowedCredential(id: idBytes, transports: entry.transports ?? [])
+            }
+            // Never silently downgrade a scoped allowCredentials challenge to discoverable `[]`.
+            guard !parsed.isEmpty else { return nil }
+            credentials = parsed
+        } else {
+            credentials = []
         }
 
         return WebAuthnTwoFactorChallenge(
@@ -111,21 +151,13 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
     private static func isValidRPID(_ rpID: String, forOriginHost originHost: String) -> Bool {
         if rpID == originHost { return true }
         guard originHost.hasSuffix("." + rpID) else { return false }
-        let labels = rpID.split(separator: ".").map(String.init)
-        guard labels.count >= 2 else { return false }
-        return labels.count > PublicSuffixList.publicSuffixLabelCount(for: labels)
+        let labelCount = rpID.utf8.reduce(1) { $0 + ($1 == 0x2E ? 1 : 0) }
+        guard labelCount >= 2 else { return false }
+        return labelCount > PublicSuffixList.publicSuffixLabelCount(forHost: rpID)
     }
 
     static func decodeBinary(_ raw: String) -> Data? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let decoded = Base64URL.decode(trimmed) { return decoded }
-        var padded = trimmed
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let rem = padded.count % 4
-        if rem != 0 { padded.append(String(repeating: "=", count: 4 - rem)) }
-        return Data(base64Encoded: padded)
+        CredentialIDCodec.decodeBinary(raw)
     }
 }
 

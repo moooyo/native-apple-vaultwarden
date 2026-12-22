@@ -24,7 +24,9 @@ extension VaultEngine {
                    let localRevision = account.lastRevisionDate,
                    preSyncRevision == localRevision {
                     let now = Date()
-                    if let updated = try? await database.mutateAccount({ $0.lastSyncDate = now }) {
+                    let updated = try? await database.mutateAccount({ $0.lastSyncDate = now })
+                    try requireEpoch(expectedEpoch)
+                    if let updated {
                         unlockedAccount = updated
                     }
                     let outcome = SyncOutcome(
@@ -52,7 +54,9 @@ extension VaultEngine {
                 return outcome
             } catch {
                 let mapped = VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes)
-                if mapped != .cancelled { lastSyncError = mapped.localizedDescription }
+                if mapped != .cancelled && mapped != .locked {
+                    lastSyncError = mapped.localizedDescription
+                }
                 throw mapped
             }
         }
@@ -66,7 +70,7 @@ extension VaultEngine {
         userKey: SymmetricCryptoKey,
         expectedEpoch: UInt64
     ) async throws -> SyncOutcome {
-        guard response.hasCompleteCiphers else {
+        guard response.hasCompleteCiphers && response.hasCompleteFolders && response.hasCompleteSends else {
             throw VaultCoreError.conflict("Server returned an incomplete sync inventory; local vault preserved.")
         }
 
@@ -90,6 +94,13 @@ extension VaultEngine {
         )
         try requireEpoch(expectedEpoch)
 
+        // Invalidate AutoFill caches so updated logins and equivalent domains take effect immediately.
+        cachedAutoFillLoginItems = nil
+        rawEquivalentDomainGroups = equivalentDomains
+        didBuildEquivalentMatcher = false
+        equivalentMatcher = EquivalentDomainMatcher()
+        didLoadAutoFillLocalState = false
+
         applyProjections(
             items: items,
             folders: personalFolders,
@@ -103,7 +114,8 @@ extension VaultEngine {
         }
 
         emit(.vaultChanged)
-        await publishCredentialIdentities()
+        await publishCredentialIdentities(expectedEpoch: expectedEpoch)
+        guard epoch == expectedEpoch, unlockedUserKey != nil else { throw VaultCoreError.locked }
         await sshAgentManager.refreshPublicIdentities()
 
         return SyncOutcome(

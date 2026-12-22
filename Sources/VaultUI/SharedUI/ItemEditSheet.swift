@@ -5,6 +5,7 @@ import VaultCore
 
 /// Cross-platform New / Edit Item sheet aligned with `iPhone-NewItem`, `iPad-NewItem`, and `Mac-Edit`.
 public struct ItemEditSheet: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -14,11 +15,15 @@ public struct ItemEditSheet: View {
 
     @State private var showLoginPassword = false
     @State private var showCardCode = false
-    @State private var showMoreOptions = false
     @State private var isConfirmingDiscard = false
+    #if !os(macOS)
+    @State private var showMoreOptions = false
+    @State private var revealedCustomFieldIDs: Set<UUID> = []
     @State private var isImportingQRImage = false
     @State private var isScanningQRCamera = false
     @State private var qrScanErrorMessage: String?
+    private static let maxQRImageBytes = 16 * 1024 * 1024
+    #endif
     @State private var saveSuccessTrigger = 0
     @State private var saveErrorTrigger = 0
     @FocusState private var isNameFocused: Bool
@@ -45,31 +50,35 @@ public struct ItemEditSheet: View {
             iosSheetBody(viewModel: viewModel)
             #endif
         }
-        .interactiveDismissDisabled(viewModel.hasUnsavedChanges)
+        .interactiveDismissDisabled(viewModel.hasUnsavedChanges || viewModel.isSaving)
         .sensoryFeedback(.success, trigger: saveSuccessTrigger)
         .sensoryFeedback(.error, trigger: saveErrorTrigger)
         .alert(Text("Discard Changes?", bundle: .module), isPresented: $isConfirmingDiscard) {
             Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
             Button(role: .destructive, action: onCancel) { Text("Discard Changes", bundle: .module) }
         }
+        #if !os(macOS)
         .fileImporter(isPresented: $isImportingQRImage, allowedContentTypes: [.image]) { result in
             qrScanErrorMessage = nil
-            if case .success(let url) = result {
+            switch result {
+            case .success(let url):
                 Task {
                     do {
+                        let maxBytes = Self.maxQRImageBytes
                         let uri = try await Task.detached(priority: .userInitiated) {
-                            let scoped = url.startAccessingSecurityScopedResource()
-                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                            let data = try Data(contentsOf: url)
+                            let data = try VaultBoundedFileReader.readRegularFile(at: url, maxBytes: maxBytes)
                             return try TOTPQRCodeDecoder.decodeOTPURI(from: data)
                         }.value
                         try viewModel.applyScannedTOTP(uri)
                     } catch {
-                        qrScanErrorMessage = error.localizedDescription
+                        qrScanErrorMessage = VaultCoreError.map(error).localizedDescription
                     }
                 }
+            case .failure(let error):
+                qrScanErrorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
+        #endif
         #if os(iOS)
         .sheet(isPresented: $isScanningQRCamera) {
             TOTPQRCodeScannerSheet(
@@ -86,12 +95,23 @@ public struct ItemEditSheet: View {
             )
         }
         #endif
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                resetRevealedSecrets()
+            }
+        }
         .onAppear {
             if viewModel.type == .login && viewModel.uris.isEmpty {
                 viewModel.uris.append(.init(uri: ""))
             }
             if !viewModel.isEditing {
                 isNameFocused = true
+            }
+        }
+        .onDisappear {
+            resetRevealedSecrets()
+            if !viewModel.isSaving {
+                viewModel.clear()
             }
         }
     }
@@ -106,6 +126,8 @@ public struct ItemEditSheet: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if let error = viewModel.errorMessage {
                         ErrorBannerView(message: error)
+                    } else if let validationMessage = visibleValidationMessage {
+                        ErrorBannerView(message: validationMessage)
                     }
 
                     // 5-item horizontal icon-tile type picker strip
@@ -225,13 +247,14 @@ public struct ItemEditSheet: View {
                                         if showLoginPassword {
                                             TextField("", text: $viewModel.password)
                                                 .textInputAutocapitalization(.never)
-                                                .autocorrectionDisabled()
                                         } else {
                                             SecureField("", text: $viewModel.password)
                                         }
                                     }
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
                                     .privacySensitive()
 
                                     Button { showLoginPassword.toggle() } label: {
@@ -253,7 +276,7 @@ public struct ItemEditSheet: View {
                                     PasswordStrengthBar(
                                         segmentsFilled: level.filledSegments,
                                         tint: level.strengthColor,
-                                        label: strengthLabel(for: level)
+                                        labelText: Text(level.strengthLabelKey, bundle: .module)
                                     )
                                     .padding(.leading, 120)
                                 }
@@ -269,7 +292,9 @@ public struct ItemEditSheet: View {
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
                                     .textInputAutocapitalization(.never)
+                                    .disablePasswordAutoFill()
                                     .autocorrectionDisabled()
+                                    .privacySensitive()
                                 Menu {
                                     Button { isScanningQRCamera = true } label: {
                                         Label { Text("Scan QR Code", bundle: .module) } icon: { Image(systemName: "qrcode.viewfinder") }
@@ -337,6 +362,9 @@ public struct ItemEditSheet: View {
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
                                     .keyboardType(.numberPad)
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
+                                    .privacySensitive()
                             }
                             Divider().padding(.leading, 16)
                             iosFieldRow("Expiration") {
@@ -364,6 +392,9 @@ public struct ItemEditSheet: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(.body, design: .monospaced))
                                 .keyboardType(.numberPad)
+                                .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
+                                .privacySensitive()
                                 Button { showCardCode.toggle() } label: {
                                     Image(systemName: showCardCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
                                 }
@@ -395,19 +426,36 @@ public struct ItemEditSheet: View {
                                 TextField("", text: $viewModel.identityPassportNumber, prompt: Text("Passport or ID number", bundle: .module))
                                     .labelsHidden()
                                     .textFieldStyle(.plain)
+                                    .textInputAutocapitalization(.never)
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
+                                    .privacySensitive()
                             }
                         }
 
                     case .sshKey:
                         iosSectionTitle("SSH Key")
                         iosGroupCard {
-                            iosFieldRow("Private Key") {
-                                TextField("", text: $viewModel.sshPrivateKey)
+                            HStack(alignment: .top, spacing: 12) {
+                                Text("Private Key", bundle: .module)
+                                    .font(.body)
+                                    .frame(width: 108, alignment: .leading)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .padding(.top, 2)
+                                TextField("", text: $viewModel.sshPrivateKey, axis: .vertical)
+                                    .labelsHidden()
                                     .textFieldStyle(.plain)
                                     .font(.system(.body, design: .monospaced))
+                                    .lineLimit(3...8)
                                     .textInputAutocapitalization(.never)
+                                    .disablePasswordAutoFill()
                                     .autocorrectionDisabled()
+                                    .privacySensitive()
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: 52)
                             Divider().padding(.leading, 16)
                             iosFieldRow("Public Key") {
                                 TextField("", text: $viewModel.sshPublicKey)
@@ -447,6 +495,7 @@ public struct ItemEditSheet: View {
                                 .padding(.top, 6)
                             TextEditor(text: $viewModel.notes)
                                 .scrollContentBackground(.hidden)
+                                .privacySensitive()
                                 .frame(minHeight: 80)
                         }
                         .padding(.horizontal, 16)
@@ -471,9 +520,39 @@ public struct ItemEditSheet: View {
                                             .labelsHidden()
                                             .textFieldStyle(.plain)
                                             .frame(width: 100)
-                                        TextField("", text: $field.value, prompt: Text("Value", bundle: .module))
+                                        if field.type == .hidden {
+                                            let isRevealed = revealedCustomFieldIDs.contains(field.id)
+                                            Group {
+                                                if isRevealed {
+                                                    TextField("", text: $field.value, prompt: Text("Value", bundle: .module))
+                                                        .textInputAutocapitalization(.never)
+                                                } else {
+                                                    SecureField("", text: $field.value, prompt: Text("Value", bundle: .module))
+                                                }
+                                            }
                                             .labelsHidden()
                                             .textFieldStyle(.plain)
+                                            .disablePasswordAutoFill()
+                                            .autocorrectionDisabled()
+                                            .privacySensitive()
+
+                                            Button {
+                                                if isRevealed {
+                                                    revealedCustomFieldIDs.remove(field.id)
+                                                } else {
+                                                    revealedCustomFieldIDs.insert(field.id)
+                                                }
+                                            } label: {
+                                                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .accessibilityLabel(isRevealed ? Text("Hide value", bundle: .module) : Text("Show value", bundle: .module))
+                                        } else {
+                                            TextField("", text: $field.value, prompt: Text("Value", bundle: .module))
+                                                .labelsHidden()
+                                                .textFieldStyle(.plain)
+                                        }
                                         Button(role: .destructive) { viewModel.removeCustomField(id: field.id) } label: {
                                             Image(systemName: "minus.circle.fill").foregroundStyle(.red)
                                         }
@@ -520,6 +599,7 @@ public struct ItemEditSheet: View {
                     } label: {
                         Image(systemName: "xmark")
                     }
+                    .disabled(viewModel.isSaving)
                     .accessibilityLabel(Text("Cancel", bundle: .module))
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -532,11 +612,7 @@ public struct ItemEditSheet: View {
                     }
                     .buttonStyle(.glassProminent)
                     .disabled(viewModel.validationError != nil || viewModel.isSaving)
-                    .accessibilityLabel(
-                        viewModel.validationError != nil
-                            ? Text("Save (enter a name first)", bundle: .module)
-                            : Text("Save", bundle: .module)
-                    )
+                    .accessibilityLabel(saveAccessibilityLabel)
                 }
             }
         }
@@ -619,6 +695,8 @@ public struct ItemEditSheet: View {
                 VStack(spacing: 12) {
                     if let error = viewModel.errorMessage {
                         ErrorBannerView(message: error)
+                    } else if let validationMessage = visibleValidationMessage {
+                        ErrorBannerView(message: validationMessage)
                     }
 
                     // Primary card: Name, Folder, and type-specific fields in ONE grouped card (`Mac-Edit.dc.html:39-75`)
@@ -674,6 +752,9 @@ public struct ItemEditSheet: View {
                                         }
                                         .textFieldStyle(.plain)
                                         .font(.system(size: 13, design: .monospaced))
+                                        .disablePasswordAutoFill()
+                                        .autocorrectionDisabled()
+                                        .privacySensitive()
                                         Button { showLoginPassword.toggle() } label: {
                                             Image(systemName: showLoginPassword ? "eye.slash" : "eye")
                                                 .foregroundStyle(.secondary)
@@ -693,7 +774,7 @@ public struct ItemEditSheet: View {
                                         PasswordStrengthBar(
                                             segmentsFilled: level.filledSegments,
                                             tint: level.strengthColor,
-                                            label: strengthLabel(for: level)
+                                            labelText: Text(level.strengthLabelKey, bundle: .module)
                                         )
                                         .padding(.leading, 106)
                                     }
@@ -706,6 +787,9 @@ public struct ItemEditSheet: View {
                                         .labelsHidden()
                                         .textFieldStyle(.plain)
                                         .font(.system(size: 13, design: .monospaced))
+                                        .disablePasswordAutoFill()
+                                        .autocorrectionDisabled()
+                                        .privacySensitive()
                                         .macPlaceholder(when: viewModel.totp.isEmpty) {
                                             Text("Base32 or otpauth://", bundle: .module).font(.system(size: 13, design: .monospaced))
                                         }
@@ -743,7 +827,15 @@ public struct ItemEditSheet: View {
                             Divider().padding(.leading, 12)
                             macFormRow("Brand") { TextField("", text: $viewModel.cardBrand).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Card Number") { TextField("", text: $viewModel.cardNumber).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Card Number") {
+                                TextField("", text: $viewModel.cardNumber)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
+                                    .privacySensitive()
+                            }
                             Divider().padding(.leading, 12)
                             macFormRow("Expiration") {
                                 HStack(spacing: 6) {
@@ -766,7 +858,22 @@ public struct ItemEditSheet: View {
                                 }
                             }
                             Divider().padding(.leading, 12)
-                            macFormRow("Security Code") { SecureField("", text: $viewModel.cardCode).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Security Code") {
+                                Group {
+                                    if showCardCode { TextField("", text: $viewModel.cardCode).labelsHidden() }
+                                    else { SecureField("", text: $viewModel.cardCode).labelsHidden() }
+                                }
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, design: .monospaced))
+                                .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
+                                .privacySensitive()
+                                Button { showCardCode.toggle() } label: {
+                                    Image(systemName: showCardCode ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
 
                         case .identity:
                             macFormRow("First Name") { TextField("", text: $viewModel.identityFirstName).labelsHidden().textFieldStyle(.plain) }
@@ -775,18 +882,52 @@ public struct ItemEditSheet: View {
                             Divider().padding(.leading, 12)
                             macFormRow("Company") { TextField("", text: $viewModel.identityCompany).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
-                            macFormRow("Passport Number") { TextField("", text: $viewModel.identityPassportNumber).labelsHidden().textFieldStyle(.plain) }
+                            macFormRow("Passport Number") {
+                                TextField("", text: $viewModel.identityPassportNumber)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
+                                    .privacySensitive()
+                            }
                             Divider().padding(.leading, 12)
                             macFormRow("Email") { TextField("", text: $viewModel.identityEmail).labelsHidden().textFieldStyle(.plain) }
                             Divider().padding(.leading, 12)
                             macFormRow("Country") { TextField("", text: $viewModel.identityCountry).labelsHidden().textFieldStyle(.plain) }
 
                         case .sshKey:
-                            macFormRow("Private Key") { TextField("", text: $viewModel.sshPrivateKey).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("Private Key", bundle: .module)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 96, alignment: .leading)
+                                    .padding(.top, 4)
+                                TextEditor(text: $viewModel.sshPrivateKey)
+                                    .scrollContentBackground(.hidden)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .disablePasswordAutoFill()
+                                    .autocorrectionDisabled()
+                                    .privacySensitive()
+                                    .frame(minHeight: 72)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
                             Divider().padding(.leading, 12)
-                            macFormRow("Public Key") { TextField("", text: $viewModel.sshPublicKey).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Public Key") {
+                                TextField("", text: $viewModel.sshPublicKey)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .autocorrectionDisabled()
+                            }
                             Divider().padding(.leading, 12)
-                            macFormRow("Fingerprint") { TextField("", text: $viewModel.sshKeyFingerprint).labelsHidden().textFieldStyle(.plain).font(.system(size: 13, design: .monospaced)) }
+                            macFormRow("Fingerprint") {
+                                TextField("", text: $viewModel.sshKeyFingerprint)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .autocorrectionDisabled()
+                            }
 
                         case .secureNote:
                             EmptyView()
@@ -823,6 +964,7 @@ public struct ItemEditSheet: View {
                             TextEditor(text: $viewModel.notes)
                                 .scrollContentBackground(.hidden)
                                 .font(VaultTokens.Typography.macBody)
+                                .privacySensitive()
                                 .frame(minHeight: 96)
                         }
                         .padding(.horizontal, 12)
@@ -847,6 +989,7 @@ public struct ItemEditSheet: View {
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
                 .controlSize(.large)
+                .disabled(viewModel.isSaving)
                 .keyboardShortcut(.cancelAction)
 
                 Button { Task { await performSave() } } label: {
@@ -860,6 +1003,7 @@ public struct ItemEditSheet: View {
                 .buttonBorderShape(.capsule)
                 .controlSize(.large)
                 .disabled(viewModel.validationError != nil || viewModel.isSaving)
+                .accessibilityLabel(saveAccessibilityLabel)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
@@ -890,14 +1034,36 @@ public struct ItemEditSheet: View {
         return Text("New Item", bundle: .module)
     }
 
-    private func strengthLabel(for level: PasswordStrengthLevel) -> String {
-        let key: String = switch level {
-        case .veryWeak, .weak: "Weak"
-        case .fair: "Fair"
-        case .strong: "Good"
-        case .veryStrong: "Strong"
+    private var visibleValidationMessage: String? {
+        guard let validation = viewModel.validationError else { return nil }
+        switch validation {
+        case .emptyName:
+            return viewModel.hasUnsavedChanges ? validation.localizedDescription : nil
+        case .invalidTOTPSeed, .incompleteSSHKey:
+            return validation.localizedDescription
         }
-        return Bundle.module.localizedString(forKey: key, value: key, table: nil)
+    }
+
+    private var saveAccessibilityLabel: Text {
+        if let validation = viewModel.validationError {
+            switch validation {
+            case .emptyName:
+                return Text("Save (enter a name first)", bundle: .module)
+            case .invalidTOTPSeed:
+                return Text("Save (invalid authenticator key)", bundle: .module)
+            case .incompleteSSHKey:
+                return Text("Save (enter both private and public keys)", bundle: .module)
+            }
+        }
+        return Text("Save", bundle: .module)
+    }
+
+    private func resetRevealedSecrets() {
+        showLoginPassword = false
+        showCardCode = false
+        #if !os(macOS)
+        revealedCustomFieldIDs.removeAll()
+        #endif
     }
 
     private func performSave() async {

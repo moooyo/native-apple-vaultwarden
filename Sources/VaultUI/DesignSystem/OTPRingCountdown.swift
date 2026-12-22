@@ -18,6 +18,14 @@ public enum OTPRingMath: Sendable {
         secondsRemaining.isFinite && secondsRemaining <= expiringThreshold
     }
 
+    /// Returns `true` only on an actual rollover jump (fraction increasing or right at `1.0`),
+    /// avoiding disabling animation across the entire first second `(period - 1, period]`.
+    public static func isResetting(fraction: Double, previousFraction: Double?) -> Bool {
+        if fraction >= 0.999 { return true }
+        if let previousFraction, fraction > previousFraction { return true }
+        return false
+    }
+
     public static func formattedCode(_ raw: String) -> String {
         let compact = raw.filter { !$0.isWhitespace }
         guard compact.count >= 6, compact.allSatisfy(\.isASCII) else { return raw }
@@ -26,9 +34,14 @@ public enum OTPRingMath: Sendable {
     }
 }
 
+private final class OTPFractionTracker {
+    var last: Double?
+}
+
 /// Full-width 3pt bottom-edge linear TOTP countdown progress bar (`.tline`) turning orange at `<= 5s`.
 public struct OTPProgressBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var fractionTracker = OTPFractionTracker()
 
     public let secondsRemaining: TimeInterval
     public let period: TimeInterval
@@ -51,7 +64,7 @@ public struct OTPProgressBar: View {
         let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
-        let isResetting = period > 1 && wholeSeconds >= Int(period)
+        let isResetting = OTPRingMath.isResetting(fraction: fraction, previousFraction: fractionTracker.last)
 
         ZStack(alignment: .leading) {
             Rectangle()
@@ -65,6 +78,9 @@ public struct OTPProgressBar: View {
                 )
         }
         .frame(height: height)
+        .onChange(of: fraction, initial: true) { _, newValue in
+            fractionTracker.last = newValue
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Time remaining", bundle: .module))
         .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
@@ -75,6 +91,7 @@ public struct OTPProgressBar: View {
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption) private var scaleFactor: CGFloat = 1
+    @State private var fractionTracker = OTPFractionTracker()
 
     private let secondsRemaining: TimeInterval
     private let period: TimeInterval
@@ -108,7 +125,7 @@ public struct OTPRingCountdown: View {
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
-        let isResetting = period > 1 && wholeSeconds >= Int(period)
+        let isResetting = OTPRingMath.isResetting(fraction: fraction, previousFraction: fractionTracker.last)
         let resolvedSize = showsLabel ? max(size, size * min(scaleFactor, 1.35)) : size
         let lineWidth = lineWidthOverride ?? max(2.0, resolvedSize * 0.085)
 
@@ -139,6 +156,9 @@ public struct OTPRingCountdown: View {
             }
         }
         .frame(width: resolvedSize, height: resolvedSize)
+        .onChange(of: fraction, initial: true) { _, newValue in
+            fractionTracker.last = newValue
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabelOverride ?? Text("Time remaining", bundle: .module))
         .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))

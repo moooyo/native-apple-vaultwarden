@@ -21,8 +21,6 @@ public enum VaultTokens: Sendable {
         public static let lg: CGFloat = 16
         /// 24 pt — section separation.
         public static let xl: CGFloat = 24
-        /// 28 pt — iPad two-column spacing and wide margins.
-        public static let xxl: CGFloat = 28
 
         /// Minimum interactive hit target dimension (44 pt).
         public static let minTouchTarget: CGFloat = 44
@@ -61,23 +59,17 @@ public enum VaultTokens: Sendable {
 
     /// Semantic typography roles aligned with iOS 27 / iPadOS 27 Dynamic Type and macOS 27 scale.
     public enum Typography: Sendable {
-        public static let largeTitle: Font = .largeTitle.weight(.bold)
         public static let title: Font = .title2.weight(.bold)
         public static let headline: Font = .headline
         public static let body: Font = .body
-        public static let callout: Font = .callout
         public static let subheadline: Font = .subheadline
         public static let footnote: Font = .footnote
         public static let caption: Font = .caption
-        public static let caption2: Font = .caption2
 
-        // macOS-specific scale (13pt body/sidebar, 11pt section header/footnote, 15pt window title, 22-26pt detail)
-        public static let macWindowTitle: Font = .system(size: 15, weight: .semibold)
+        // macOS-specific scale (13pt body, 11pt section header/footnote, 22pt detail)
         public static let macDetailTitle: Font = .system(size: 22, weight: .bold)
-        public static let macCodesDetailTitle: Font = .system(size: 26, weight: .bold)
         public static let macBody: Font = .system(size: 13, weight: .regular)
         public static let macBodySemibold: Font = .system(size: 13, weight: .semibold)
-        public static let macSidebar: Font = .system(size: 13, weight: .regular)
         public static let macSubheadline: Font = .system(size: 12, weight: .regular)
         public static let macSectionHeader: Font = .system(size: 11, weight: .semibold)
         public static let macFootnote: Font = .system(size: 11, weight: .regular)

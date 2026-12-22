@@ -55,18 +55,24 @@ public actor SSHAgentServer: SSHAgentManaging {
     private let acceptQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.accept")
     private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.io")
 
+    private struct BoundSocketIdentity: Equatable, Sendable {
+        let path: String
+        let dev: dev_t
+        let ino: ino_t
+    }
+
     private var listenFD: Int32 = -1
-    private var didBindSocket = false
+    private var boundSocket: BoundSocketIdentity?
     private var acceptSource: (any DispatchSourceRead)?
     private var compatListenFD: Int32 = -1
-    private var didBindCompatSocket = false
+    private var boundCompatSocket: BoundSocketIdentity?
     private var compatAcceptSource: (any DispatchSourceRead)?
     private var bitwardenCompatEnabled = false
     private var bitwardenCompatConflict = false
-    private var connections: [Int32: Task<Void, Never>] = [:]
+    private var connections: [UUID: Task<Void, Never>] = [:]
     private var approvals: [ApprovalKey: ApprovalExpiration] = [:]
     private var promptInFlight = false
-    private var promptWaiters: [CheckedContinuation<Void, Never>] = []
+    private var promptWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     private var didIndexEmptyVault = false
     /// In-memory cache of non-secret SSH public identities (private keys are NEVER cached).
     private var cachedPublicIdentities: [CachedPublicIdentity]?
@@ -96,21 +102,16 @@ public actor SSHAgentServer: SSHAgentManaging {
         acceptSource = nil
         compatAcceptSource?.cancel()
         compatAcceptSource = nil
-        for (fd, task) in connections {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        for task in connections.values {
             task.cancel()
         }
         connections.removeAll()
         for waiter in promptWaiters {
-            waiter.resume()
+            waiter.continuation.resume(returning: false)
         }
         promptWaiters.removeAll()
-        if didBindSocket {
-            _ = Darwin.unlink(configuration.socketPath)
-        }
-        if didBindCompatSocket, let compatPath = configuration.bitwardenCompatSocketPath {
-            _ = Darwin.unlink(compatPath)
-        }
+        Self.unlinkIfMatching(boundSocket)
+        Self.unlinkIfMatching(boundCompatSocket)
     }
 
     public func setApprovalHandler(_ handler: SSHApprovalHandler?) {
@@ -149,7 +150,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         bitwardenCompatEnabled: Bool = false,
         approvalPolicy: SSHApprovalPolicyPreference
     ) async throws -> SSHAgentStatus {
-        self.approvalPolicy = approvalPolicy
+        await updateApprovalPolicy(approvalPolicy)
         self.bitwardenCompatEnabled = bitwardenCompatEnabled
         if !enabled {
             await stop()
@@ -180,7 +181,26 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func updateApprovalPolicy(_ policy: SSHApprovalPolicyPreference) async {
         approvalPolicy = policy
-        if policy == .askEveryTime { approvals.removeAll() }
+        if policy == .askEveryTime {
+            approvals.removeAll()
+            return
+        }
+        if let newSeconds = policy.cacheDurationSeconds {
+            let now = ContinuousClock.now
+            let cap = now + .seconds(newSeconds)
+            var tightened: [ApprovalKey: ApprovalExpiration] = Dictionary(minimumCapacity: approvals.count)
+            for (key, expiration) in approvals {
+                switch expiration {
+                case .untilVaultLocks:
+                    tightened[key] = .until(cap)
+                case .until(let existing):
+                    if existing > now {
+                        tightened[key] = .until(min(existing, cap))
+                    }
+                }
+            }
+            approvals = tightened
+        }
     }
 
     public func clearApprovals() async {
@@ -208,10 +228,10 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     public func start() async throws {
         guard listenFD < 0 else { return }
-        let fd = try createListeningSocket(at: configuration.socketPath, restrictParentDirectoryPermissions: true)
-        listenFD = fd
-        didBindSocket = true
-        acceptSource = makeAcceptSource(for: fd)
+        let created = try createListeningSocket(at: configuration.socketPath, restrictParentDirectoryPermissions: true)
+        listenFD = created.fd
+        boundSocket = created.identity
+        acceptSource = makeAcceptSource(for: created.fd)
         acceptSource?.resume()
     }
 
@@ -237,11 +257,11 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
 
         do {
-            let fd = try createListeningSocket(at: compatPath, restrictParentDirectoryPermissions: false)
-            compatListenFD = fd
-            didBindCompatSocket = true
+            let created = try createListeningSocket(at: compatPath, restrictParentDirectoryPermissions: false)
+            compatListenFD = created.fd
+            boundCompatSocket = created.identity
             bitwardenCompatConflict = false
-            compatAcceptSource = makeAcceptSource(for: fd)
+            compatAcceptSource = makeAcceptSource(for: created.fd)
             compatAcceptSource?.resume()
         } catch {
             bitwardenCompatConflict = true
@@ -249,16 +269,14 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     private func stopBitwardenCompatListener() {
-        let shouldUnlink = didBindCompatSocket
-        didBindCompatSocket = false
+        let oldBound = boundCompatSocket
+        boundCompatSocket = nil
         bitwardenCompatConflict = false
         let source = compatAcceptSource
         compatAcceptSource = nil
         compatListenFD = -1
         source?.cancel()
-        if shouldUnlink, let compatPath = configuration.bitwardenCompatSocketPath {
-            _ = Darwin.unlink(compatPath)
-        }
+        Self.unlinkIfMatching(oldBound)
     }
 
     private func makeAcceptSource(for fd: Int32) -> any DispatchSourceRead {
@@ -298,28 +316,29 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     public func stop() async {
+        // Perform all teardown mutations and unlink our bound sockets BEFORE awaiting connection
+        // drain so a concurrent start() during drain binds cleanly and is never clobbered.
         stopBitwardenCompatListener()
 
-        let shouldUnlink = didBindSocket
-        didBindSocket = false
+        let oldBound = boundSocket
+        boundSocket = nil
         let source = acceptSource
         acceptSource = nil
         listenFD = -1
         source?.cancel()
-
-        let active = connections
-        connections.removeAll()
-        for (fd, task) in active {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            task.cancel()
-        }
-        for task in active.values { await task.value }
+        Self.unlinkIfMatching(oldBound)
 
         approvals.removeAll()
         didIndexEmptyVault = false
         invalidatePublicIdentityCache()
-        if shouldUnlink {
-            _ = Darwin.unlink(configuration.socketPath)
+
+        let active = connections
+        connections.removeAll()
+        for task in active.values {
+            task.cancel()
+        }
+        for task in active.values {
+            await task.value
         }
     }
 
@@ -394,9 +413,7 @@ public actor SSHAgentServer: SSHAgentManaging {
             return cachedPublicIdentities ?? []
         }
         guard let engine, await engine.isUnlocked else {
-            return persisted.compactMap { rec in
-                Data(base64Encoded: rec.publicKeyBlobBase64).map { CachedPublicIdentity(record: rec, wireBlob: $0) }
-            }
+            return []
         }
         let indexed = await Self.indexUnlockedIdentities(database: database, engine: engine)
         didIndexEmptyVault = indexed.isEmpty
@@ -411,16 +428,17 @@ public actor SSHAgentServer: SSHAgentManaging {
             Darwin.close(fd)
             return
         }
+        let connectionID = UUID()
         let queue = ioQueue
-        connections[fd] = Task { [weak self] in
+        connections[connectionID] = Task { [weak self] in
             await self?.serveConnection(fd: fd, peer: peer, queue: queue)
-            await self?.unregisterConnection(fd)
+            await self?.unregisterConnection(connectionID)
             Darwin.close(fd)
         }
     }
 
-    private func unregisterConnection(_ fd: Int32) {
-        connections.removeValue(forKey: fd)
+    private func unregisterConnection(_ id: UUID) {
+        connections.removeValue(forKey: id)
     }
 
     private nonisolated func serveConnection(fd: Int32, peer: SSHPeerIdentity, queue: DispatchQueue) async {
@@ -469,6 +487,12 @@ public actor SSHAgentServer: SSHAgentManaging {
         return await readExactNonBlocking(fd: fd, count: frameLen, queue: queue, deadline: deadline)
     }
 
+    private static func remainingSeconds(until deadline: ContinuousClock.Instant) -> TimeInterval? {
+        let remaining = deadline - ContinuousClock.now
+        let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+        return secs > 0 ? secs : nil
+    }
+
     private nonisolated func readExactNonBlocking(
         fd: Int32,
         count: Int,
@@ -491,9 +515,7 @@ public actor SSHAgentServer: SSHAgentManaging {
             let err = errno
             if err == EINTR { continue }
             if err == EAGAIN || err == EWOULDBLOCK {
-                let remaining = deadline - ContinuousClock.now
-                let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
-                guard secs > 0 else { return nil }
+                guard let secs = Self.remainingSeconds(until: deadline) else { return nil }
                 guard await waitForSocketEvent(fd: fd, isRead: true, queue: queue, timeoutSeconds: secs) else {
                     return nil
                 }
@@ -527,9 +549,7 @@ public actor SSHAgentServer: SSHAgentManaging {
             let err = errno
             if n < 0 && err == EINTR { continue }
             if n < 0 && (err == EAGAIN || err == EWOULDBLOCK) {
-                let remaining = deadline - ContinuousClock.now
-                let secs = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
-                guard secs > 0 else { return false }
+                guard let secs = Self.remainingSeconds(until: deadline) else { return false }
                 guard await waitForSocketEvent(fd: fd, isRead: false, queue: queue, timeoutSeconds: secs) else {
                     return false
                 }
@@ -624,9 +644,12 @@ public actor SSHAgentServer: SSHAgentManaging {
                 }
 
                 if shouldCancelImmediately {
+                    // Darwin libdispatch aborts (SIGTRAP) if a suspended DispatchSource is released;
+                    // cancel before resume so readiness handlers cannot fire before cancellation.
                     timer.cancel()
-                    resumeSource()
+                    timer.resume()
                     cancelFn()
+                    resumeSource()
                 } else {
                     timer.resume()
                     resumeSource()
@@ -662,24 +685,70 @@ public actor SSHAgentServer: SSHAgentManaging {
         }
     }
 
-    private func acquirePromptSlot() async -> Bool {
-        while promptInFlight {
-            if Task.isCancelled { return false }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                promptWaiters.append(continuation)
-            }
-        }
+    func acquirePromptSlot() async -> Bool {
         if Task.isCancelled { return false }
-        promptInFlight = true
+        if !promptInFlight {
+            promptInFlight = true
+            return true
+        }
+        let waiterID = UUID()
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if !promptInFlight {
+                    promptInFlight = true
+                    continuation.resume(returning: true)
+                    return
+                }
+                promptWaiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelPromptWaiter(id: waiterID) }
+        }
+        guard acquired else { return false }
+        if Task.isCancelled {
+            // Ownership was handed off to us right as we were cancelled; pass it along so
+            // queued waiters and stop() never deadlock.
+            releasePromptSlot()
+            return false
+        }
         return true
     }
 
-    private func releasePromptSlot() {
-        promptInFlight = false
+    private func cancelPromptWaiter(id: UUID) {
+        guard let idx = promptWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = promptWaiters.remove(at: idx)
+        waiter.continuation.resume(returning: false)
+    }
+
+    func releasePromptSlot() {
         if !promptWaiters.isEmpty {
             let next = promptWaiters.removeFirst()
-            next.resume()
+            // Keep promptInFlight == true: slot ownership transfers directly to `next`.
+            next.continuation.resume(returning: true)
+        } else {
+            promptInFlight = false
         }
+    }
+
+    func activeApprovalSummary() -> (untilVaultLocksCount: Int, timedRemainingSeconds: [TimeInterval]) {
+        let now = ContinuousClock.now
+        var uvl = 0
+        var timed: [TimeInterval] = []
+        for expiration in approvals.values {
+            switch expiration {
+            case .untilVaultLocks:
+                uvl += 1
+            case .until(let instant):
+                let rem = instant - now
+                let secs = Double(rem.components.seconds) + Double(rem.components.attoseconds) / 1e18
+                timed.append(secs)
+            }
+        }
+        return (uvl, timed)
     }
 
     private func handleSignRequest(
@@ -695,11 +764,24 @@ public actor SSHAgentServer: SSHAgentManaging {
             return .failure
         }
 
-        // Check live SQLite cipher reprompt flag as source of truth (never rely solely on cached index).
-        let liveCipherReprompt = (try? await database.cipher(id: matched.cipherID))?.reprompt ?? matched.reprompt
-        let requiresReprompt = liveCipherReprompt != 0
+        let summary = SSHSignSummary.parse(data, expectedKeyBlob: keyBlob)
 
-        let summary = SSHSignSummary.describe(data)
+        // When session-bind@openssh.com has bound this connection, SIGN_REQUEST must be a valid
+        // RFC 4252 userauth request whose session_id matches the active bound hop's session_id.
+        // Forwarded connections can never sign non-userauth/arbitrary payloads or mismatched sessions.
+        if sessionBind.isBound {
+            guard case .userauth(_, let reqSessionID, _) = summary.kind,
+                  let activeSessionID = sessionBind.activeSessionID,
+                  reqSessionID == activeSessionID else {
+                return .failure
+            }
+        }
+
+        // Check live SQLite cipher reprompt flag as source of truth and reuse it on the fast cached path.
+        var liveCipher = try? await database.cipher(id: matched.cipherID)
+        let requiresReprompt = (liveCipher?.reprompt ?? matched.reprompt) != 0
+        let canUseCache = !requiresReprompt && summary.isCacheable
+
         let approvalKey = ApprovalKey(
             cipherID: matched.cipherID,
             hostScope: sessionBind.authorizationScopeKey,
@@ -712,9 +794,10 @@ public actor SSHAgentServer: SSHAgentManaging {
         var ephemeralUserKey: SymmetricCryptoKey?
         defer { ephemeralUserKey?.erase() }
         var verifiedRepromptPassword: String?
+        var didRunInteractivePrompt = false
 
         let wasInitiallyLocked = !(await engine.isUnlocked)
-        let initiallyCached = !requiresReprompt && !wasInitiallyLocked && checkCachedApproval(for: approvalKey)
+        let initiallyCached = canUseCache && !wasInitiallyLocked && checkCachedApproval(for: approvalKey)
         if !initiallyCached {
             guard await acquirePromptSlot() else { return .failure }
             defer { releasePromptSlot() }
@@ -722,8 +805,9 @@ public actor SSHAgentServer: SSHAgentManaging {
             // Re-check after acquiring slot: an earlier concurrent request for the same key/peer/host
             // may have just unlocked the vault and populated the approval cache.
             let wasLocked = !(await engine.isUnlocked)
-            let isCachedNow = !requiresReprompt && !wasLocked && checkCachedApproval(for: approvalKey)
+            let isCachedNow = canUseCache && !wasLocked && checkCachedApproval(for: approvalKey)
             if !isCachedNow {
+                didRunInteractivePrompt = true
                 let reason = "Sign \(summary.label) for \(peer.displayName) using \"\(matched.itemName)\" (\(fingerprint))"
                 if let handler = approvalHandler, authorizeUnlockedOverride == nil {
                     let algorithmLabel = Self.shortAlgorithmLabel(for: keyBlob)
@@ -735,7 +819,7 @@ public actor SSHAgentServer: SSHAgentManaging {
                         operationSummary: operationLabel,
                         isVaultLocked: wasLocked,
                         requiresReprompt: requiresReprompt,
-                        defaultPolicy: requiresReprompt ? .askEveryTime : approvalPolicy
+                        defaultPolicy: canUseCache ? approvalPolicy : .askEveryTime
                     )
                     let decision = await authorizeWithPanelTimeout(handler: handler, request: request)
                     guard decision.approved else {
@@ -746,7 +830,7 @@ public actor SSHAgentServer: SSHAgentManaging {
                         ephemeralUserKey = unlockedKey
                     }
                     verifiedRepromptPassword = decision.repromptPassword
-                    if !requiresReprompt, await engine.isUnlocked {
+                    if canUseCache, await engine.isUnlocked {
                         recordCachedApproval(for: approvalKey, policy: decision.ttl)
                     }
                 } else if requiresReprompt {
@@ -758,7 +842,7 @@ public actor SSHAgentServer: SSHAgentManaging {
                     ephemeralUserKey = unwrapped
                 } else {
                     guard await authorizeUnlockedWithTimeout(reason: reason) else { return .failure }
-                    if await engine.isUnlocked {
+                    if canUseCache, await engine.isUnlocked {
                         recordCachedApproval(for: approvalKey, policy: approvalPolicy)
                     }
                 }
@@ -775,7 +859,10 @@ public actor SSHAgentServer: SSHAgentManaging {
             return .failure
         }
 
-        guard let cipher = try? await database.cipher(id: matched.cipherID),
+        if didRunInteractivePrompt || liveCipher == nil {
+            liveCipher = try? await database.cipher(id: matched.cipherID)
+        }
+        guard let cipher = liveCipher,
               cipher.organizationId == nil,
               cipher.type == .sshKey,
               cipher.deletedDate == nil,
@@ -816,12 +903,19 @@ public actor SSHAgentServer: SSHAgentManaging {
     }
 
     private func recordCachedApproval(for key: ApprovalKey, policy: SSHApprovalPolicyPreference) {
+        let now = ContinuousClock.now
+        approvals = approvals.filter { _, expiration in
+            switch expiration {
+            case .until(let expiresAt): return expiresAt > now
+            case .untilVaultLocks: return true
+            }
+        }
         switch policy {
         case .askEveryTime:
             break
         case .cache15Minutes, .cache30Minutes, .cache1Hour, .cache6Hours:
             if let seconds = policy.cacheDurationSeconds {
-                approvals[key] = .until(ContinuousClock.now + .seconds(seconds))
+                approvals[key] = .until(now + .seconds(seconds))
             }
         case .untilVaultLocks:
             approvals[key] = .untilVaultLocks
@@ -903,6 +997,32 @@ public actor SSHAgentServer: SSHAgentManaging {
         case occupiedByOther
     }
 
+    private static func makeUnixAddress(for path: String) throws -> sockaddr_un {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathUTF8 = Array(path.utf8)
+        guard pathUTF8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            throw SSHAgentError.socketPathTooLong(pathUTF8.count)
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
+            raw[pathUTF8.count] = 0
+        }
+        return addr
+    }
+
+    private static func unlinkIfMatching(_ identity: BoundSocketIdentity?) {
+        guard let identity else { return }
+        var st = stat()
+        guard Darwin.lstat(identity.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFSOCK,
+              st.st_dev == identity.dev,
+              st.st_ino == identity.ino else {
+            return
+        }
+        _ = Darwin.unlink(identity.path)
+    }
+
     private static func probeExistingSocketPath(_ path: String) -> ExistingSocketPathState {
         var st = stat()
         if Darwin.lstat(path, &st) != 0 {
@@ -913,15 +1033,21 @@ public actor SSHAgentServer: SSHAgentManaging {
             return .occupiedByOther
         }
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathUTF8 = Array(path.utf8)
-        guard pathUTF8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            return .occupiedByOther
+        // For symlinks, refuse to remove links pointing to non-sockets (e.g. regular files or directories);
+        // only dangling symlinks (ENOENT) or links pointing to stale sockets may be replaced.
+        if fileType == S_IFLNK {
+            var targetSt = stat()
+            if Darwin.fstatat(AT_FDCWD, path, &targetSt, 0) == 0 {
+                guard (targetSt.st_mode & S_IFMT) == S_IFSOCK else {
+                    return .occupiedByOther
+                }
+            } else if errno != ENOENT {
+                return .occupiedByOther
+            }
         }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
-            raw[pathUTF8.count] = 0
+
+        guard var addr = try? makeUnixAddress(for: path) else {
+            return .occupiedByOther
         }
 
         let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -942,7 +1068,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         switch errno {
         case EINPROGRESS, EAGAIN, EISCONN:
             return .activeListener
-        case ECONNREFUSED, ENOENT, ENOTSOCK:
+        case ECONNREFUSED, ENOENT:
             return .staleRemovable
         default:
             return .occupiedByOther
@@ -952,31 +1078,59 @@ public actor SSHAgentServer: SSHAgentManaging {
     private func createListeningSocket(
         at path: String,
         restrictParentDirectoryPermissions: Bool
-    ) throws -> Int32 {
+    ) throws -> (fd: Int32, identity: BoundSocketIdentity) {
         let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
         if restrictParentDirectoryPermissions {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            _ = Darwin.chmod(dir.path, 0o700)
         } else {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathUTF8 = Array(path.utf8)
-        guard pathUTF8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            throw SSHAgentError.socketPathTooLong(pathUTF8.count)
+        // Open parent directory without following a final symlink, verify ownership, and apply fchmod on the FD.
+        let dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw SSHAgentError.socketSetupFailed("Invalid socket parent directory (errno=\(errno))")
         }
-        _ = Darwin.unlink(path)
+        defer { Darwin.close(dirFD) }
+
+        var dirSt = stat()
+        guard Darwin.fstat(dirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw SSHAgentError.socketSetupFailed("fstat() failed on socket parent directory (errno=\(errno))")
+        }
+        let currentUID = geteuid()
+        if restrictParentDirectoryPermissions {
+            guard dirSt.st_uid == currentUID else {
+                throw SSHAgentError.socketSetupFailed("Socket parent directory is not owned by current user")
+            }
+            guard Darwin.fchmod(dirFD, 0o700) == 0 else {
+                throw SSHAgentError.socketSetupFailed("fchmod(0700) on socket parent directory failed (errno=\(errno))")
+            }
+        } else {
+            guard dirSt.st_uid == currentUID || (dirSt.st_mode & S_ISVTX) != 0 else {
+                throw SSHAgentError.socketSetupFailed("Socket parent directory is not owned by current user")
+            }
+        }
+
+        var addr = try Self.makeUnixAddress(for: path)
+
+        // Probe existing path with lstat before unlinking so we never clobber regular files,
+        // symlinks to non-sockets, or active listeners.
+        switch Self.probeExistingSocketPath(path) {
+        case .absent:
+            break
+        case .staleRemovable:
+            _ = Darwin.unlink(path)
+        case .activeListener:
+            throw SSHAgentError.socketSetupFailed("An active SSH agent is already listening at \(path)")
+        case .occupiedByOther:
+            throw SSHAgentError.socketSetupFailed("Refusing to overwrite non-socket path at \(path)")
+        }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SSHAgentError.socketSetupFailed("socket() failed (errno=\(errno))") }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
-            raw[pathUTF8.count] = 0
-        }
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -987,21 +1141,32 @@ public actor SSHAgentServer: SSHAgentManaging {
             Darwin.close(fd)
             throw SSHAgentError.socketSetupFailed("bind() failed (errno=\(err))")
         }
+
+        var sockSt = stat()
+        guard Darwin.lstat(path, &sockSt) == 0,
+              (sockSt.st_mode & S_IFMT) == S_IFSOCK,
+              sockSt.st_uid == currentUID else {
+            let err = errno
+            Darwin.close(fd)
+            throw SSHAgentError.socketSetupFailed("Bound socket verification failed (errno=\(err))")
+        }
+        let identity = BoundSocketIdentity(path: path, dev: sockSt.st_dev, ino: sockSt.st_ino)
+
         guard Darwin.chmod(path, 0o600) == 0 else {
             let err = errno
             Darwin.close(fd)
-            _ = Darwin.unlink(path)
+            Self.unlinkIfMatching(identity)
             throw SSHAgentError.socketSetupFailed("chmod(0600) failed (errno=\(err))")
         }
         guard Darwin.listen(fd, 16) == 0 else {
             let err = errno
             Darwin.close(fd)
-            _ = Darwin.unlink(path)
+            Self.unlinkIfMatching(identity)
             throw SSHAgentError.socketSetupFailed("listen() failed (errno=\(err))")
         }
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        return fd
+        return (fd, identity)
     }
 }
 #endif

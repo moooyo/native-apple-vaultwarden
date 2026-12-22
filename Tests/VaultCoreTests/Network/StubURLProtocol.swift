@@ -11,6 +11,14 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     enum StubAction: Sendable {
         case response(statusCode: Int, headers: [String: String] = [:], body: Data = Data())
         case chunked(statusCode: Int, headers: [String: String] = [:], chunks: [Data])
+        case streamingChunks(
+            statusCode: Int,
+            headers: [String: String] = [:],
+            chunkSize: Int,
+            totalChunks: Int,
+            onChunkSent: @Sendable (Int) -> Void,
+            onStop: @Sendable () -> Void
+        )
         case redirect(statusCode: Int = 302, location: URL)
         case mismatchedURL(statusCode: Int = 200, responseURL: URL, body: Data = Data())
         case error(Error)
@@ -100,6 +108,34 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didLoad: chunk)
             }
             client?.urlProtocolDidFinishLoading(self)
+
+        case .streamingChunks(let statusCode, let headers, let chunkSize, let totalChunks, let onChunkSent, let onStop):
+            guard let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            activeStopHandler.withLock { $0 = onStop }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let protoRef = WeakStubRef(self)
+            let task = Task<Void, Never> {
+                let payload = Data(repeating: 0x41, count: chunkSize)
+                for idx in 1...max(1, totalChunks) {
+                    if Task.isCancelled { return }
+                    guard let proto = protoRef.value else { return }
+                    proto.client?.urlProtocol(proto, didLoad: payload)
+                    onChunkSent(idx)
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                guard let proto = protoRef.value, !Task.isCancelled else { return }
+                proto.activeStopHandler.withLock { $0 = nil }
+                proto.client?.urlProtocolDidFinishLoading(proto)
+            }
+            delayedTask.withLock { $0 = task }
 
         case .redirect(let statusCode, let location):
             guard let response = HTTPURLResponse(

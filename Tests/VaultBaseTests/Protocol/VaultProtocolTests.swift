@@ -639,7 +639,9 @@ struct AppConstantsAndSecurityTests {
         #expect(CipherType.card.rawValue == 3)
         #expect(CipherType.identity.rawValue == 4)
         #expect(CipherType.sshKey.rawValue == 5)
+        #expect(TwoFactorProvider.organizationDuo.rawValue == 6)
         #expect(TwoFactorProvider.webAuthn.rawValue == 7)
+        #expect(TwoFactorProvider.recoveryCode.rawValue == 8)
         #expect(TimeoutAction.signOut.rawValue == "signOut")
         #expect(VaultScope.trashed.rawValue == "trashed")
 
@@ -678,5 +680,195 @@ struct AppConstantsAndSecurityTests {
         #expect(BitwardenJSON.foldPascalToCamel("URLs") == "urls")
         #expect(BitwardenJSON.foldPascalToCamel("IPAddress") == "ipAddress")
         #expect(BitwardenJSON.foldPascalToCamel("FIDO2Credentials") == "fido2Credentials")
+    }
+
+    @Test("WebAuthnTwoFactorChallenge fails closed on invalid fallbackServerURL and malformed allowCredentials")
+    func webAuthnTwoFactorChallengeFailClosed() {
+        let validChallenge = Data(#"{"challenge":"AQIDBAUGBwg","rpId":"example.com"}"#.utf8)
+
+        // Malformed fallbackServerURL or IP fallback URL must fail closed (return nil), never silently skip RP validation.
+        #expect(WebAuthnTwoFactorChallenge.parse(jsonData: validChallenge, fallbackServerURL: "not a valid url") == nil)
+        #expect(WebAuthnTwoFactorChallenge.parse(jsonData: validChallenge, fallbackServerURL: "https://127.0.0.1") == nil)
+        #expect(WebAuthnTwoFactorChallenge.parse(jsonData: validChallenge, fallbackServerURL: "") == nil)
+
+        // Valid fallbackServerURL allows matching rpId and registrable parent domain.
+        let valid = WebAuthnTwoFactorChallenge.parse(jsonData: validChallenge, fallbackServerURL: "https://vault.example.com")
+        #expect(valid?.relyingPartyID == "example.com")
+
+        // Non-empty allowCredentials where all entries fail decode must return nil (not downgrade to discoverable `[]`).
+        let badCreds = Data(#"{"challenge":"AQIDBAUGBwg","rpId":"example.com","allowCredentials":[{"id":"!!!not-base64!!!"}]}"#.utf8)
+        #expect(WebAuthnTwoFactorChallenge.parse(jsonData: badCreds, fallbackServerURL: "https://example.com") == nil)
+    }
+
+    @Test("RevisionTimestamp and RevisionDateResponse Codable round-trip Equatable with sub-millisecond Date")
+    func revisionTimestampSubMillisecondRoundTrip() throws {
+        // Sub-millisecond timestamp (e.g. 0.1234567s) must truncate to millisecond precision so Codable round-trip == holds.
+        let subMsDate = Date(timeIntervalSince1970: 1_715_509_230.1234567)
+        let ts = RevisionTimestamp(date: subMsDate)
+        let encodedTS = try BitwardenJSON.encoder().encode(ts)
+        let decodedTS = try BitwardenJSON.decoder().decode(RevisionTimestamp.self, from: encodedTS)
+        #expect(decodedTS == ts)
+
+        let resp = RevisionDateResponse(revisionDate: subMsDate)
+        let encodedResp = try BitwardenJSON.encoder().encode(resp)
+        let decodedResp = try BitwardenJSON.decoder().decode(RevisionDateResponse.self, from: encodedResp)
+        #expect(decodedResp == resp)
+
+        // Object form with stringified epoch ms decodes cleanly; unrelated object missing revisionDate throws keyNotFound.
+        let fromStringObj = try BitwardenJSON.decoder().decode(
+            RevisionDateResponse.self,
+            from: Data(#"{"RevisionDate": "1715509230123"}"#.utf8)
+        )
+        #expect(fromStringObj.rawMilliseconds == 1_715_509_230_123)
+
+        #expect(throws: DecodingError.self) {
+            _ = try BitwardenJSON.decoder().decode(
+                RevisionDateResponse.self,
+                from: Data(#"{"unrelated": 1}"#.utf8)
+            )
+        }
+    }
+
+    @Test("LogRedaction scrubs JSON secrets, percent-encoded form passwords, and Send share URL keys")
+    func logRedactionExtendedSecretPatterns() {
+        let sample = """
+        json={"access_token": "tok_json_123", "refresh_token":"ref_json_456", "twoFactorToken":"2fa_json_789", "masterPasswordHash": "hash_abc", "password": "pw\\"escaped"} \
+        form=email=alice&password=p%40ss%26word%3D1&masterPasswordHash=abc%2Bdef%3D%3D&grant_type=password \
+        share=https://vault.example.com/#/send/accID_123/s3ndK3yB64urlVal12345
+        """
+        let redacted = LogRedaction.redact(sample)
+        #expect(!redacted.contains("tok_json_123"))
+        #expect(!redacted.contains("ref_json_456"))
+        #expect(!redacted.contains("2fa_json_789"))
+        #expect(!redacted.contains("hash_abc"))
+        #expect(!redacted.contains("pw\\\"escaped"))
+        #expect(!redacted.contains("p%40ss%26word%3D1"))
+        #expect(!redacted.contains("abc%2Bdef%3D%3D"))
+        #expect(!redacted.contains("s3ndK3yB64urlVal12345"))
+        #expect(redacted.contains("https://vault.example.com/#/send/accID_123/<redacted>"))
+        #expect(redacted.contains("password=<redacted>"))
+        #expect(redacted.contains("masterPasswordHash=<redacted>"))
+    }
+
+    @Test("PlaintextCipher, TokenResponse, and Send models redact secrets in String(describing:), String(reflecting:), and Mirror")
+    func secretModelsRedactedDescriptionsAndMirrors() {
+        let cipher = PlaintextCipher(
+            id: "c-secret",
+            body: .login(PlaintextLogin(
+                username: "alice-secret-user",
+                password: "SuperSecretPassword!99",
+                totp: "JBSWY3DPEHPK3PXP"
+            )),
+            name: "Bank",
+            notes: "PrivateRecoveryNote77",
+            fields: [PlaintextField(type: .hidden, name: "PIN", value: "987654")],
+            passwordHistory: [PlaintextPasswordHistory(password: "OldSecretPw!88", lastUsedDate: Date())]
+        )
+        let cipherOutputs = [
+            String(describing: cipher),
+            String(reflecting: cipher),
+            String(describing: cipher.body),
+            String(reflecting: cipher.body),
+            String(describing: cipher.login!),
+            String(reflecting: cipher.login!),
+        ]
+        for text in cipherOutputs {
+            #expect(!text.contains("SuperSecretPassword!99"))
+            #expect(!text.contains("JBSWY3DPEHPK3PXP"))
+            #expect(!text.contains("PrivateRecoveryNote77"))
+            #expect(!text.contains("987654"))
+            #expect(!text.contains("OldSecretPw!88"))
+        }
+        let cipherMirror = Mirror(reflecting: cipher)
+        for child in cipherMirror.children {
+            let rendered = String(describing: child.value)
+            #expect(!rendered.contains("SuperSecretPassword!99"))
+            #expect(!rendered.contains("PrivateRecoveryNote77"))
+        }
+
+        let token = TokenResponse(
+            accessToken: "secret_access_token_xyz",
+            expiresIn: 3600,
+            refreshToken: "secret_refresh_token_xyz",
+            twoFactorToken: "secret_2fa_token_xyz",
+            tokenType: "Bearer"
+        )
+        for text in [String(describing: token), String(reflecting: token)] {
+            #expect(!text.contains("secret_access_token_xyz"))
+            #expect(!text.contains("secret_refresh_token_xyz"))
+            #expect(!text.contains("secret_2fa_token_xyz"))
+            #expect(text.contains("<redacted>"))
+        }
+
+        let send = SendSummary(
+            id: "s1",
+            accessID: "a1",
+            type: .text,
+            name: "Secret",
+            text: "send-body-secret",
+            shareURL: "https://vault.example.com/#/send/a1/sendKeySecret123",
+            deletionDate: Date()
+        )
+        for text in [String(describing: send), String(reflecting: send)] {
+            #expect(!text.contains("send-body-secret"))
+            #expect(!text.contains("sendKeySecret123"))
+        }
+    }
+
+    @Test("CredentialIDCodec decodes padded Base64URL and unpadded standard Base64")
+    func credentialIDCodecVariants() {
+        let raw = Data([0xFB, 0xEF, 0xFF, 0x01, 0x02])
+        // Base64URL padded ("--__AQI=") and unpadded ("--__AQI")
+        #expect(CredentialIDCodec.decode("--__AQI") == raw)
+        #expect(CredentialIDCodec.decode("--__AQI=") == raw)
+        // Standard Base64 padded ("++//AQI=") and unpadded ("++//AQI")
+        #expect(CredentialIDCodec.decode("++//AQI=") == raw)
+        #expect(CredentialIDCodec.decode("++//AQI") == raw)
+        // Mixed standard + URL-safe alphabet rejected
+        #expect(CredentialIDCodec.decode("+-/_AQI") == nil)
+    }
+
+    @Test("Protocol & generator edge-case hardening: optional upload URLs, KdfParameters Argon2 requirements, SecureNote default, PasswordGenerator NaN, UsernameGenerator domain, TOTP whitespace")
+    func protocolAndGeneratorHardening() throws {
+        let decoder = BitwardenJSON.decoder()
+
+        // Direct upload responses with empty or null `url` decode cleanly as nil.
+        let attEmpty = try decoder.decode(
+            AttachmentUploadResponse.self,
+            from: Data(#"{"AttachmentId":"a1","Url":"","FileUploadType":0}"#.utf8)
+        )
+        #expect(attEmpty.url == nil)
+        let attNull = try decoder.decode(
+            AttachmentUploadResponse.self,
+            from: Data(#"{"AttachmentId":"a1","Url":null,"FileUploadType":0}"#.utf8)
+        )
+        #expect(attNull.url == nil)
+
+        // KdfParameters.fromWire requires explicit memory & parallelism for Argon2id (kdf == 1).
+        #expect(KdfParameters.fromWire(kdf: 1, iterations: 3, memory: nil, parallelism: 4) == nil)
+        #expect(KdfParameters.fromWire(kdf: 1, iterations: 3, memory: 64, parallelism: nil) == nil)
+        #expect(KdfParameters.fromWire(kdf: 1, iterations: 3, memory: 64, parallelism: 4) == .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4))
+
+        // SecureNoteModel defaults missing/null/unknown type to .generic.
+        let missingNote = try decoder.decode(SecureNoteModel.self, from: Data(#"{}"#.utf8))
+        #expect(missingNote.type == .generic)
+        let unknownNote = try decoder.decode(SecureNoteModel.self, from: Data(#"{"Type":99}"#.utf8))
+        #expect(unknownNote.type == .generic)
+
+        // PasswordGenerator guards non-finite entropy bits (NaN must not return .veryStrong).
+        #expect(PasswordGenerator.strengthLevel(forEntropyBits: .nan) == .veryWeak)
+        #expect(PasswordGenerator.strengthLevel(forEntropyBits: -.infinity) == .veryWeak)
+
+        // UsernameGenerator rejects schemes, paths, ports, and control characters in domain.
+        for badDomain in ["https://example.com", "example.com/path", "example.com:8080", "bad\u{0007}.com"] {
+            #expect(throws: UsernameGeneratorError.invalidDomain(badDomain)) {
+                _ = try UsernameGenerator.catchAllEmail(domain: badDomain)
+            }
+        }
+
+        // TOTP trims whitespace on digits and period.
+        let totpCfg = try TOTP.parse("otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&digits=%208%20&period=%2060%20")
+        #expect(totpCfg.digits == 8)
+        #expect(totpCfg.period == 60)
     }
 }

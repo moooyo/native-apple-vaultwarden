@@ -24,7 +24,6 @@ public struct MacToolbarSearchConfig {
 public struct ItemDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -35,8 +34,12 @@ public struct ItemDetailScreen: View {
     private let infoCommandTrigger: Int
     private let editCommandTrigger: Int
     private let dismissOnDelete: Bool
-    private let onEdit: (PlaintextCipher, String?) -> Void
+    private let onEdit: ((PlaintextCipher, String?) -> Void)?
     private let onCloned: (@MainActor (String) -> Void)?
+    private let autoOpenEdit: Bool
+    private let onAutoOpenEditConsumed: (@MainActor () -> Void)?
+    private let autoOpenInfo: Bool
+    private let onAutoOpenInfoConsumed: (@MainActor () -> Void)?
     #if os(macOS)
     private let macToolbarSearch: MacToolbarSearchConfig?
     #endif
@@ -66,6 +69,9 @@ public struct ItemDetailScreen: View {
     @State private var totpCopied = false
     @State private var totpCopyTrigger = 0
     @State private var foregroundReloadTask: Task<Void, Never>?
+    @State private var saveTask: Task<Void, Never>?
+    @State private var passkeyTask: Task<Void, Never>?
+    @State private var attachmentTask: Task<Void, Never>?
 
     #if os(macOS)
     public init(
@@ -75,8 +81,12 @@ public struct ItemDetailScreen: View {
         editCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
         macToolbarSearch: MacToolbarSearchConfig? = nil,
-        onEdit: @escaping (PlaintextCipher, String?) -> Void = { _, _ in },
-        onCloned: (@MainActor (String) -> Void)? = nil
+        onEdit: ((PlaintextCipher, String?) -> Void)? = nil,
+        onCloned: (@MainActor (String) -> Void)? = nil,
+        autoOpenEdit: Bool = false,
+        onAutoOpenEditConsumed: (@MainActor () -> Void)? = nil,
+        autoOpenInfo: Bool = false,
+        onAutoOpenInfoConsumed: (@MainActor () -> Void)? = nil
     ) {
         self.store = store
         self.cipherID = cipherID
@@ -86,6 +96,10 @@ public struct ItemDetailScreen: View {
         self.macToolbarSearch = macToolbarSearch
         self.onEdit = onEdit
         self.onCloned = onCloned
+        self.autoOpenEdit = autoOpenEdit
+        self.onAutoOpenEditConsumed = onAutoOpenEditConsumed
+        self.autoOpenInfo = autoOpenInfo
+        self.onAutoOpenInfoConsumed = onAutoOpenInfoConsumed
     }
     #else
     public init(
@@ -94,8 +108,12 @@ public struct ItemDetailScreen: View {
         infoCommandTrigger: Int = 0,
         editCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
-        onEdit: @escaping (PlaintextCipher, String?) -> Void = { _, _ in },
-        onCloned: (@MainActor (String) -> Void)? = nil
+        onEdit: ((PlaintextCipher, String?) -> Void)? = nil,
+        onCloned: (@MainActor (String) -> Void)? = nil,
+        autoOpenEdit: Bool = false,
+        onAutoOpenEditConsumed: (@MainActor () -> Void)? = nil,
+        autoOpenInfo: Bool = false,
+        onAutoOpenInfoConsumed: (@MainActor () -> Void)? = nil
     ) {
         self.store = store
         self.cipherID = cipherID
@@ -104,6 +122,10 @@ public struct ItemDetailScreen: View {
         self.dismissOnDelete = dismissOnDelete
         self.onEdit = onEdit
         self.onCloned = onCloned
+        self.autoOpenEdit = autoOpenEdit
+        self.onAutoOpenEditConsumed = onAutoOpenEditConsumed
+        self.autoOpenInfo = autoOpenInfo
+        self.onAutoOpenInfoConsumed = onAutoOpenInfoConsumed
     }
     #endif
 
@@ -153,13 +175,17 @@ public struct ItemDetailScreen: View {
         .task(id: "\(cipherID):\(store.vaultRevision)") {
             let switchedItem = (cipher?.id != cipherID)
             if switchedItem {
-                inlineEditor = nil
+                cancelPendingTasks()
+                dismissInlineEditor()
+                cipher = nil
+                currentTOTP = nil
                 clearTransientState()
                 verifiedRepromptPassword = nil
             } else if inlineEditor != nil {
                 // Preserve unsaved inline edits across periodic background syncs unless the item was deleted.
                 if store.item(for: cipherID) == nil {
-                    inlineEditor = nil
+                    cancelPendingTasks()
+                    dismissInlineEditor()
                     clearTransientState()
                 } else {
                     return
@@ -168,12 +194,8 @@ public struct ItemDetailScreen: View {
                 clearTransientState()
             }
             await load(repromptPassword: verifiedRepromptPassword)
-            if pendingEditAfterLoad, cipher?.id == cipherID {
-                pendingEditAfterLoad = false
-                if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
-                    beginEditingFlow()
-                }
-            }
+            guard !Task.isCancelled else { return }
+            consumePendingTriggersIfReady()
         }
         .task(id: totpRefreshLoopKey) {
             guard totpRefreshLoopKey != nil else { return }
@@ -190,6 +212,19 @@ public struct ItemDetailScreen: View {
                 }
             }
         }
+        .onAppear {
+            consumePendingTriggersIfReady()
+        }
+        .onChange(of: autoOpenEdit) { _, requested in
+            if requested {
+                consumePendingTriggersIfReady()
+            }
+        }
+        .onChange(of: autoOpenInfo) { _, requested in
+            if requested {
+                consumePendingTriggersIfReady()
+            }
+        }
         .onChange(of: infoCommandTrigger) { _, _ in showItemInfoPopover.toggle() }
         .onChange(of: editCommandTrigger) { _, _ in
             if cipher?.id == cipherID {
@@ -201,27 +236,43 @@ public struct ItemDetailScreen: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                foregroundReloadTask?.cancel()
-                foregroundReloadTask = nil
+            switch phase {
+            case .inactive:
+                pinnedRevealedFields.removeAll()
+            case .background:
+                cancelPendingTasks()
                 clearSecretsOnBackground()
-            } else if cipher == nil && !isLoading {
-                foregroundReloadTask?.cancel()
-                foregroundReloadTask = Task { await load() }
+                clearTransientState()
+            case .active:
+                if cipher == nil && !isLoading {
+                    foregroundReloadTask?.cancel()
+                    foregroundReloadTask = Task { await load(repromptPassword: verifiedRepromptPassword) }
+                } else if let c = cipher, c.id == cipherID {
+                    currentTOTP = makeLocalTOTPSnapshot(for: c, at: Date())
+                }
+            @unknown default:
+                pinnedRevealedFields.removeAll()
             }
         }
         .onChange(of: store.vaultRevision) { _, _ in
             if dismissOnDelete && store.item(for: cipherID) == nil { dismiss() }
         }
         .onDisappear {
-            foregroundReloadTask?.cancel()
-            foregroundReloadTask = nil
-            inlineEditor = nil
+            cancelPendingTasks()
+            dismissInlineEditor()
+            verifiedRepromptPassword = nil
+            cipher = nil
+            currentTOTP = nil
+            pinnedRevealedFields.removeAll()
             clearTransientState()
-            cleanupExportStaging()
         }
         .fileImporter(isPresented: $isImportingAttachment, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result { uploadAttachment(fileURL: url) }
+            switch result {
+            case .success(let url):
+                uploadAttachment(fileURL: url)
+            case .failure(let error):
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
+            }
         }
         .fileExporter(
             isPresented: $isExportingAttachment,
@@ -230,8 +281,11 @@ public struct ItemDetailScreen: View {
             defaultFilename: exportFilename
         ) { result in
             cleanupExportStaging()
-            if case .success = result {
+            switch result {
+            case .success:
                 store.toastCoordinator.show(message: String(localized: "Attachment saved", bundle: .module))
+            case .failure(let error):
+                store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
         .alert(
@@ -266,7 +320,7 @@ public struct ItemDetailScreen: View {
         if shouldShowInitialSpinner { isLoading = true }
         if errorMessage != nil { errorMessage = nil }
         if !pinnedRevealedFields.isEmpty { pinnedRevealedFields.removeAll() }
-        defer { if shouldShowInitialSpinner { isLoading = false } }
+        defer { if shouldShowInitialSpinner && !Task.isCancelled { isLoading = false } }
         do {
             let loaded = try await store.engine.cipherDetail(id: cipherID, repromptPassword: repromptPassword)
             guard !Task.isCancelled else { return }
@@ -285,6 +339,28 @@ public struct ItemDetailScreen: View {
             cipher = nil
             currentTOTP = nil
             errorMessage = VaultCoreError.map(error).localizedDescription
+        }
+    }
+
+    private func consumePendingTriggersIfReady() {
+        if pendingEditAfterLoad || autoOpenEdit {
+            if cipher?.id == cipherID {
+                pendingEditAfterLoad = false
+                if autoOpenEdit { onAutoOpenEditConsumed?() }
+                if inlineEditor == nil, cipher?.deletedDate == nil, cipher?.archivedDate == nil {
+                    beginEditingFlow()
+                }
+            } else if requiresReprompt && !isLoading {
+                pendingEditAfterLoad = false
+                if autoOpenEdit { onAutoOpenEditConsumed?() }
+                if inlineEditor == nil {
+                    beginEditingFlow()
+                }
+            }
+        }
+        if autoOpenInfo, cipher?.id == cipherID {
+            onAutoOpenInfoConsumed?()
+            showItemInfoPopover = true
         }
     }
 
@@ -317,10 +393,26 @@ public struct ItemDetailScreen: View {
         )
     }
 
+    private func dismissInlineEditor() {
+        inlineEditor?.clear()
+        inlineEditor = nil
+    }
+
+    private func cancelPendingTasks() {
+        foregroundReloadTask?.cancel()
+        foregroundReloadTask = nil
+        saveTask?.cancel()
+        saveTask = nil
+        passkeyTask?.cancel()
+        passkeyTask = nil
+        attachmentTask?.cancel()
+        attachmentTask = nil
+    }
+
     private func clearSecretsOnBackground() {
         pinnedRevealedFields.removeAll()
         verifiedRepromptPassword = nil
-        inlineEditor = nil
+        dismissInlineEditor()
         cipher = nil
         currentTOTP = nil
     }
@@ -328,6 +420,12 @@ public struct ItemDetailScreen: View {
     private func clearTransientState() {
         showPasswordHistory = false
         showItemInfoPopover = false
+        pendingEditAfterLoad = false
+        totpCopied = false
+        attachmentPendingDeletion = nil
+        passkeyPendingDeletion = nil
+        isExportingAttachment = false
+        cleanupExportStaging()
     }
 
     private func cleanupExportStaging() {
@@ -596,8 +694,7 @@ public struct ItemDetailScreen: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(VaultTokens.Colors.cardBackground, in: shape)
-        .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+        .detailCardSurface(shape)
     }
     #endif
 
@@ -722,7 +819,9 @@ public struct ItemDetailScreen: View {
                             TextField("", text: $editor.totp)
                                 .textFieldStyle(.plain)
                                 .font(.system(.body, design: .monospaced))
+                                .disablePasswordAutoFill()
                                 .autocorrectionDisabled()
+                                .privacySensitive()
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
                                 #endif
@@ -734,7 +833,12 @@ public struct ItemDetailScreen: View {
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Card Number", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.cardNumber).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                            TextField("", text: $editor.cardNumber)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
+                                .privacySensitive()
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Expiration", bundle: .module), labelWidth: labelWidth) {
@@ -775,6 +879,7 @@ public struct ItemDetailScreen: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(.body, design: .monospaced))
                                 .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
                                 .privacySensitive()
                         }
 
@@ -796,41 +901,63 @@ public struct ItemDetailScreen: View {
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Passport Number", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.identityPassportNumber).textFieldStyle(.plain)
+                            TextField("", text: $editor.identityPassportNumber)
+                                .textFieldStyle(.plain)
+                                .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
+                                .privacySensitive()
                         }
 
                     case .sshKey:
                         inlineFieldRow(label: Text("Public Key", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.sshPublicKey).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
+                            TextField("", text: $editor.sshPublicKey)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
                         }
                         Divider().padding(.leading, 16)
                         inlineFieldRow(label: Text("Fingerprint", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.sshKeyFingerprint).textFieldStyle(.plain).font(.system(.body, design: .monospaced))
-                        }
-                        Divider().padding(.leading, 16)
-                        inlineFieldRow(label: Text("Private Key", bundle: .module), labelWidth: labelWidth) {
-                            TextField("", text: $editor.sshPrivateKey)
+                            TextField("", text: $editor.sshKeyFingerprint)
                                 .textFieldStyle(.plain)
                                 .font(.system(.body, design: .monospaced))
+                                .autocorrectionDisabled()
+                        }
+                        Divider().padding(.leading, 16)
+                        #if os(macOS)
+                        HStack(alignment: .top, spacing: 12) {
+                            Text("Private Key", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                                .frame(width: labelWidth, alignment: .leading)
+                                .padding(.top, 4)
+                            TextEditor(text: $editor.sshPrivateKey)
+                                .scrollContentBackground(.hidden)
+                                .font(.system(size: 13, design: .monospaced))
                                 .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
+                                .privacySensitive()
+                                .frame(minHeight: 72)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        #else
+                        inlineFieldRow(label: Text("Private Key", bundle: .module), labelWidth: labelWidth) {
+                            TextField("", text: $editor.sshPrivateKey, axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .font(.system(.body, design: .monospaced))
+                                .lineLimit(3...8)
+                                .textInputAutocapitalization(.never)
+                                .disablePasswordAutoFill()
+                                .autocorrectionDisabled()
                                 .privacySensitive()
                         }
+                        #endif
 
                     case .secureNote:
                         EmptyView()
                     }
                 }
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay {
-                    if contrast == .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                    }
-                    #if os(macOS)
-                    if contrast != .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
-                    }
-                    #endif
-                }
+                .detailCardSurface(cardShape)
 
                 // Secondary group: Website (for Login) & Folder
                 VStack(spacing: 0) {
@@ -898,17 +1025,7 @@ public struct ItemDetailScreen: View {
                         .menuIndicator(.hidden)
                     }
                 }
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay {
-                    if contrast == .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                    }
-                    #if os(macOS)
-                    if contrast != .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
-                    }
-                    #endif
-                }
+                .detailCardSurface(cardShape)
 
                 // Notes / Content group
                 Group {
@@ -922,6 +1039,7 @@ public struct ItemDetailScreen: View {
                                 .textFieldStyle(.plain)
                                 .font(.body)
                                 .lineLimit(3...12)
+                                .privacySensitive()
                         }
                     } else {
                         HStack(alignment: .top, spacing: 12) {
@@ -933,6 +1051,7 @@ public struct ItemDetailScreen: View {
                                 .textFieldStyle(.plain)
                                 .font(.body)
                                 .lineLimit(3...10)
+                                .privacySensitive()
                         }
                     }
                     #else
@@ -947,27 +1066,18 @@ public struct ItemDetailScreen: View {
                             .scrollContentBackground(.hidden)
                             .frame(minHeight: 72)
                             .font(VaultTokens.Typography.macBody)
+                            .privacySensitive()
                     }
                     #endif
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay {
-                    if contrast == .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                    }
-                    #if os(macOS)
-                    if contrast != .increased {
-                        cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
-                    }
-                    #endif
-                }
+                .detailCardSurface(cardShape)
 
                 #if !os(macOS)
                 if let item = store.item(for: cipherID), cipher.deletedDate == nil {
                     Button(role: .destructive) {
-                        inlineEditor = nil
+                        dismissInlineEditor()
                         store.softDelete(item: item) {
                             if dismissOnDelete { dismiss() }
                         }
@@ -1080,6 +1190,7 @@ public struct ItemDetailScreen: View {
                 Text(notes)
                     .font(VaultTokens.Typography.macBody)
                     .textSelection(.enabled)
+                    .privacySensitive()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 16)
@@ -1092,23 +1203,14 @@ public struct ItemDetailScreen: View {
                 Text(notes)
                     .font(.body)
                     .textSelection(.enabled)
+                    .privacySensitive()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             #endif
         }
-        .background(VaultTokens.Colors.cardBackground, in: shape)
-        .overlay {
-            if contrast == .increased {
-                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-            }
-            #if os(macOS)
-            if contrast != .increased {
-                shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
-            }
-            #endif
-        }
+        .detailCardSurface(shape)
     }
 
     private func customFieldsCard(fields: [PlaintextField], actions: DetailRowActions) -> some View {
@@ -1193,11 +1295,12 @@ public struct ItemDetailScreen: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                        inlineEditor = nil
+                        dismissInlineEditor()
                     }
                 } label: {
                     Text("Cancel", bundle: .module)
                 }
+                .disabled(editor.isSaving)
                 .keyboardShortcut(.cancelAction)
 
                 Button {
@@ -1221,11 +1324,12 @@ public struct ItemDetailScreen: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
                         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                            inlineEditor = nil
+                            dismissInlineEditor()
                         }
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
+                    .disabled(editor.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -1242,11 +1346,12 @@ public struct ItemDetailScreen: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                            inlineEditor = nil
+                            dismissInlineEditor()
                         }
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
+                    .disabled(editor.isSaving)
                 }
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1496,14 +1601,21 @@ public struct ItemDetailScreen: View {
     }
 
     private func saveInlineEdit(_ editor: ItemEditViewModel) {
-        Task {
+        let capturedCipherID = cipherID
+        saveTask?.cancel()
+        saveTask = Task {
+            defer { saveTask = nil }
             do {
                 let saved = try await editor.save()
+                guard !Task.isCancelled, cipherID == capturedCipherID, scenePhase == .active else {
+                    editor.clear()
+                    return
+                }
                 cipher = saved
                 requiresReprompt = saved.reprompt != 0
                 currentTOTP = makeLocalTOTPSnapshot(for: saved, at: Date())
                 withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                    inlineEditor = nil
+                    dismissInlineEditor()
                 }
                 store.toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
             } catch {
@@ -1514,12 +1626,25 @@ public struct ItemDetailScreen: View {
 
     private func deletePasskey(_ pk: PlaintextPasskey) {
         guard !isDeletingPasskey, let cid = pk.credentialID, !cid.isEmpty else { return }
+        let capturedCipherID = cipherID
+        let repromptPassword = verifiedRepromptPassword
         isDeletingPasskey = true
-        Task {
-            defer { isDeletingPasskey = false }
+        passkeyTask?.cancel()
+        passkeyTask = Task {
+            defer {
+                isDeletingPasskey = false
+                passkeyTask = nil
+            }
             do {
-                cipher = try await store.deletePasskey(cipherID: cipherID, credentialID: cid, repromptPassword: verifiedRepromptPassword)
+                let updated = try await store.deletePasskey(
+                    cipherID: capturedCipherID,
+                    credentialID: cid,
+                    repromptPassword: repromptPassword
+                )
+                guard !Task.isCancelled, cipherID == capturedCipherID, scenePhase == .active else { return }
+                cipher = updated
             } catch {
+                guard !Task.isCancelled else { return }
                 store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
@@ -1527,12 +1652,25 @@ public struct ItemDetailScreen: View {
 
     private func uploadAttachment(fileURL: URL) {
         guard !isUploadingAttachment else { return }
+        let capturedCipherID = cipherID
+        let repromptPassword = verifiedRepromptPassword
         isUploadingAttachment = true
-        Task {
-            defer { isUploadingAttachment = false }
+        attachmentTask?.cancel()
+        attachmentTask = Task {
+            defer {
+                isUploadingAttachment = false
+                attachmentTask = nil
+            }
             do {
-                cipher = try await store.uploadAttachment(cipherID: cipherID, fileURL: fileURL, repromptPassword: verifiedRepromptPassword)
+                let updated = try await store.uploadAttachment(
+                    cipherID: capturedCipherID,
+                    fileURL: fileURL,
+                    repromptPassword: repromptPassword
+                )
+                guard !Task.isCancelled, cipherID == capturedCipherID, scenePhase == .active else { return }
+                cipher = updated
             } catch {
+                guard !Task.isCancelled else { return }
                 store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
@@ -1540,21 +1678,33 @@ public struct ItemDetailScreen: View {
 
     private func downloadAttachment(_ att: PlaintextAttachment) {
         guard activeAttachmentID == nil else { return }
+        let capturedCipherID = cipherID
+        let repromptPassword = verifiedRepromptPassword
         activeAttachmentID = att.id
-        Task {
-            defer { activeAttachmentID = nil }
+        attachmentTask?.cancel()
+        attachmentTask = Task {
+            defer {
+                activeAttachmentID = nil
+                attachmentTask = nil
+            }
             do {
                 cleanupExportStaging()
                 let staged = try await store.downloadAttachmentToTempFile(
-                    cipherID: cipherID,
+                    cipherID: capturedCipherID,
                     attachmentID: att.id,
-                    repromptPassword: verifiedRepromptPassword
+                    repromptPassword: repromptPassword
                 )
-                exportStagingDir = staged.fileURL.deletingLastPathComponent()
+                let stagedDir = staged.fileURL.deletingLastPathComponent()
+                guard !Task.isCancelled, cipherID == capturedCipherID, scenePhase == .active else {
+                    try? FileManager.default.removeItem(at: stagedDir)
+                    return
+                }
+                exportStagingDir = stagedDir
                 exportFilename = staged.fileName
                 exportDocument = ExportedFileDocument(fileURL: staged.fileURL)
                 isExportingAttachment = true
             } catch {
+                guard !Task.isCancelled else { return }
                 store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
@@ -1562,14 +1712,53 @@ public struct ItemDetailScreen: View {
 
     private func deleteAttachment(_ att: PlaintextAttachment) {
         guard activeAttachmentID == nil else { return }
+        let capturedCipherID = cipherID
+        let repromptPassword = verifiedRepromptPassword
         activeAttachmentID = att.id
-        Task {
-            defer { activeAttachmentID = nil }
+        attachmentTask?.cancel()
+        attachmentTask = Task {
+            defer {
+                activeAttachmentID = nil
+                attachmentTask = nil
+            }
             do {
-                cipher = try await store.deleteAttachment(cipherID: cipherID, attachmentID: att.id, repromptPassword: verifiedRepromptPassword)
+                let updated = try await store.deleteAttachment(
+                    cipherID: capturedCipherID,
+                    attachmentID: att.id,
+                    repromptPassword: repromptPassword
+                )
+                guard !Task.isCancelled, cipherID == capturedCipherID, scenePhase == .active else { return }
+                cipher = updated
             } catch {
+                guard !Task.isCancelled else { return }
                 store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
+    }
+}
+
+private struct DetailCardSurfaceModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let shape: S
+
+    func body(content: Content) -> some View {
+        content
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                }
+                #if os(macOS)
+                if contrast != .increased {
+                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5)
+                }
+                #endif
+            }
+    }
+}
+
+private extension View {
+    func detailCardSurface<S: InsettableShape>(_ shape: S) -> some View {
+        modifier(DetailCardSurfaceModifier(shape: shape))
     }
 }

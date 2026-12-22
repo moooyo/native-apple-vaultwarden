@@ -21,6 +21,10 @@ public struct SettingsScreen: View {
     @State private var showSignOutAlert = false
     @State private var isPresentingHomelabSheet = false
     @State private var selectedPadCategory: PadSettingsCategory = .account
+    @State private var isUpdatingBiometrics = false
+    #if os(macOS)
+    @State private var isUpdatingSSHAgent = false
+    #endif
 
     public enum PadSettingsCategory: String, CaseIterable, Identifiable {
         case account, security, autofill, appearance, folders, importExport, about
@@ -79,21 +83,17 @@ public struct SettingsScreen: View {
         return "\(short) (\(build))"
     }
 
-    private var signOutConsequenceMessage: String {
-        #if os(macOS)
-        String(localized: "The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .module)
-        #else
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            return String(localized: "The cached vault on this iPad will be removed. Any unsynced changes will be lost.", bundle: .module)
-        }
-        return String(localized: "The cached vault on this iPhone will be removed. Any unsynced changes will be lost.", bundle: .module)
-        #endif
-    }
-
     private var biometricToggleBinding: Binding<Bool> {
         Binding(
             get: { store.activeAccount?.biometricUnlockEnabled ?? false },
-            set: { newValue in Task { await store.setBiometricUnlock(newValue) } }
+            set: { newValue in
+                guard !isUpdatingBiometrics, store.isUnlocked else { return }
+                isUpdatingBiometrics = true
+                Task {
+                    defer { isUpdatingBiometrics = false }
+                    await store.setBiometricUnlock(newValue)
+                }
+            }
         )
     }
 
@@ -117,10 +117,15 @@ public struct SettingsScreen: View {
                 Text("Sign Out", bundle: .module)
             }
         } message: {
-            Text(signOutConsequenceMessage)
+            Text(vaultSignOutConsequenceMessage())
         }
         .sheet(isPresented: $isPresentingHomelabSheet) {
             HomelabNetworkSheet(store: store, onDismiss: { isPresentingHomelabSheet = false })
+        }
+        .onChange(of: store.isUnlocked) { _, unlocked in
+            if !unlocked {
+                isPresentingHomelabSheet = false
+            }
         }
     }
 
@@ -177,6 +182,7 @@ public struct SettingsScreen: View {
                 Toggle(isOn: biometricToggleBinding) {
                     settingsIconRow(title: biometryToggleTitle, icon: VaultBiometryDisplay().symbolName, color: .green)
                 }
+                .disabled(isUpdatingBiometrics)
 
                 Picker(selection: Binding(
                     get: { store.policy.autoLockPolicy },
@@ -467,6 +473,7 @@ public struct SettingsScreen: View {
                 Toggle(isOn: biometricToggleBinding) {
                     settingsIconRow(title: biometryToggleTitle, icon: VaultBiometryDisplay().symbolName, color: .green)
                 }
+                .disabled(isUpdatingBiometrics)
                 .padding(.horizontal, 16)
                 .frame(minHeight: 52)
 
@@ -730,200 +737,273 @@ public struct SettingsScreen: View {
 
     #if os(macOS)
     private var macSettingsTabView: some View {
-        TabView {
-            // 1. General
-            Form {
-                Toggle(isOn: Binding(
-                    get: { store.policy.showInMenuBar },
-                    set: { val in Task { await store.updatePolicy { $0.showInMenuBar = val } } }
-                )) {
-                    Text("Show OpenVault in Menu Bar", bundle: .module)
-                }
-
-                Picker(selection: Binding(
-                    get: { store.policy.clipboardClearSeconds },
-                    set: { val in Task { await store.updatePolicy { $0.clipboardClearSeconds = val } } }
-                )) {
-                    Text("After 30 seconds", bundle: .module).tag(30)
-                    Text("After 1 minute", bundle: .module).tag(60)
-                    Text("After 2 minutes", bundle: .module).tag(120)
-                    Text("After 5 minutes", bundle: .module).tag(300)
-                    Text("Never", bundle: .module).tag(0)
-                } label: {
-                    Text("Clear Clipboard", bundle: .module)
-                }
+        let unlocked = store.isUnlocked
+        return VStack(spacing: 0) {
+            if !unlocked {
+                StatusNoticeBannerView(message: String(localized: "Unlock OpenVault to change settings.", bundle: .module))
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
             }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("General", bundle: .module) } icon: { Image(systemName: "gearshape") } }
 
-            // 2. Account
-            Form {
-                if let account = store.activeAccount {
-                    Section {
-                        HStack(spacing: 12) {
-                            AccountInitialsAvatar(email: account.email, name: account.name, size: 44)
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let name = account.name, !name.isEmpty {
-                                    Text(name).font(.headline)
-                                }
-                                Text(account.email).font(.subheadline).foregroundStyle(.secondary)
-                            }
-                        }
-                        LabeledContent {
-                            Text(hostDisplay(from: account.serverURL)).foregroundStyle(.secondary)
-                        } label: {
-                            Text("Server", bundle: .module)
-                        }
-                        LabeledContent {
-                            Text(account.kdfConfig.displayName).foregroundStyle(.secondary)
-                        } label: {
-                            Text("Key Derivation", bundle: .module)
-                        }
-                        HStack {
-                            Button { isPresentingHomelabSheet = true } label: {
-                                Text("Homelab Networking…", bundle: .module)
-                            }
-                            Spacer()
-                            Button(role: .destructive) { showSignOutAlert = true } label: {
-                                Text("Sign Out…", bundle: .module)
-                            }
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") } }
-
-            // 3. Security
-            Form {
-                Toggle(isOn: biometricToggleBinding) {
-                    Text("Unlock with Touch ID", bundle: .module)
-                }
-                Picker(selection: Binding(
-                    get: { store.policy.autoLockPolicy },
-                    set: { val in Task { await store.updatePolicy { $0.autoLockPolicy = val } } }
-                )) {
-                    ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
-                } label: {
-                    Text("Auto-Lock", bundle: .module)
-                }
-                Toggle(isOn: Binding(
-                    get: { store.policy.lockOnSleep && store.policy.lockOnScreenLock },
-                    set: { val in
-                        Task {
-                            await store.updatePolicy {
-                                $0.lockOnSleep = val
-                                $0.lockOnScreenLock = val
-                            }
-                        }
-                    }
-                )) {
-                    Text("Lock immediately when Mac sleeps or locks screen", bundle: .module)
-                }
-            }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") } }
-
-            // 4. Sync
-            Form {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    syncStatusText
-                    Spacer()
-                    Button {
-                        Task { _ = await store.sync(forceFullSync: true) }
-                    } label: {
-                        Text(store.isSyncing ? "Syncing…" : "Sync Now", bundle: .module)
-                    }
-                    .disabled(store.isSyncing)
-                }
-                if let err = store.syncStatus.lastError {
-                    ErrorBannerView(message: err, isInline: true)
-                }
-            }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("Sync", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") } }
-
-            // 5. SSH
-            Form {
-                Section {
+            TabView {
+                // 1. General
+                Form {
                     Toggle(isOn: Binding(
-                        get: { store.policy.sshAgentEnabled },
-                        set: { val in Task { await store.setSSHAgentEnabled(val) } }
+                        get: { store.policy.showInMenuBar },
+                        set: { val in
+                            guard store.isUnlocked else { return }
+                            Task { await store.updatePolicy { $0.showInMenuBar = val } }
+                        }
                     )) {
-                        Text("Enable SSH Agent", bundle: .module)
+                        Text("Show OpenVault in Menu Bar", bundle: .module)
                     }
-
-                    Toggle(isOn: Binding(
-                        get: { store.policy.sshAgentBitwardenCompatEnabled },
-                        set: { val in Task { await store.setSSHAgentBitwardenCompatEnabled(val) } }
-                    )) {
-                        Text("Also Listen on Bitwarden Path", bundle: .module)
-                    }
-                    .disabled(!store.policy.sshAgentEnabled)
 
                     Picker(selection: Binding(
-                        get: { store.policy.sshApprovalPolicy },
-                        set: { val in Task { await store.setSSHApprovalPolicy(val) } }
+                        get: { store.policy.clipboardClearSeconds },
+                        set: { val in
+                            guard store.isUnlocked else { return }
+                            Task { await store.updatePolicy { $0.clipboardClearSeconds = val } }
+                        }
                     )) {
-                        ForEach(SSHApprovalPolicyPreference.allCases, id: \.self) { option in
-                            option.labelText.tag(option)
-                        }
+                        Text("After 30 seconds", bundle: .module).tag(30)
+                        Text("After 1 minute", bundle: .module).tag(60)
+                        Text("After 2 minutes", bundle: .module).tag(120)
+                        Text("After 5 minutes", bundle: .module).tag(300)
+                        Text("Never", bundle: .module).tag(0)
                     } label: {
-                        Text("Default Approval Duration", bundle: .module)
+                        Text("Clear Clipboard", bundle: .module)
                     }
-                    .disabled(!store.policy.sshAgentEnabled)
-                } footer: {
-                    let count = store.sshAgentStatus.identityCount
-                    VStack(alignment: .leading, spacing: 4) {
-                        if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatRunning {
-                            Text("Loaded \(count) SSH keys. Listening on `~/.openvault/agent.sock` and `~/.bitwarden-ssh-agent.sock`.", bundle: .module)
-                        } else {
-                            Text("Loaded \(count) SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.", bundle: .module)
-                        }
-                        if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatConflict {
-                            Text("Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict.", bundle: .module)
-                                .foregroundStyle(.orange)
+                }
+                .disabled(!unlocked)
+                .formStyle(.grouped)
+                .tabItem { Label { Text("General", bundle: .module) } icon: { Image(systemName: "gearshape") } }
+
+                // 2. Account
+                Form {
+                    if let account = store.activeAccount {
+                        Section {
+                            HStack(spacing: 12) {
+                                AccountInitialsAvatar(email: account.email, name: account.name, size: 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if let name = account.name, !name.isEmpty {
+                                        Text(name).font(.headline)
+                                    }
+                                    Text(account.email).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                            LabeledContent {
+                                Text(hostDisplay(from: account.serverURL)).foregroundStyle(.secondary)
+                            } label: {
+                                Text("Server", bundle: .module)
+                            }
+                            LabeledContent {
+                                Text(account.kdfConfig.displayName).foregroundStyle(.secondary)
+                            } label: {
+                                Text("Key Derivation", bundle: .module)
+                            }
+                            HStack {
+                                Button {
+                                    guard store.isUnlocked else { return }
+                                    isPresentingHomelabSheet = true
+                                } label: {
+                                    Text("Homelab Networking…", bundle: .module)
+                                }
+                                .disabled(!unlocked)
+                                Spacer()
+                                Button(role: .destructive) { showSignOutAlert = true } label: {
+                                    Text("Sign Out…", bundle: .module)
+                                }
+                            }
                         }
                     }
                 }
-            }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("SSH", bundle: .module) } icon: { Image(systemName: "terminal") } }
+                .formStyle(.grouped)
+                .tabItem { Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") } }
 
-            // 6. AutoFill
-            Form {
-                Section {
-                    HStack {
-                        Text("Password & Passkey AutoFill", bundle: .module)
+                // 3. Security
+                Form {
+                    Toggle(isOn: biometricToggleBinding) {
+                        Text("Unlock with Touch ID", bundle: .module)
+                    }
+                    .disabled(!unlocked || isUpdatingBiometrics)
+
+                    Picker(selection: Binding(
+                        get: { store.policy.autoLockPolicy },
+                        set: { val in
+                            guard store.isUnlocked else { return }
+                            Task { await store.updatePolicy { $0.autoLockPolicy = val } }
+                        }
+                    )) {
+                        ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
+                    } label: {
+                        Text("Auto-Lock", bundle: .module)
+                    }
+                    .disabled(!unlocked)
+
+                    Toggle(isOn: Binding(
+                        get: { store.policy.lockOnSleep && store.policy.lockOnScreenLock },
+                        set: { val in
+                            guard store.isUnlocked else { return }
+                            Task {
+                                await store.updatePolicy {
+                                    $0.lockOnSleep = val
+                                    $0.lockOnScreenLock = val
+                                }
+                            }
+                        }
+                    )) {
+                        Text("Lock immediately when Mac sleeps or locks screen", bundle: .module)
+                    }
+                    .disabled(!unlocked)
+
+                    Toggle(isOn: Binding(
+                        get: { store.policy.globalLockHotKeyEnabled },
+                        set: { val in
+                            guard store.isUnlocked else { return }
+                            Task { await store.updatePolicy { $0.globalLockHotKeyEnabled = val } }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Global Lock Shortcut (⇧⌘L)", bundle: .module)
+                            Text("Lock OpenVault from any app using Shift-Command-L.", bundle: .module)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!unlocked)
+                }
+                .formStyle(.grouped)
+                .tabItem { Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") } }
+
+                // 4. Sync
+                Form {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(store.syncStatus.lastError == nil ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        syncStatusText
                         Spacer()
-                        Text("Managed by System Settings", bundle: .module)
-                            .foregroundStyle(.secondary)
                         Button {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension") {
-                                openURL(url)
+                            guard store.isUnlocked else { return }
+                            Task { _ = await store.sync(forceFullSync: true) }
+                        } label: {
+                            Text(store.isSyncing ? "Syncing…" : "Sync Now", bundle: .module)
+                        }
+                        .disabled(!unlocked || store.isSyncing)
+                    }
+                    if let err = store.syncStatus.lastError {
+                        ErrorBannerView(message: err, isInline: true)
+                    }
+                }
+                .formStyle(.grouped)
+                .tabItem { Label { Text("Sync", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") } }
+
+                // 5. SSH
+                Form {
+                    Section {
+                        Toggle(isOn: Binding(
+                            get: { store.policy.sshAgentEnabled },
+                            set: { val in
+                                guard store.isUnlocked, !isUpdatingSSHAgent else { return }
+                                isUpdatingSSHAgent = true
+                                Task {
+                                    defer { isUpdatingSSHAgent = false }
+                                    await store.setSSHAgentEnabled(val)
+                                }
+                            }
+                        )) {
+                            Text("Enable SSH Agent", bundle: .module)
+                        }
+                        .disabled(!unlocked || isUpdatingSSHAgent)
+
+                        Toggle(isOn: Binding(
+                            get: { store.policy.sshAgentBitwardenCompatEnabled },
+                            set: { val in
+                                guard store.isUnlocked, !isUpdatingSSHAgent else { return }
+                                isUpdatingSSHAgent = true
+                                Task {
+                                    defer { isUpdatingSSHAgent = false }
+                                    await store.setSSHAgentBitwardenCompatEnabled(val)
+                                }
+                            }
+                        )) {
+                            Text("Also Listen on Bitwarden Path", bundle: .module)
+                        }
+                        .disabled(!unlocked || !store.policy.sshAgentEnabled || isUpdatingSSHAgent)
+
+                        Picker(selection: Binding(
+                            get: { store.policy.sshApprovalPolicy },
+                            set: { val in
+                                guard store.isUnlocked, !isUpdatingSSHAgent else { return }
+                                isUpdatingSSHAgent = true
+                                Task {
+                                    defer { isUpdatingSSHAgent = false }
+                                    await store.setSSHApprovalPolicy(val)
+                                }
+                            }
+                        )) {
+                            ForEach(SSHApprovalPolicyPreference.allCases, id: \.self) { option in
+                                option.labelText.tag(option)
                             }
                         } label: {
-                            Text("Open System Settings…", bundle: .module)
+                            Text("Default Approval Duration", bundle: .module)
+                        }
+                        .disabled(!unlocked || !store.policy.sshAgentEnabled || isUpdatingSSHAgent)
+                    } footer: {
+                        let count = store.sshAgentStatus.identityCount
+                        VStack(alignment: .leading, spacing: 4) {
+                            if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatRunning {
+                                Text("Loaded \(count) SSH keys. Listening on `~/.openvault/agent.sock` and `~/.bitwarden-ssh-agent.sock`.", bundle: .module)
+                            } else {
+                                Text("Loaded \(count) SSH keys. Run `export SSH_AUTH_SOCK=~/.openvault/agent.sock` in Terminal to use them.", bundle: .module)
+                            }
+                            if store.policy.sshAgentEnabled && store.sshAgentStatus.bitwardenCompatConflict {
+                                Text("Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict.", bundle: .module)
+                                    .foregroundStyle(.orange)
+                            }
                         }
                     }
-                    Toggle(isOn: Binding(
-                        get: { store.policy.autoCopyTOTPOnFill },
-                        set: { val in Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = val } } }
-                    )) {
-                        Text("Copy Verification Code After AutoFill", bundle: .module)
-                    }
-                } footer: {
-                    Text("Select OpenVault in System Settings › General › AutoFill & Passwords.", bundle: .module)
                 }
+                .formStyle(.grouped)
+                .tabItem { Label { Text("SSH", bundle: .module) } icon: { Image(systemName: "terminal") } }
+
+                // 6. AutoFill
+                Form {
+                    Section {
+                        HStack {
+                            Text("Password & Passkey AutoFill", bundle: .module)
+                            Spacer()
+                            Text("Managed by System Settings", bundle: .module)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension") {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Text("Open System Settings…", bundle: .module)
+                            }
+                        }
+                        Toggle(isOn: Binding(
+                            get: { store.policy.autoCopyTOTPOnFill },
+                            set: { val in
+                                guard store.isUnlocked else { return }
+                                Task { await store.updatePolicy { $0.autoCopyTOTPOnFill = val } }
+                            }
+                        )) {
+                            Text("Copy Verification Code After AutoFill", bundle: .module)
+                        }
+                        .disabled(!unlocked)
+                    } footer: {
+                        Text("Select OpenVault in System Settings › General › AutoFill & Passwords.", bundle: .module)
+                    }
+                }
+                .formStyle(.grouped)
+                .tabItem { Label { Text("AutoFill", bundle: .module) } icon: { Image(systemName: "key") } }
             }
-            .formStyle(.grouped)
-            .tabItem { Label { Text("AutoFill", bundle: .module) } icon: { Image(systemName: "key") } }
+            .frame(width: 680)
+            .padding(.vertical, 4)
         }
-        .frame(width: 680)
-        .padding(.vertical, 4)
     }
     #endif
 

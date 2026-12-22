@@ -56,7 +56,9 @@ struct DomainNormalizerTests {
 
         // RP ID normalization
         #expect(DomainNormalizer.normalizeRPID("  Accounts.Example.COM. ") == "accounts.example.com")
-        #expect(DomainNormalizer.normalizeRPID("https://Passkeys.Example.com/login") == "passkeys.example.com")
+        #expect(DomainNormalizer.normalizeRPID("https://Passkeys.Example.com") == "passkeys.example.com")
+        #expect(DomainNormalizer.normalizeRPID("https://Passkeys.Example.com/") == "passkeys.example.com")
+        #expect(DomainNormalizer.normalizeRPID("https://Passkeys.Example.com/login") == nil)
         #expect(DomainNormalizer.normalizeRPID("example.com:443") == nil)
         #expect(DomainNormalizer.normalizeRPID("example.com/path") == nil)
         #expect(DomainNormalizer.normalizeRPID("192.168.1.1") == nil)
@@ -146,5 +148,65 @@ struct DomainNormalizerTests {
         // Ideographic full-stop separator and Unicode RP IDs normalize to Punycode.
         #expect(DomainNormalizer.normalizeDomain("例え。jp") == NormalizedDomain(host: "xn--r8jz45g.jp", registrableDomain: "xn--r8jz45g.jp"))
         #expect(DomainNormalizer.normalizeRPID("MÜnchen.de") == "xn--mnchen-3ya.de")
+    }
+
+    @Test("Hardening: backslash authority, trailing-dot/fullwidth IP bypass, RP ID URL restrictions, non-hierarchical URIs, multi-dot, IPv4 bounds, and PSL-free extractHost")
+    func domainNormalizerHardening() {
+        // Backslash authority confusion (WHATWG vs RFC 3986) must be rejected.
+        #expect(DomainNormalizer.normalizeDomain("https://evil.com\\@victim.com") == nil)
+        #expect(DomainNormalizer.normalizeDomain("http://evil.com\\path") == nil)
+        #expect(DomainNormalizer.normalizeDomain("evil.com\\path") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://evil.com\\@victim.com") == nil)
+
+        // Trailing-dot and fullwidth IP literals must still be detected as IP addresses.
+        #expect(DomainNormalizer.normalizeDomain("127.0.0.1.") == NormalizedDomain(host: "127.0.0.1", registrableDomain: "127.0.0.1"))
+        #expect(DomainNormalizer.normalizeRPID("127.0.0.1.") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://127.0.0.1.") == nil)
+        #expect(DomainNormalizer.normalizeDomain("１２７．０．０．１") == NormalizedDomain(host: "127.0.0.1", registrableDomain: "127.0.0.1"))
+        #expect(DomainNormalizer.normalizeRPID("１２７．０．０．１") == nil)
+
+        // normalizeRPID rejects userinfo, ports, queries, fragments, non-trivial paths, and non-HTTP schemes.
+        #expect(DomainNormalizer.normalizeRPID("https://user@example.com") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://user:pass@example.com") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://example.com:443") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://example.com:") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://example.com?a=1") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://example.com#frag") == nil)
+        #expect(DomainNormalizer.normalizeRPID("https://example.com/login") == nil)
+        #expect(DomainNormalizer.normalizeRPID("ftp://example.com") == nil)
+        #expect(DomainNormalizer.normalizeRPID("example.com://foo") == nil)
+        #expect(DomainNormalizer.normalizeRPID("HTTP://Example.COM/") == "example.com")
+
+        // Non-hierarchical numeric URIs must be rejected; underscore bare hosts with valid ports allowed.
+        #expect(DomainNormalizer.normalizeDomain("tel:1234567890") == nil)
+        #expect(DomainNormalizer.normalizeDomain("tel:1234") == nil)
+        #expect(DomainNormalizer.normalizeDomain("sms:12345") == nil)
+        #expect(DomainNormalizer.normalizeDomain("urn:12345") == nil)
+        #expect(DomainNormalizer.normalizeDomain("data:12345") == nil)
+        #expect(DomainNormalizer.normalizeDomain("example.com:0") == nil)
+        #expect(DomainNormalizer.normalizeDomain("example.com:65536") == nil)
+        #expect(DomainNormalizer.normalizeDomain("my_host.local:8080") == NormalizedDomain(host: "my_host.local", registrableDomain: "my_host.local"))
+
+        // Multiple trailing dots must be rejected.
+        #expect(DomainNormalizer.normalizeDomain("example.com..") == nil)
+        #expect(DomainNormalizer.normalizeURI("iosapp://com.example.app...") == nil)
+        #expect(DomainNormalizer.normalizeURI("iosapp://com.example.app.") == NormalizedDomain(host: "com.example.app", registrableDomain: "com.example.app"))
+
+        // IPv4 invalid octal (`08.0.0.1`) and >32-bit integers (`4294967296`, `0x17f000001`) must be rejected.
+        #expect(DomainNormalizer.canonicalizeIPAddress("08.0.0.1") == nil)
+        #expect(DomainNormalizer.canonicalizeIPAddress("4294967296") == nil)
+        #expect(DomainNormalizer.canonicalizeIPAddress("0x17f000001") == nil)
+        #expect(DomainNormalizer.canonicalizeIPAddress("127.0.0.256") == nil)
+        #expect(DomainNormalizer.canonicalizeIPAddress("0x7f000001") == "127.0.0.1")
+        #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%EN0") == "fe80::1%en0")
+        #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%") == nil)
+        #expect(DomainNormalizer.canonicalizeIPAddress("fe80::1%bad/zone") == nil)
+
+        // extractHost extracts normalized host, canonical IPs, and optional app IDs cleanly.
+        #expect(DomainNormalizer.extractHost("https://Login.GitHub.COM:443/signin") == "login.github.com")
+        #expect(DomainNormalizer.extractHost("iosapp://com.example.app") == nil)
+        #expect(DomainNormalizer.extractHost("iosapp://com.example.app", includeAppSchemes: true) == "com.example.app")
+        #expect(DomainNormalizer.extractHost("https://127.0.0.1./") == "127.0.0.1")
+        #expect(DomainNormalizer.extractHost("https://evil.com\\@bank.com") == nil)
     }
 }

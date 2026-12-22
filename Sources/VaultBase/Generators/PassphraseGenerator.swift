@@ -103,18 +103,57 @@ public enum PassphraseGenerator: Sendable {
 
     private static func loadBundledWordlist() -> Result<[String], PassphraseGeneratorError> {
         guard let url = Bundle.module.url(forResource: "eff_large_wordlist", withExtension: "txt"),
-              let contents = try? String(contentsOf: url, encoding: .utf8) else {
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
             return .failure(.wordlistUnavailable)
         }
 
         var words: [String] = []
         words.reserveCapacity(7_776)
-        for line in contents.split(whereSeparator: \.isNewline) {
-            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmedLine.isEmpty else { continue }
-            let columns = trimmedLine.split(separator: "\t", omittingEmptySubsequences: true)
-            let word = (columns.count >= 2 ? columns[1] : columns[0]).trimmingCharacters(in: .whitespaces)
-            if !word.isEmpty { words.append(word) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let total = raw.count
+            var pos = 0
+
+            while pos < total {
+                var lineEnd = pos
+                while lineEnd < total && base[lineEnd] != 0x0A && base[lineEnd] != 0x0D {
+                    lineEnd += 1
+                }
+
+                var start = pos
+                var end = lineEnd
+                while start < end && (base[start] == 0x20 || base[start] == 0x09) {
+                    start += 1
+                }
+                while end > start && (base[end - 1] == 0x20 || base[end - 1] == 0x09) {
+                    end -= 1
+                }
+
+                if start < end {
+                    // EFF format: `<dice-roll>\t<word>`; if a tab is present, extract the second column.
+                    var tabPos = start
+                    while tabPos < end && base[tabPos] != 0x09 {
+                        tabPos += 1
+                    }
+                    var wordStart = start
+                    if tabPos < end {
+                        wordStart = tabPos + 1
+                        while wordStart < end && (base[wordStart] == 0x20 || base[wordStart] == 0x09) {
+                            wordStart += 1
+                        }
+                    }
+                    if wordStart < end {
+                        let slice = UnsafeBufferPointer(start: base.advanced(by: wordStart), count: end - wordStart)
+                        words.append(String(decoding: slice, as: UTF8.self))
+                    }
+                }
+
+                pos = lineEnd + 1
+                if lineEnd < total && base[lineEnd] == 0x0D && pos < total && base[pos] == 0x0A {
+                    pos += 1
+                }
+            }
         }
         guard !words.isEmpty else { return .failure(.wordlistUnavailable) }
         return .success(words)

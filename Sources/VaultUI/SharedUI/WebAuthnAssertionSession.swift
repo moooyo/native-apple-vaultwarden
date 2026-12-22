@@ -15,7 +15,9 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
     ASAuthorizationControllerDelegate,
     ASAuthorizationControllerPresentationContextProviding {
     private let anchorProvider: @MainActor () -> ASPresentationAnchor?
-    private let initialAnchor: ASPresentationAnchor
+    private var initialAnchor: ASPresentationAnchor?
+    private let timeoutMilliseconds: Int?
+    private var timeoutTask: Task<Void, Never>?
     private var controller: ASAuthorizationController?
     private var completion: ((Result<String?, Error>) -> Void)?
 
@@ -24,11 +26,16 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
         anchorProvider: @escaping @MainActor () -> ASPresentationAnchor?,
         completion: @escaping (Result<String?, Error>) -> Void
     ) throws {
+        guard !challenge.challenge.isEmpty,
+              !challenge.relyingPartyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VaultCoreError.invalidInput("Invalid WebAuthn challenge.")
+        }
         guard let initialAnchor = anchorProvider() else {
             throw VaultCoreError.invalidInput("No active window available for WebAuthn verification.")
         }
         self.anchorProvider = anchorProvider
         self.initialAnchor = initialAnchor
+        self.timeoutMilliseconds = challenge.timeoutMilliseconds
         self.completion = completion
         super.init()
 
@@ -53,16 +60,35 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
     }
 
     public func start() {
+        if let timeoutMs = timeoutMilliseconds, timeoutMs > 0 {
+            let clampedMs = min(timeoutMs, 600_000)
+            timeoutTask?.cancel()
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(clampedMs))
+                guard !Task.isCancelled, let self, self.completion != nil else { return }
+                self.controller?.cancel()
+                self.finish(.failure(VaultCoreError.network("WebAuthn verification timed out. Please try again.")))
+            }
+        }
         controller?.performRequests()
     }
 
     public func cancel() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         controller?.cancel()
         finish(.success(nil))
     }
 
     public func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
-        anchorProvider() ?? initialAnchor
+        if let anchor = anchorProvider() ?? initialAnchor {
+            return anchor
+        }
+        #if os(macOS)
+        return NSWindow()
+        #else
+        return UIWindow()
+        #endif
     }
 
     public func authorizationController(
@@ -99,9 +125,12 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
     }
 
     private func finish(_ result: Result<String?, Error>) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         guard let completion else { return }
         self.completion = nil
         self.controller = nil
+        self.initialAnchor = nil
         completion(result)
     }
 
@@ -134,24 +163,22 @@ public final class WebAuthnTwoFactorAssertionSession: NSObject,
             : mapped
     }
 
-    private static var activeSession: WebAuthnTwoFactorAssertionSession?
-
-    public static func perform(challenge: WebAuthnTwoFactorChallenge) async throws -> String? {
-        try await perform(
-            challenge: challenge,
-            anchorProvider: { defaultPresentationAnchor() },
-            onSessionChanged: { activeSession = $0 }
-        )
-    }
-
     static func defaultPresentationAnchor() -> ASPresentationAnchor? {
         #if os(macOS)
         NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible)
         #elseif os(iOS)
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScenes = windowScenes.filter { $0.activationState == .foregroundActive }
+        let inactiveScenes = windowScenes.filter { $0.activationState == .foregroundInactive }
+        for scenes in [activeScenes, inactiveScenes, windowScenes] {
+            if let key = scenes.flatMap(\.windows).first(where: \.isKeyWindow) {
+                return key
+            }
+            if let visible = scenes.flatMap(\.windows).first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        return windowScenes.flatMap(\.windows).first
         #else
         nil
         #endif

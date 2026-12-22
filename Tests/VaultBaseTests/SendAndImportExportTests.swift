@@ -274,4 +274,130 @@ struct SendAndImportExportTests {
             _ = try CredentialKey(pkcs8Representation: sec1Fake)
         }
     }
+
+    @Test("CSV export quotes CRLF & combining-mark quotes, handles duplicate folder IDs, and Bitwarden CSV splits on first colon")
+    func csvEscapingDuplicateFoldersAndColonSplit() throws {
+        // Duplicate folder IDs must not crash exportCSV (first wins).
+        let folders = [
+            FolderSummary(id: "f-dup", name: "FirstFolder"),
+            FolderSummary(id: "f-dup", name: "SecondFolder"),
+        ]
+        let combiningQuote = "value with \"\u{0301} combining quote"
+        let item = PlaintextCipher(
+            id: "c-crlf",
+            body: .login(PlaintextLogin(username: "alice", password: "pw")),
+            name: "CRLF Item",
+            notes: "line1\r\nline2",
+            folderID: "f-dup",
+            fields: [
+                PlaintextField(type: .text, name: "QuoteField", value: combiningQuote),
+            ]
+        )
+        let exported = VaultExporter.exportCSV(folders: folders, items: [item])
+        let imported = try VaultImporter.parse(data: exported, source: .bitwardenCSV)
+        #expect(imported.items.count == 1)
+        #expect(imported.items[0].sourceFolderName == "FirstFolder")
+        #expect(imported.items[0].cipher.notes == "line1\r\nline2")
+        #expect(imported.items[0].cipher.fields.first?.value == combiningQuote)
+
+        // Bitwarden CSV custom fields split on FIRST ':' (stripping single optional space), not later ': '.
+        let colonCSV = Data("""
+        folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+        ,,login,ColonTest,,"Endpoint:https://host: 8443\nSpaced:  keep-leading",0,https://example.com,u,p,
+        """.utf8)
+        let parsedColon = try VaultImporter.parse(data: colonCSV, source: .bitwardenCSV)
+        let fields = parsedColon.items[0].cipher.fields
+        #expect(fields.count == 2)
+        #expect(fields[0].name == "Endpoint")
+        #expect(fields[0].value == "https://host: 8443")
+        #expect(fields[1].name == "Spaced")
+        #expect(fields[1].value == " keep-leading")
+    }
+
+    @Test("1Password 1PUX import maps card brand/expiry/PIN, custom section fields, and full Identity fields")
+    func onePassword1PUXFullMapping() throws {
+        let pux = Data("""
+        {
+          "accounts": [{
+            "vaults": [{
+              "attrs": {"name": "Finance"},
+              "items": [
+                {
+                  "categoryUuid": "002",
+                  "overview": {"title": "Corp Visa"},
+                  "details": {
+                    "sections": [{
+                      "title": "Card",
+                      "fields": [
+                        {"id": "cardholder", "title": "cardholder", "value": {"string": "Jane Doe"}},
+                        {"id": "ccnum", "title": "number", "value": {"creditCardNumber": "4111111111111111"}},
+                        {"id": "type", "title": "type", "value": {"creditCardType": "visa"}},
+                        {"id": "validFrom", "title": "valid from", "value": {"monthYear": 202201}},
+                        {"id": "expiry", "title": "expiry date", "value": {"monthYear": 202809}},
+                        {"id": "cvv", "title": "cvv", "value": {"concealed": "987"}},
+                        {"id": "pin", "title": "PIN", "value": {"concealed": "4321"}},
+                        {"id": "custom_bank", "title": "Issuing Bank", "value": {"string": "Acme Bank"}}
+                      ]
+                    }]
+                  }
+                },
+                {
+                  "categoryUuid": "004",
+                  "overview": {"title": "Jane Identity"},
+                  "details": {
+                    "sections": [{
+                      "title": "Info",
+                      "fields": [
+                        {"id": "firstname", "value": {"string": "Jane"}},
+                        {"id": "middlename", "value": {"string": "Q"}},
+                        {"id": "lastname", "value": {"string": "Doe"}},
+                        {"id": "username", "value": {"string": "janedoe"}},
+                        {"id": "ssn", "value": {"concealed": "123-45-6789"}},
+                        {"id": "passport", "value": {"string": "P998877"}},
+                        {"id": "driverlicense", "value": {"string": "DL-1234"}},
+                        {"id": "address", "value": {"address": {"street": "100 Main St\\nApt 4B", "city": "Boston", "state": "MA", "zip": "02108", "country": "US"}}}
+                      ]
+                    }]
+                  }
+                }
+              ]
+            }]
+          }]
+        }
+        """.utf8)
+
+        let parsed = try VaultImporter.parse(data: pux, source: .onePassword1PUX)
+        #expect(parsed.items.count == 2)
+
+        let cardCipher = parsed.items[0].cipher
+        #expect(cardCipher.card?.brand == "visa")
+        #expect(cardCipher.card?.expYear == "2028")
+        #expect(cardCipher.card?.expMonth == "09")
+        #expect(cardCipher.card?.code == "987")
+        let hasPIN = cardCipher.fields.contains { $0.name == "PIN" && $0.value == "4321" && $0.type == .hidden }
+        let hasBank = cardCipher.fields.contains { $0.name == "Issuing Bank" && $0.value == "Acme Bank" && $0.type == .text }
+        #expect(hasPIN)
+        #expect(hasBank)
+
+        let idCipher = parsed.items[1].cipher
+        #expect(idCipher.identity?.middleName == "Q")
+        #expect(idCipher.identity?.username == "janedoe")
+        #expect(idCipher.identity?.ssn == "123-45-6789")
+        #expect(idCipher.identity?.passportNumber == "P998877")
+        #expect(idCipher.identity?.licenseNumber == "DL-1234")
+        #expect(idCipher.identity?.address1 == "100 Main St")
+        #expect(idCipher.identity?.address2 == "Apt 4B")
+        #expect(idCipher.identity?.city == "Boston")
+        #expect(idCipher.identity?.state == "MA")
+        #expect(idCipher.identity?.postalCode == "02108")
+        #expect(idCipher.identity?.country == "US")
+    }
+
+    @Test("SendCrypto.shareURL validates 16-byte Send key length")
+    func sendShareURLValidatesKeyLength() {
+        let badKey = SecretBox(count: 32)
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try SendCrypto.shareURL(serverBaseURL: "https://vault.example.com", accessID: "abc", sendKey: badKey)
+        }
+    }
 }

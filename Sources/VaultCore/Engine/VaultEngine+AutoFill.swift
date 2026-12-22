@@ -21,15 +21,21 @@ extension VaultEngine {
     // MARK: - Discovery & Search
 
     public func candidates(forDomains rawDomains: [String], kind: CredentialKind) async throws -> [CredentialCandidate] {
+        let (_, _, expectedEpoch) = try requireAutoFillUnlocked()
         let items = try await loadAutoFillLoginItems()
-        await ensureAutoFillLocalStateLoaded()
+        try requireAutoFillEpoch(expectedEpoch)
+        try await ensureAutoFillLocalStateLoaded(expectedEpoch: expectedEpoch)
         let normalizedQueries: [(raw: String, norm: NormalizedDomain)] = rawDomains.compactMap { raw in
             guard let norm = DomainNormalizer.normalizeURI(raw) else { return nil }
             return (raw, norm)
         }
         guard !normalizedQueries.isEmpty else { return [] }
 
-        let eqMatcher = kind == .passkey ? EquivalentDomainMatcher() : await resolvedEquivalentMatcher()
+        let eqMatcher = kind == .passkey
+            ? EquivalentDomainMatcher()
+            : try await resolvedEquivalentMatcher(expectedEpoch: expectedEpoch)
+        try requireAutoFillEpoch(expectedEpoch)
+
         let rpQueries = kind == .passkey ? Set(rawDomains.compactMap(DomainNormalizer.normalizeRPID)) : []
         var results: [CredentialCandidate] = []
         for item in items where item.isActive && item.reprompt == 0 {
@@ -67,8 +73,12 @@ extension VaultEngine {
         rpID: String? = nil,
         limit: Int = 25
     ) async throws -> [CredentialCandidate] {
+        let (_, _, expectedEpoch) = try requireAutoFillUnlocked()
         let items = try await loadAutoFillLoginItems()
-        await ensureAutoFillLocalStateLoaded()
+        try requireAutoFillEpoch(expectedEpoch)
+        try await ensureAutoFillLocalStateLoaded(expectedEpoch: expectedEpoch)
+        try requireAutoFillEpoch(expectedEpoch)
+
         let tokens = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .split(whereSeparator: \.isWhitespace)
@@ -97,6 +107,88 @@ extension VaultEngine {
         return Array(sortAutoFillCandidates(results).prefix(max(1, limit)))
     }
 
+    /// Lightweight streaming lookup for attaching a newly registered passkey to an existing login item.
+    /// Avoids loading `PublicSuffixList` or caching all login items in memory, and matches both
+    /// URI-bearing logins and passkey-only logins by exact host/RPID + username.
+    public func findExistingLoginForPasskeyRegistration(
+        rpID: String,
+        userName: String
+    ) async throws -> (cipherID: String, title: String)? {
+        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
+        guard let normalizedRP = DomainNormalizer.normalizeRPID(rpID) else { return nil }
+        let targetUser = userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetUser.isEmpty else { return nil }
+
+        let keyCopy = key.isolatedCopy()
+        defer { keyCopy.erase() }
+
+        let matches: [(cipherID: String, title: String)] = try await database.mapActiveAutoFillLogins { cipher in
+            guard cipher.organizationId == nil,
+                  cipher.deletedDate == nil,
+                  cipher.archivedDate == nil,
+                  cipher.reprompt == 0,
+                  let login = cipher.login else {
+                return nil
+            }
+            let resolved: (key: SymmetricCryptoKey, ownsKey: Bool)
+            do {
+                resolved = try VaultCrypto.resolveCipherKey(encCipherKey: cipher.key, userKey: keyCopy)
+            } catch CryptoError.keyErased {
+                throw CryptoError.keyErased
+            } catch {
+                return nil
+            }
+            let itemKey = resolved.key
+            defer { if resolved.ownsKey { itemKey.erase() } }
+
+            // Check username on login or any existing passkey on this login item.
+            let loginUser = (try? VaultCrypto.decryptOptional(login.username, using: itemKey))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            var matchedUser = (loginUser == targetUser)
+            var matchedRP = false
+
+            for pk in login.fido2Credentials ?? [] {
+                let pkRP = (try? VaultCrypto.decryptOptional(pk.rpID, using: itemKey))
+                    .flatMap(DomainNormalizer.normalizeRPID)
+                if pkRP == normalizedRP {
+                    matchedRP = true
+                    if !matchedUser {
+                        let pkUser = (try? VaultCrypto.decryptOptional(pk.userName, using: itemKey))?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased()
+                        if pkUser == targetUser {
+                            matchedUser = true
+                        }
+                    }
+                }
+            }
+
+            if !matchedUser { return nil }
+
+            if !matchedRP {
+                for u in login.uris ?? [] {
+                    guard u.match != .never,
+                          let rawURI = try? VaultCrypto.decryptOptional(u.uri, using: itemKey),
+                          let host = Self.extractExactHostWithoutPSL(from: rawURI) else {
+                        continue
+                    }
+                    if host == normalizedRP {
+                        matchedRP = true
+                        break
+                    }
+                }
+            }
+            guard matchedRP else { return nil }
+
+            let title = (try? SymmetricCrypto.decryptString(cipher.name, using: itemKey))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (cipher.id, (title?.isEmpty == false) ? title! : normalizedRP)
+        }
+        try requireAutoFillEpoch(expectedEpoch)
+        return matches.first
+    }
+
     // MARK: - Single-Row Decryption & Fill
 
     public func fillPassword(
@@ -112,39 +204,14 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
 
-        let detail = try VaultCrypto.decryptCipher(raw, using: key)
-        guard case .login(let login) = detail.body,
-              let password = login.password, !password.isEmpty else {
+        // Decrypt ONLY login fields (username, password, totp, uris) so passkey private keys never materialize.
+        let login = try VaultCrypto.decryptLoginForPasswordFill(raw, using: key)
+        guard let password = login.password, !password.isEmpty else {
             throw AutoFillError.invalidCredentialMaterial
         }
 
         if !expectedDomains.isEmpty {
-            let indexedURIs = login.uris.compactMap(IndexedURI.from)
-            let normalizedExpected: [(raw: String, norm: NormalizedDomain)] = expectedDomains.compactMap { raw in
-                guard let norm = DomainNormalizer.normalizeURI(raw) else { return nil }
-                return (raw, norm)
-            }
-            let emptyEq = EquivalentDomainMatcher()
-            var matched = normalizedExpected.contains { pair in
-                AutoFillURIMatcher.bestMatch(
-                    in: indexedURIs,
-                    queryRaw: pair.raw,
-                    queryNormalized: pair.norm,
-                    equivalentDomains: emptyEq
-                ) != nil
-            }
-            if !matched {
-                let eqMatcher = await resolvedEquivalentMatcher()
-                matched = normalizedExpected.contains { pair in
-                    AutoFillURIMatcher.bestMatch(
-                        in: indexedURIs,
-                        queryRaw: pair.raw,
-                        queryNormalized: pair.norm,
-                        equivalentDomains: eqMatcher
-                    ) != nil
-                }
-            }
-            guard matched else { throw AutoFillError.domainMismatch }
+            try await verifyExpectedDomains(expectedDomains, against: login.uris, expectedEpoch: expectedEpoch)
         }
 
         var totpCode: String?
@@ -161,7 +228,11 @@ extension VaultEngine {
         )
     }
 
-    public func fillTOTP(cipherID: String, at date: Date = Date()) async throws -> FilledTOTPCredential {
+    public func fillTOTP(
+        cipherID: String,
+        expectedDomains: [String] = [],
+        at date: Date = Date()
+    ) async throws -> FilledTOTPCredential {
         let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let raw = try await database.cipher(id: cipherID),
               raw.type == .login, raw.deletedDate == nil, raw.archivedDate == nil else {
@@ -169,7 +240,17 @@ extension VaultEngine {
         }
         try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
-        guard let secret = try VaultCrypto.decryptLoginTOTP(raw, using: key),
+
+        let secret: String?
+        if !expectedDomains.isEmpty {
+            let login = try VaultCrypto.decryptLoginForPasswordFill(raw, using: key)
+            try await verifyExpectedDomains(expectedDomains, against: login.uris, expectedEpoch: expectedEpoch)
+            secret = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            secret = try VaultCrypto.decryptLoginTOTP(raw, using: key)
+        }
+
+        guard let secret, !secret.isEmpty,
               var cfg = try? TOTP.parse(secret) else {
             throw AutoFillError.invalidCredentialMaterial
         }
@@ -197,28 +278,31 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
         guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
 
-        var detail = try VaultCrypto.decryptCipher(raw, using: key)
-        guard case .login(var login) = detail.body,
-              let pkIndex = login.passkeys.firstIndex(where: { pk in
-                  guard let rawID = pk.credentialID, let decoded = CredentialIDCodec.decode(rawID),
-                        let pkRP = pk.rpID.flatMap(DomainNormalizer.normalizeRPID) else { return false }
-                  return decoded == credentialID && pkRP == normalizedRP
-              }) else {
+        // Decrypt ONLY the matching passkey's PKCS#8 private key into an erasable `SecretBox`
+        // (never materializing a Swift `String` copy of the private key).
+        guard let decryptedPK = try VaultCrypto.decryptPasskeyPrivateKey(
+            raw,
+            credentialID: credentialID,
+            rpID: normalizedRP,
+            using: key
+        ) else {
             throw AutoFillError.itemNotFound
         }
+        defer { decryptedPK.privateKeyDER.erase() }
 
-        let pk = login.passkeys[pkIndex]
-        guard let keyVal = pk.keyValue,
-              var der = Base64URL.decode(keyVal) ?? Data(base64Encoded: keyVal) else {
+        let credKey: CredentialKey
+        do {
+            credKey = try decryptedPK.privateKeyDER.withLiveBytes { bytes in
+                var derCopy = Data(bytes)
+                defer { derCopy.withUnsafeMutableBytes(SecureBytes.erase) }
+                return try CredentialKey(pkcs8Representation: derCopy)
+            }
+        } catch {
             throw AutoFillError.invalidCredentialMaterial
         }
-        defer { der.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard let credKey = try? CredentialKey(pkcs8Representation: der) else {
-            throw AutoFillError.invalidCredentialMaterial
-        }
 
-        let storedCount = UInt32(pk.counter ?? "0") ?? 0
-        let userHandle: Data = pk.userHandle.flatMap { Data(base64Encoded: $0) ?? Base64URL.decode($0) } ?? Data()
+        let storedCount = decryptedPK.counter
+        let userHandle = decryptedPK.userHandle
 
         let result: AssertionResult
         do {
@@ -238,14 +322,13 @@ extension VaultEngine {
         await recordItemUse(cipherID: cipherID)
 
         if result.signCount > storedCount {
-            login.passkeys[pkIndex].counter = String(result.signCount)
-            detail.body = .login(login)
-            if let req = try? VaultCrypto.encryptCipher(
-                detail,
-                existingCipherKey: raw.key,
-                lastKnownRevision: raw.revision,
+            if let counterUpdate = try? VaultCrypto.encryptPasskeyCounterUpdate(
+                raw,
+                passkeyIndex: decryptedPK.passkeyIndex,
+                nextSignCount: result.signCount,
                 using: key
             ) {
+                let req = counterUpdate.request
                 // Cap signCount sync so an unreachable homelab never stalls Safari sign-in.
                 let updated: CipherResponse? = await withTaskGroup(of: CipherResponse?.self) { group in
                     group.addTask { try? await self.autoFillUpdateCipherOnline(account: account, id: cipherID, request: req) }
@@ -257,8 +340,10 @@ extension VaultEngine {
                     group.cancelAll()
                     return first
                 }
-                if let updated {
-                    _ = try? await database.upsertCipher(updated)
+                // Guard epoch before writing to SQLite, and persist the incremented signCount locally
+                // even when the online PUT times out so strict RPs never observe counter rollback.
+                if (try? requireAutoFillEpoch(expectedEpoch)) != nil {
+                    _ = try? await database.upsertCipher(updated ?? counterUpdate.updatedCipher)
                     cachedAutoFillLoginItems = nil
                 }
             }
@@ -285,11 +370,14 @@ extension VaultEngine {
         existingCipherID: String? = nil
     ) async throws -> String {
         let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
+        let trimmedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDomain.isEmpty else { throw AutoFillError.domainMismatch }
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !password.isEmpty else { throw AutoFillError.invalidCredentialMaterial }
 
-        let norm = DomainNormalizer.normalizeURI(domain)
-        let uriString = domain.contains("://") ? domain : "https://\(norm?.host ?? domain)"
+        let norm = DomainNormalizer.normalizeURI(trimmedDomain)
+        let explicitScheme = AutoFillURIMatcher.explicitScheme(of: trimmedDomain)
+        let uriString = explicitScheme != nil ? trimmedDomain : "https://\(norm?.host ?? trimmedDomain)"
 
         if let existingID = existingCipherID,
            let existingRaw = try await database.cipher(id: existingID) {
@@ -310,7 +398,14 @@ extension VaultEngine {
             if case .login(let rotated) = detail.body { login = rotated }
             if !trimmedUser.isEmpty { login.username = trimmedUser }
             login.password = password
-            if let norm, !login.uris.contains(where: { DomainNormalizer.normalizeURI($0.uri)?.host == norm.host }) {
+            let alreadyHasURI = login.uris.contains { existingURI in
+                if existingURI.uri.caseInsensitiveCompare(uriString) == .orderedSame { return true }
+                guard let norm, explicitScheme == nil else { return false }
+                let existingScheme = AutoFillURIMatcher.explicitScheme(of: existingURI.uri)
+                guard !AutoFillURIMatcher.isMobileAppScheme(existingScheme) else { return false }
+                return DomainNormalizer.normalizeURI(existingURI.uri)?.host == norm.host
+            }
+            if !alreadyHasURI {
                 login.uris.append(PlaintextUri(uri: uriString))
             }
             detail.body = .login(login)
@@ -324,7 +419,7 @@ extension VaultEngine {
         }
 
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let itemTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle! : (norm?.host ?? domain)
+        let itemTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle! : (norm?.host ?? trimmedDomain)
         let draft = PlaintextCipher(
             body: .login(PlaintextLogin(
                 username: trimmedUser.isEmpty ? nil : trimmedUser,
@@ -361,9 +456,10 @@ extension VaultEngine {
 
         if !excludedCredentialIDs.isEmpty {
             let excludedSet = Set(excludedCredentialIDs)
-            if try await hasMatchingPasskeyCredential(rpID: normalizedRP, credentialIDs: excludedSet) {
+            if try await hasMatchingPasskeyCredential(rpID: normalizedRP, credentialIDs: excludedSet, expectedEpoch: expectedEpoch) {
                 throw AutoFillError.excludedCredentialMatch
             }
+            try requireAutoFillEpoch(expectedEpoch)
         }
 
         let regResult = try Fido2Authenticator.register(RegistrationRequest(
@@ -377,7 +473,8 @@ extension VaultEngine {
         ))
 
         var pkcs8 = regResult.credentialKey.pkcs8Representation
-        let encodedKeyValue = pkcs8.base64EncodedString()
+        // Bitwarden FIDO2 spec encodes PKCS#8 `keyValue` as canonical unpadded Base64URL.
+        let encodedKeyValue = Base64URL.encode(pkcs8)
         pkcs8.withUnsafeMutableBytes(SecureBytes.erase)
 
         let trimmedRPName = rpName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -442,19 +539,60 @@ extension VaultEngine {
     // MARK: - Internal AutoFill Helpers
 
     private func requireAutoFillUnlocked() throws -> (account: StoredAccount, key: SymmetricCryptoKey, epoch: UInt64) {
-        guard let account = unlockedAccount, let key = unlockedUserKey, !key.isErased else {
+        do {
+            let (account, userKey, currentEpoch) = try requireUnlocked()
+            return (account, userKey, currentEpoch)
+        } catch {
             throw AutoFillError.locked
         }
-        return (account, key, epoch)
     }
 
     private func requireAutoFillEpoch(_ expected: UInt64) throws {
-        guard epoch == expected, unlockedUserKey != nil else { throw AutoFillError.locked }
+        do {
+            try requireEpoch(expected)
+        } catch {
+            throw AutoFillError.locked
+        }
     }
 
-    private func ensureAutoFillLocalStateLoaded() async {
+    private func verifyExpectedDomains(
+        _ expectedDomains: [String],
+        against uris: [PlaintextUri],
+        expectedEpoch: UInt64
+    ) async throws {
+        let indexedURIs = uris.compactMap(IndexedURI.from)
+        let normalizedExpected: [(raw: String, norm: NormalizedDomain)] = expectedDomains.compactMap { raw in
+            guard let norm = DomainNormalizer.normalizeURI(raw) else { return nil }
+            return (raw, norm)
+        }
+        let emptyEq = EquivalentDomainMatcher()
+        var matched = normalizedExpected.contains { pair in
+            AutoFillURIMatcher.bestMatch(
+                in: indexedURIs,
+                queryRaw: pair.raw,
+                queryNormalized: pair.norm,
+                equivalentDomains: emptyEq
+            ) != nil
+        }
+        if !matched {
+            let eqMatcher = try await resolvedEquivalentMatcher(expectedEpoch: expectedEpoch)
+            try requireAutoFillEpoch(expectedEpoch)
+            matched = normalizedExpected.contains { pair in
+                AutoFillURIMatcher.bestMatch(
+                    in: indexedURIs,
+                    queryRaw: pair.raw,
+                    queryNormalized: pair.norm,
+                    equivalentDomains: eqMatcher
+                ) != nil
+            }
+        }
+        guard matched else { throw AutoFillError.domainMismatch }
+    }
+
+    private func ensureAutoFillLocalStateLoaded(expectedEpoch: UInt64) async throws {
         guard !didLoadAutoFillLocalState else { return }
         let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+        try requireAutoFillEpoch(expectedEpoch)
         rawEquivalentDomainGroups = local.equivalentDomains
         if !didLoadRecentUse {
             recentUseCache = local.recentUse
@@ -463,37 +601,38 @@ extension VaultEngine {
         didLoadAutoFillLocalState = true
     }
 
-    private func resolvedEquivalentMatcher() async -> EquivalentDomainMatcher {
+    private func resolvedEquivalentMatcher(expectedEpoch: UInt64) async throws -> EquivalentDomainMatcher {
         if didBuildEquivalentMatcher { return equivalentMatcher }
-        await ensureAutoFillLocalStateLoaded()
+        try await ensureAutoFillLocalStateLoaded(expectedEpoch: expectedEpoch)
+        try requireAutoFillEpoch(expectedEpoch)
         equivalentMatcher = EquivalentDomainMatcher(groups: rawEquivalentDomainGroups)
         didBuildEquivalentMatcher = true
         return equivalentMatcher
     }
 
-    private func hasMatchingPasskeyCredential(rpID: String, credentialIDs: Set<Data>) async throws -> Bool {
+    /// Checks whether any active login (INCLUDING `reprompt != 0` logins) already holds one of
+    /// `credentialIDs` for `rpID`, preventing duplicate passkey creation per WebAuthn `excludeCredentials`.
+    private func hasMatchingPasskeyCredential(
+        rpID: String,
+        credentialIDs: Set<Data>,
+        expectedEpoch: UInt64
+    ) async throws -> Bool {
         if configuration.mode == .app, !cachedItemsByID.isEmpty {
             return cachedItemsByID.values.contains { item in
-                item.isActive && item.type == .login && item.reprompt == 0 && item.passkeys.contains { pk in
+                item.isActive && item.type == .login && item.passkeys.contains { pk in
                     pk.hasValidPrivateKey && pk.rpID == rpID && credentialIDs.contains(pk.credentialID)
                 }
             }
         }
-        if let cachedAutoFillLoginItems {
-            return cachedAutoFillLoginItems.contains { item in
-                item.isActive && item.reprompt == 0 && item.passkeys.contains { pk in
-                    pk.hasValidPrivateKey && pk.rpID == rpID && credentialIDs.contains(pk.credentialID)
-                }
-            }
-        }
-        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
+        let (_, key, _) = try requireAutoFillUnlocked()
+        try requireAutoFillEpoch(expectedEpoch)
         let keyCopy = key.isolatedCopy()
         defer { keyCopy.erase() }
-        let matches: [Bool] = try await database.mapCiphers(ofType: .login) { cipher in
+        // Stream active logins that have passkeys, including reprompt != 0 items.
+        let matches: [Bool] = try await database.mapActiveAutoFillLogins(requirePasskeys: true, includeReprompt: true) { cipher in
             guard cipher.organizationId == nil,
                   cipher.deletedDate == nil,
                   cipher.archivedDate == nil,
-                  cipher.reprompt == 0,
                   let fido2 = cipher.login?.fido2Credentials,
                   !fido2.isEmpty else {
                 return nil
@@ -517,7 +656,7 @@ extension VaultEngine {
         let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         let keyCopy = key.isolatedCopy()
         defer { keyCopy.erase() }
-        let built: [VaultItemIndex] = try await database.mapCiphers(ofType: .login) { cipher in
+        let built: [VaultItemIndex] = try await database.mapActiveAutoFillLogins { cipher in
             guard cipher.organizationId == nil,
                   cipher.deletedDate == nil,
                   cipher.archivedDate == nil,
@@ -529,6 +668,19 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
         cachedAutoFillLoginItems = built
         return built
+    }
+
+    private static func extractExactHostWithoutPSL(from rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let scheme = AutoFillURIMatcher.explicitScheme(of: trimmed)
+        if AutoFillURIMatcher.isMobileAppScheme(scheme) { return nil }
+        let candidate = scheme != nil ? trimmed : "https://\(trimmed)"
+        guard let comps = URLComponents(string: candidate), var host = comps.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        while host.hasSuffix(".") { host.removeLast() }
+        return host.isEmpty ? nil : host
     }
 
     private func makeAutoFillCandidate(
@@ -585,6 +737,7 @@ extension VaultEngine {
         if let af = error as? AutoFillError { return af }
         let mapped = VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes)
         switch mapped {
+        case .locked: return .locked
         case .offline: return .offline
         case .cancelled: return .cancelled
         case .reauthenticationRequired: return .network("Open OpenVault to sign in again.")

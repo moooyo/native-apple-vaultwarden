@@ -12,6 +12,7 @@ struct AutoFillSavePasswordView: View {
     let initialUsername: String
     let password: String
     let onSave: @MainActor (_ title: String, _ username: String, _ targetCipherID: String?) async throws -> Void
+    let onComplete: @MainActor () async -> Void
     let onCancel: () -> Void
 
     @State private var title: String
@@ -22,6 +23,7 @@ struct AutoFillSavePasswordView: View {
     @State private var errorMessage: String?
     @State private var revealHapticTrigger: Int = 0
     @State private var saveHapticTrigger: Int = 0
+    @State private var saveTask: Task<Void, Never>?
 
     init(
         serviceIdentifier: String,
@@ -30,6 +32,7 @@ struct AutoFillSavePasswordView: View {
         initialUsername: String,
         password: String,
         onSave: @escaping @MainActor (_ title: String, _ username: String, _ targetCipherID: String?) async throws -> Void,
+        onComplete: @escaping @MainActor () async -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.serviceIdentifier = serviceIdentifier
@@ -38,6 +41,7 @@ struct AutoFillSavePasswordView: View {
         self.initialUsername = initialUsername
         self.password = password
         self.onSave = onSave
+        self.onComplete = onComplete
         self.onCancel = onCancel
 
         let trimmedUser = initialUsername.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -53,18 +57,20 @@ struct AutoFillSavePasswordView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Picker(selection: $selectedTargetCipherID) {
-                        Text("Create New Login", bundle: .vaultUI).tag(String?.none)
-                        ForEach(existingMatches) { match in
-                            let detail = match.username.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-                            Text("Update \(match.title)\(detail)", bundle: .vaultUI).tag(Optional(match.cipherID))
+                if !existingMatches.isEmpty {
+                    Section {
+                        Picker(selection: $selectedTargetCipherID) {
+                            Text("Create New Login", bundle: .vaultUI).tag(String?.none)
+                            ForEach(existingMatches) { match in
+                                let detail = match.username.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+                                Text("Update \(match.title)\(detail)", bundle: .vaultUI).tag(Optional(match.cipherID))
+                            }
+                        } label: {
+                            Text("Action", bundle: .vaultUI)
                         }
-                    } label: {
-                        Text("Action", bundle: .vaultUI)
+                    } header: {
+                        Text("Destination", bundle: .vaultUI)
                     }
-                } header: {
-                    Text("Destination", bundle: .vaultUI)
                 }
 
                 Section {
@@ -128,8 +134,11 @@ struct AutoFillSavePasswordView: View {
             .sensoryFeedback(.success, trigger: saveHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .cancel, action: onCancel)
-                        .disabled(isSaving)
+                    Button(role: .cancel) {
+                        saveTask?.cancel()
+                        saveTask = nil
+                        onCancel()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     let isTitleMissing = selectedTargetCipherID == nil
@@ -137,11 +146,19 @@ struct AutoFillSavePasswordView: View {
                     Button(role: .confirm) {
                         isSaving = true
                         errorMessage = nil
-                        Task { @MainActor in
+                        saveTask?.cancel()
+                        saveTask = Task { @MainActor in
                             do {
                                 try await onSave(title, username, selectedTargetCipherID)
+                                guard !Task.isCancelled else { return }
+                                // Fire haptic before tearing down the view and completing the extension request.
                                 saveHapticTrigger &+= 1
+                                saveTask = nil
+                                try? await Task.sleep(for: .milliseconds(20))
+                                await onComplete()
                             } catch {
+                                guard !Task.isCancelled else { return }
+                                saveTask = nil
                                 isSaving = false
                                 errorMessage = error.localizedDescription
                             }
@@ -157,6 +174,10 @@ struct AutoFillSavePasswordView: View {
                     }
                     .disabled(isSaving || password.isEmpty || isTitleMissing)
                 }
+            }
+            .onDisappear {
+                saveTask?.cancel()
+                saveTask = nil
             }
         }
     }

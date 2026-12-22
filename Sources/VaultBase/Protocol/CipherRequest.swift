@@ -114,6 +114,22 @@ public struct TwoFactorLoginRequest: Codable, Sendable, Equatable {
     }
 }
 
+extension TwoFactorLoginRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "TwoFactorLoginRequest(provider: \(provider), remember: \(remember), token: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "provider": provider,
+            "remember": remember,
+            "token": "<redacted>",
+        ])
+    }
+}
+
 public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
     public var email: String
     public var masterPasswordHash: String
@@ -121,5 +137,20 @@ public struct TwoFactorEmailLoginRequest: Codable, Sendable, Equatable {
     public init(email: String, masterPasswordHash: String) {
         self.email = email
         self.masterPasswordHash = masterPasswordHash
+    }
+}
+
+extension TwoFactorEmailLoginRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "TwoFactorEmailLoginRequest(email: <redacted>, masterPasswordHash: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "email": "<redacted>",
+            "masterPasswordHash": "<redacted>",
+        ])
     }
 }

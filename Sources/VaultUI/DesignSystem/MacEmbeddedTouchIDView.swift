@@ -46,6 +46,7 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
     final class Coordinator {
         weak var observedWindow: NSWindow?
         nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+        var isDismantled = false
         var onWindowChanged: @MainActor (NSWindow?) -> Void
         var onKeyStateChanged: @MainActor (Bool) -> Void
 
@@ -58,6 +59,7 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
         }
 
         func attach(to window: NSWindow?) {
+            guard !isDismantled else { return }
             guard observedWindow !== window else {
                 if let window {
                     onKeyStateChanged(window.isKeyWindow && NSApp.isActive)
@@ -131,25 +133,29 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
         let coordinator = context.coordinator
         view.onMoveToWindow = { [weak coordinator] window in
             DispatchQueue.main.async {
-                coordinator?.attach(to: window)
+                guard let coordinator, !coordinator.isDismantled else { return }
+                coordinator.attach(to: window)
             }
         }
         return view
     }
 
     func updateNSView(_ nsView: ProbeView, context: Context) {
-        context.coordinator.onWindowChanged = onWindowChanged
-        context.coordinator.onKeyStateChanged = onKeyStateChanged
+        let coordinator = context.coordinator
+        coordinator.onWindowChanged = onWindowChanged
+        coordinator.onKeyStateChanged = onKeyStateChanged
         let window = nsView.window
-        if context.coordinator.observedWindow !== window {
-            DispatchQueue.main.async {
-                context.coordinator.attach(to: window)
+        if coordinator.observedWindow !== window {
+            DispatchQueue.main.async { [weak coordinator] in
+                guard let coordinator, !coordinator.isDismantled else { return }
+                coordinator.attach(to: window)
             }
         }
     }
 
     static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
         nsView.onMoveToWindow = nil
+        coordinator.isDismantled = true
         coordinator.detach()
     }
 }
@@ -204,8 +210,19 @@ public final class MacEmbeddedBiometricController {
 
     public init() {}
 
+    isolated deinit {
+        rearmTask?.cancel()
+        task?.cancel()
+        contextBox?.invalidate()
+    }
+
     public func resetRetries() {
         retryCount = 0
+    }
+
+    public func resetFallback() {
+        fallbackActive = false
+        hasAttemptedFallbackAutoPrompt = false
     }
 
     public func cancel(onlyIfEmbedded: Bool = false) {
@@ -243,10 +260,9 @@ public final class MacEmbeddedBiometricController {
         contextBox = box
 
         task = Task { [weak self] in
-            guard let self else { return }
-            var shouldRetryWithSystemDialog = false
             defer {
-                if self.activeAttemptID == attemptID {
+                box?.invalidate()
+                if let self, self.activeAttemptID == attemptID {
                     self.activeAttemptID = nil
                     self.isRunning = false
                     self.task = nil
@@ -255,6 +271,8 @@ public final class MacEmbeddedBiometricController {
                     }
                 }
             }
+            guard let self else { return }
+            var shouldRetryWithSystemDialog = false
 
             if shouldEmbed {
                 // Wait one main RunLoop turn so LAAuthenticationView attaches to the host window
@@ -264,11 +282,11 @@ public final class MacEmbeddedBiometricController {
                         continuation.resume()
                     }
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.activeAttemptID == attemptID else { return }
             }
 
             let outcome = await evaluate(box)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.activeAttemptID == attemptID else { return }
 
             switch outcome {
             case .embeddedUnavailable:
@@ -282,7 +300,7 @@ public final class MacEmbeddedBiometricController {
             case .authFailed:
                 let willRearm = shouldEmbed && canRearm() && self.retryCount < 3
                 onOutcome(outcome, willRearm)
-                if willRearm {
+                if willRearm, self.activeAttemptID == attemptID {
                     self.retryCount += 1
                     self.rearmTask = Task { [weak self] in
                         try? await Task.sleep(for: .milliseconds(350))
@@ -306,14 +324,13 @@ public final class MacEmbeddedBiometricController {
                 onOutcome(outcome, false)
             }
 
-            if shouldRetryWithSystemDialog && canRearm() {
-                if self.activeAttemptID == attemptID {
-                    self.activeAttemptID = nil
-                    self.isRunning = false
-                    self.task = nil
-                    if let box, self.contextBox === box {
-                        self.contextBox = nil
-                    }
+            if shouldRetryWithSystemDialog, self.activeAttemptID == attemptID, canRearm() {
+                box?.invalidate()
+                self.activeAttemptID = nil
+                self.isRunning = false
+                self.task = nil
+                if let box, self.contextBox === box {
+                    self.contextBox = nil
                 }
                 self.start(
                     automatic: false,

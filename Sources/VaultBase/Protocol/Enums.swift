@@ -40,7 +40,9 @@ public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, Case
     case yubikey = 3
     case u2f = 4
     case remember = 5
+    case organizationDuo = 6
     case webAuthn = 7
+    case recoveryCode = 8
 }
 
 /// Vault auto-lock trigger policy.

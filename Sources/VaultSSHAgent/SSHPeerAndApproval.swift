@@ -3,10 +3,11 @@ import AppKit
 import Darwin
 import Foundation
 import LocalAuthentication
+import Security
 import VaultBase
 import VaultCore
 
-/// Authenticated local Unix-domain socket peer identity (UID + executable path + resolved GUI app).
+/// Authenticated local Unix-domain socket peer identity (UID + audit-token-bound code signing identity + executable path + resolved GUI app).
 public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     public let uid: uid_t
     public let gid: gid_t
@@ -15,6 +16,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
     public let callingAppName: String?
     public let callingAppBundlePath: String?
     public let commandDescription: String?
+    public let codeSigningIdentity: String?
+    private let auditTokenData: Data?
 
     public init(
         uid: uid_t,
@@ -23,7 +26,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         executablePath: String? = nil,
         callingAppName: String? = nil,
         callingAppBundlePath: String? = nil,
-        commandDescription: String? = nil
+        commandDescription: String? = nil,
+        codeSigningIdentity: String? = nil
     ) {
         self.uid = uid
         self.gid = gid
@@ -32,6 +36,30 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         self.callingAppName = callingAppName
         self.callingAppBundlePath = callingAppBundlePath
         self.commandDescription = commandDescription
+        self.codeSigningIdentity = codeSigningIdentity
+        self.auditTokenData = nil
+    }
+
+    private init(
+        uid: uid_t,
+        gid: gid_t,
+        pid: pid_t?,
+        executablePath: String?,
+        callingAppName: String?,
+        callingAppBundlePath: String?,
+        commandDescription: String?,
+        codeSigningIdentity: String?,
+        auditTokenData: Data?
+    ) {
+        self.uid = uid
+        self.gid = gid
+        self.pid = pid
+        self.executablePath = executablePath
+        self.callingAppName = callingAppName
+        self.callingAppBundlePath = callingAppBundlePath
+        self.commandDescription = commandDescription
+        self.codeSigningIdentity = codeSigningIdentity
+        self.auditTokenData = auditTokenData
     }
 
     public var displayName: String {
@@ -45,20 +73,26 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         return "uid \(uid)"
     }
 
+    /// Cache isolation key that ALWAYS binds to the connecting process's code signing identity
+    /// and/or executable path alongside any owning GUI app bundle path, preventing distinct
+    /// subprocesses under the same terminal or IDE from sharing cached approvals.
     public var peerIdentityKey: String {
+        var parts: [String] = ["uid:\(uid)"]
         if let app = callingAppBundlePath, !app.isEmpty {
-            return "uid:\(uid):app:\(app)"
+            parts.append("app:\(app)")
         }
-        if let path = executablePath, !path.isEmpty { return "uid:\(uid):path:\(path)" }
-        if let pid { return "uid:\(uid):pid:\(pid)" }
-        return "uid:\(uid)"
+        if let cs = codeSigningIdentity, !cs.isEmpty {
+            parts.append("cs:\(cs)")
+        }
+        if let path = executablePath, !path.isEmpty {
+            parts.append("path:\(path)")
+        } else if codeSigningIdentity == nil, let pid {
+            parts.append("pid:\(pid)")
+        }
+        return parts.joined(separator: ":")
     }
 
-    public static func inspect(socketFD: Int32) throws -> SSHPeerIdentity {
-        try inspectBasic(socketFD: socketFD).resolvingCallingGUIApp()
-    }
-
-    /// Fast kernel-only peer authentication (`getpeereid` + `LOCAL_PEERTOKEN`/`LOCAL_PEERPID` + `proc_pidpath`).
+    /// Fast kernel-only peer authentication (`getpeereid` + `LOCAL_PEERTOKEN`/`LOCAL_PEERPID` + `SecCode` via `audit_token_t`).
     /// Defers LaunchServices `NSRunningApplication` IPC off `acceptQueue` until a `SIGN_REQUEST` actually needs it.
     static func inspectBasic(socketFD: Int32) throws -> SSHPeerIdentity {
         var peerUID: uid_t = 0
@@ -71,6 +105,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
         }
 
         var pid: pid_t?
+        var tokenData: Data?
         var token = audit_token_t()
         var tokenSize = socklen_t(MemoryLayout<audit_token_t>.size)
         if getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenSize) == 0,
@@ -80,6 +115,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             }
             let tokenPID = pid_t(bitPattern: token.val.5)
             if tokenPID > 0 { pid = tokenPID }
+            tokenData = withUnsafeBytes(of: token) { Data($0) }
         } else {
             var peerPID: pid_t = 0
             var pidSize = socklen_t(MemoryLayout<pid_t>.size)
@@ -88,15 +124,19 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             }
         }
 
+        // Bind code signing identity and executable path to the exact kernel audit_token_t at accept() time,
+        // eliminating PID-reuse TOCTOU and path-only spoofing.
+        let resolvedCode = tokenData.flatMap(Self.resolveCodeIdentity(auditTokenData:))
         let execPath: String?
-        let cmdDesc: String?
-        if let pid {
+        if let verifiedPath = resolvedCode?.executablePath {
+            execPath = verifiedPath
+        } else if let pid {
             execPath = processPath(pid: pid)
-            cmdDesc = execPath.map { URL(fileURLWithPath: $0).lastPathComponent }
         } else {
             execPath = nil
-            cmdDesc = nil
         }
+        let cmdDesc = execPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+
         return SSHPeerIdentity(
             uid: peerUID,
             gid: peerGID,
@@ -104,12 +144,17 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             executablePath: execPath,
             callingAppName: nil,
             callingAppBundlePath: nil,
-            commandDescription: cmdDesc
+            commandDescription: cmdDesc,
+            codeSigningIdentity: resolvedCode?.signingIdentity,
+            auditTokenData: tokenData
         )
     }
 
     func resolvingCallingGUIApp() -> SSHPeerIdentity {
         guard callingAppBundlePath == nil, let pid else { return self }
+        if let auditTokenData, !Self.isAuditTokenAlive(auditTokenData) {
+            return self
+        }
         let resolvedApp = Self.resolveCallingGUIApp(startingAt: pid)
         guard resolvedApp.name != nil || resolvedApp.bundlePath != nil else { return self }
         return SSHPeerIdentity(
@@ -119,8 +164,59 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             executablePath: executablePath,
             callingAppName: resolvedApp.name,
             callingAppBundlePath: resolvedApp.bundlePath,
-            commandDescription: commandDescription
+            commandDescription: commandDescription,
+            codeSigningIdentity: codeSigningIdentity,
+            auditTokenData: auditTokenData
         )
+    }
+
+    private static func isAuditTokenAlive(_ tokenData: Data) -> Bool {
+        var code: SecCode?
+        let attrs: [String: Any] = [kSecGuestAttributeAudit as String: tokenData]
+        return SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess && code != nil
+    }
+
+    private static func resolveCodeIdentity(auditTokenData: Data) -> (executablePath: String?, signingIdentity: String?)? {
+        var code: SecCode?
+        let attrs: [String: Any] = [kSecGuestAttributeAudit as String: auditTokenData]
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess,
+              let code else {
+            return nil
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let staticCode else {
+            return nil
+        }
+
+        var pathURL: CFURL?
+        let execPath: String?
+        if SecCodeCopyPath(staticCode, [], &pathURL) == errSecSuccess, let url = pathURL as URL? {
+            execPath = url.path
+        } else {
+            execPath = nil
+        }
+
+        var infoCF: CFDictionary?
+        var signingIdentity: String?
+        if SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+           let info = infoCF as? [String: Any] {
+            var components: [String] = []
+            if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+                components.append("team=\(team)")
+            }
+            if let identifier = info[kSecCodeInfoIdentifier as String] as? String, !identifier.isEmpty {
+                components.append("id=\(identifier)")
+            }
+            if let cdhash = info[kSecCodeInfoUnique as String] as? Data, !cdhash.isEmpty {
+                let hex = cdhash.map { String(format: "%02x", $0) }.joined()
+                components.append("cd=\(hex)")
+            }
+            if !components.isEmpty {
+                signingIdentity = components.joined(separator: ",")
+            }
+        }
+        return (execPath, signingIdentity)
     }
 
     private static func processPath(pid: pid_t) -> String? {
@@ -235,6 +331,7 @@ public enum SSHDeviceOwnerAuth {
         context externalContext: BiometricContextBox?
     ) async -> SSHPresenceAuthResult {
         let box = externalContext ?? BiometricContextBox()
+        defer { box.invalidate() }
         box.context.touchIDAuthenticationAllowableReuseDuration = 0
         var error: NSError?
         let policy: LAPolicy
@@ -246,8 +343,6 @@ public enum SSHDeviceOwnerAuth {
             policy = .deviceOwnerAuthenticationWithBiometricsOrCompanion
         } else if box.context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
             policy = .deviceOwnerAuthentication
-        } else if box.context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
-            policy = .deviceOwnerAuthenticationWithBiometrics
         } else {
             return .failed
         }

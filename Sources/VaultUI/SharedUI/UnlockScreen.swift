@@ -33,6 +33,8 @@ public struct UnlockScreen: View {
     @State private var hasAttemptedAutoBiometrics = false
     @State private var successCount = 0
     @State private var failCount = 0
+    @State private var passwordUnlockTask: Task<Void, Never>?
+    @State private var unlockExitTask: Task<Void, Never>?
     #if os(macOS)
     @State private var macBiometrics = MacEmbeddedBiometricController()
     @State private var macHostWindow: NSWindow?
@@ -75,24 +77,26 @@ public struct UnlockScreen: View {
         .sensoryFeedback(.error, trigger: failCount)
         .alert(Text("Sign Out?", bundle: .module), isPresented: $showSignOutAlert) {
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
-            Button(role: .destructive) { onSignOut() } label: { Text("Sign Out", bundle: .module) }
+            Button(role: .destructive) {
+                password = ""
+                passwordUnlockTask?.cancel()
+                passwordUnlockTask = nil
+                unlockExitTask?.cancel()
+                unlockExitTask = nil
+                cancelBiometricAttempt()
+                onSignOut()
+            } label: { Text("Sign Out", bundle: .module) }
         } message: {
-            Text(signOutConsequenceMessage)
+            Text(vaultSignOutConsequenceMessage())
         }
         .onDisappear {
+            password = ""
+            passwordUnlockTask?.cancel()
+            passwordUnlockTask = nil
+            unlockExitTask?.cancel()
+            unlockExitTask = nil
             cancelBiometricAttempt()
         }
-    }
-
-    private var signOutConsequenceMessage: String {
-        #if os(macOS)
-        String(localized: "The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .module)
-        #else
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            return String(localized: "The cached vault on this iPad will be removed. Any unsynced changes will be lost.", bundle: .module)
-        }
-        return String(localized: "The cached vault on this iPhone will be removed. Any unsynced changes will be lost.", bundle: .module)
-        #endif
     }
 
     // MARK: - iPhone & iPad Layout (`iPhone-Unlock` & `iPad-Unlock`)
@@ -303,6 +307,12 @@ public struct UnlockScreen: View {
                 password = ""
                 cancelBiometricAttempt()
             } else if !hasAttemptedAutoBiometrics && canUseBiometrics && !isBiometricAutoTriggerPaused && !showPasswordInput {
+                hasAttemptedAutoBiometrics = true
+                triggerBiometricUnlock()
+            }
+        }
+        .onChange(of: isBiometricAutoTriggerPaused) { _, paused in
+            if !paused && scenePhase == .active && !hasAttemptedAutoBiometrics && canUseBiometrics && !showPasswordInput {
                 hasAttemptedAutoBiometrics = true
                 triggerBiometricUnlock()
             }
@@ -525,6 +535,7 @@ public struct UnlockScreen: View {
             return .ignored
         }
         .onAppear {
+            macBiometrics.resetFallback()
             if !canUseBiometrics {
                 showPasswordInput = true
                 isPasswordFieldFocused = true
@@ -541,8 +552,17 @@ public struct UnlockScreen: View {
                     macBiometrics.resetRetries()
                     armMacTouchIDIfForeground()
                 }
-            } else if !macBiometrics.fallbackActive {
-                cancelBiometricAttempt()
+            } else {
+                password = ""
+                passwordFailed = false
+                if !macBiometrics.fallbackActive {
+                    cancelBiometricAttempt()
+                }
+            }
+        }
+        .onChange(of: isBiometricAutoTriggerPaused) { _, paused in
+            if !paused {
+                armMacTouchIDIfForeground()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -574,6 +594,9 @@ public struct UnlockScreen: View {
                     if !isWindowForeground, let window = macHostWindow {
                         NSApp.activate(ignoringOtherApps: true)
                         window.makeKeyAndOrderFront(nil)
+                        if macBiometrics.fallbackActive {
+                            startBiometricUnlock(automatic: false)
+                        }
                     } else {
                         startBiometricUnlock(automatic: false)
                     }
@@ -645,11 +668,9 @@ public struct UnlockScreen: View {
         startBiometricUnlock(automatic: false)
     }
 
-    private func startBiometricUnlock(automatic: Bool, preserveFailureLabel: Bool = false) {
+    private func startBiometricUnlock(automatic: Bool) {
         guard canUseBiometrics, !isUnlocking, !didUnlock else { return }
-        if !preserveFailureLabel {
-            biometricFailed = false
-        }
+        biometricFailed = false
         errorMessage = nil
 
         #if os(macOS)
@@ -678,10 +699,13 @@ public struct UnlockScreen: View {
             onOutcome: { outcome, _ in
                 switch outcome {
                 case .succeeded:
+                    guard !didUnlock else { return }
                     didUnlock = true
                     successCount &+= 1
-                    Task {
+                    unlockExitTask?.cancel()
+                    unlockExitTask = Task {
                         try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+                        guard !Task.isCancelled else { return }
                         onUnlocked?()
                     }
                 case .cancelled, .embeddedUnavailable:
@@ -711,10 +735,11 @@ public struct UnlockScreen: View {
             }
             do {
                 try await store.unlockWithBiometrics(context: box)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !didUnlock else { return }
                 didUnlock = true
                 successCount &+= 1
                 try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+                guard !Task.isCancelled else { return }
                 onUnlocked?()
             } catch let error as VaultCoreError {
                 guard !Task.isCancelled else { return }
@@ -736,21 +761,28 @@ public struct UnlockScreen: View {
     private func submitPassword() {
         guard !password.isEmpty, !isUnlocking, !didUnlock else { return }
         let candidate = password
+        password = ""
+        cancelBiometricAttempt()
         isUnlocking = true
         passwordFailed = false
         errorMessage = nil
 
-        Task {
+        passwordUnlockTask?.cancel()
+        passwordUnlockTask = Task {
+            defer {
+                isUnlocking = false
+                passwordUnlockTask = nil
+            }
             do {
                 try await store.unlockWithPassword(candidate)
-                isUnlocking = false
+                guard !Task.isCancelled, !didUnlock else { return }
                 didUnlock = true
                 successCount &+= 1
-                password = ""
                 try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+                guard !Task.isCancelled else { return }
                 onUnlocked?()
             } catch {
-                isUnlocking = false
+                guard !Task.isCancelled else { return }
                 passwordFailed = true
                 let mapped = VaultCoreError.map(error)
                 if mapped == .invalidCredentials {
@@ -762,9 +794,7 @@ public struct UnlockScreen: View {
                 if !reduceMotion {
                     try? await Task.sleep(for: .milliseconds(500))
                 }
-                if passwordFailed {
-                    password = ""
-                }
+                guard !Task.isCancelled else { return }
                 isPasswordFieldFocused = true
             }
         }

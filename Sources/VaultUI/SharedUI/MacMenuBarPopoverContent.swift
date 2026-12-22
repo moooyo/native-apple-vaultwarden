@@ -100,6 +100,7 @@ public struct MacMenuBarPopoverContent: View {
         .background(VaultTokens.Colors.groupedBackground)
         .onAppear {
             isPopoverVisible = true
+            biometrics.resetFallback()
             biometrics.resetRetries()
             armBiometricsIfForeground()
         }
@@ -169,11 +170,9 @@ public struct MacMenuBarPopoverContent: View {
         startBiometricUnlock(for: account, automatic: true)
     }
 
-    private func startBiometricUnlock(for account: AccountInfo, automatic: Bool, preserveError: Bool = false) {
+    private func startBiometricUnlock(for account: AccountInfo, automatic: Bool) {
         guard account.biometricUnlockEnabled && store.biometricAvailable, !biometrics.isRunning else { return }
-        if !preserveError {
-            unlockError = nil
-        }
+        unlockError = nil
         let useEmbedded = isPopoverVisible && isWindowForeground
         biometrics.start(
             automatic: automatic,
@@ -225,45 +224,51 @@ public struct MacMenuBarPopoverContent: View {
             if let error = unlockError { ErrorBannerView(message: error) }
 
             if account.biometricUnlockEnabled && store.biometricAvailable {
-                if isShowingEmbeddedTouchID(for: account), let box = biometrics.contextBox {
-                    VStack(spacing: 8) {
-                        MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
-                            .id(ObjectIdentifier(box.context))
-                            .frame(width: 64, height: 64)
-                            .transaction { $0.animation = nil }
-                            .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
+                Group {
+                    if isShowingEmbeddedTouchID(for: account), let box = biometrics.contextBox {
+                        VStack(spacing: 8) {
+                            MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
+                                .id(ObjectIdentifier(box.context))
+                                .frame(width: 64, height: 64)
+                                .transaction { $0.animation = nil }
+                                .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
 
-                        Text("Unlock with Touch ID", bundle: .module)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                } else {
-                    Button {
-                        biometrics.resetRetries()
-                        if !isWindowForeground, let window = hostWindow {
-                            NSApp.activate(ignoringOtherApps: true)
-                            window.makeKeyAndOrderFront(nil)
-                        } else {
-                            startBiometricUnlock(for: account, automatic: false)
-                        }
-                    } label: {
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            if biometrics.isRunning {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "touchid")
-                            }
                             Text("Unlock with Touch ID", bundle: .module)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
                         }
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    } else {
+                        Button {
+                            biometrics.resetRetries()
+                            if !isWindowForeground, let window = hostWindow {
+                                NSApp.activate(ignoringOtherApps: true)
+                                window.makeKeyAndOrderFront(nil)
+                                if biometrics.fallbackActive || !autoPromptBiometrics {
+                                    startBiometricUnlock(for: account, automatic: false)
+                                }
+                            } else {
+                                startBiometricUnlock(for: account, automatic: false)
+                            }
+                        } label: {
+                            HStack(spacing: VaultTokens.Spacing.sm) {
+                                if biometrics.isRunning {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "touchid")
+                                }
+                                Text("Unlock with Touch ID", bundle: .module)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .disabled(biometrics.isRunning)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.large)
-                    .disabled(biometrics.isRunning)
                 }
+                .vaultShake(trigger: shakeTrigger)
 
                 Button {
                     biometrics.cancel()

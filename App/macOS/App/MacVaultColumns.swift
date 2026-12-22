@@ -8,7 +8,6 @@ import VaultUI
 struct MacVaultListColumnView: View {
     let appState: MacAppState
     @Bindable var store: VaultStore
-    let account: AccountInfo
     var isSidebarCollapsed: Bool = false
 
     var body: some View {
@@ -20,41 +19,10 @@ struct MacVaultListColumnView: View {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
                     if appState.sidebarSelection == .trash {
-                        Button(role: .destructive) {
-                            store.activeDialog = .emptyTrash(count: store.trashedCount)
-                        } label: {
-                            Text("Empty Trash…", bundle: .vaultUI)
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.small)
-                        .disabled(displayed.isEmpty)
+                        emptyTrashButton(compact: true)
                     } else {
-                        Menu {
-                            Picker(selection: $store.sortOrder) {
-                                ForEach(VaultSortOrder.allCases) { order in
-                                    Text(order.titleKey, bundle: .vaultUI).tag(order)
-                                }
-                            } label: {
-                                Text("Sort By", bundle: .vaultUI)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(width: 26, height: 24)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .help(Text("Sort Items", bundle: .vaultUI))
-
-                        Button { appState.beginCreatingNewItem() } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .medium))
-                                .frame(width: 26, height: 24)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(Text("New Item (⌘N)", bundle: .vaultUI))
+                        sortOrderMenu(compact: true)
+                        newItemButton(compact: true)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -83,37 +51,89 @@ struct MacVaultListColumnView: View {
             if !isSidebarCollapsed {
                 if appState.sidebarSelection == .trash {
                     ToolbarItem(placement: .primaryAction) {
-                        Button(role: .destructive) {
-                            store.activeDialog = .emptyTrash(count: store.trashedCount)
-                        } label: {
-                            Text("Empty Trash…", bundle: .vaultUI)
-                        }
-                        .disabled(displayed.isEmpty)
-                        .help(Text("Empty Trash", bundle: .vaultUI))
+                        emptyTrashButton(compact: false)
                     }
                 } else if appState.sidebarSelection != .archive {
                     ToolbarItemGroup(placement: .primaryAction) {
-                        Menu {
-                            Picker(selection: $store.sortOrder) {
-                                ForEach(VaultSortOrder.allCases) { order in
-                                    Text(order.titleKey, bundle: .vaultUI).tag(order)
-                                }
-                            } label: {
-                                Text("Sort By", bundle: .vaultUI)
-                            }
-                        } label: {
-                            Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
-                        }
-                        .menuIndicator(.hidden)
-                        .help(Text("Sort Items", bundle: .vaultUI))
-
-                        Button { appState.beginCreatingNewItem() } label: {
-                            Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
-                        }
-                        .help(Text("New Item (⌘N)", bundle: .vaultUI))
+                        sortOrderMenu(compact: false)
+                        newItemButton(compact: false)
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyTrashButton(compact: Bool) -> some View {
+        let button = Button(role: .destructive) {
+            store.activeDialog = .emptyTrash(count: store.trashedCount)
+        } label: {
+            if compact {
+                Text("Empty Trash…", bundle: .vaultUI)
+                    .font(.system(size: 12, weight: .medium))
+            } else {
+                Text("Empty Trash…", bundle: .vaultUI)
+            }
+        }
+        .disabled(store.trashedCount == 0)
+        .help(Text("Empty Trash", bundle: .vaultUI))
+
+        if compact {
+            button
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+        } else {
+            button
+        }
+    }
+
+    @ViewBuilder
+    private func sortOrderMenu(compact: Bool) -> some View {
+        let menu = Menu {
+            Picker(selection: $store.sortOrder) {
+                ForEach(VaultSortOrder.allCases) { order in
+                    Text(order.titleKey, bundle: .vaultUI).tag(order)
+                }
+            } label: {
+                Text("Sort By", bundle: .vaultUI)
+            }
+        } label: {
+            if compact {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 26, height: 24)
+            } else {
+                Label { Text("Sort", bundle: .vaultUI) } icon: { Image(systemName: "arrow.up.arrow.down") }
+            }
+        }
+        .menuIndicator(.hidden)
+        .help(Text("Sort Items", bundle: .vaultUI))
+
+        if compact {
+            menu.menuStyle(.borderlessButton)
+        } else {
+            menu
+        }
+    }
+
+    @ViewBuilder
+    private func newItemButton(compact: Bool) -> some View {
+        let button = Button { appState.beginCreatingNewItem() } label: {
+            if compact {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 26, height: 24)
+            } else {
+                Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+            }
+        }
+        .help(Text("New Item (⌘N)", bundle: .vaultUI))
+
+        if compact {
+            button.buttonStyle(.borderless)
+        } else {
+            button
         }
     }
 
@@ -174,41 +194,35 @@ struct MacVaultListColumnView: View {
 
     @ViewBuilder
     private func bulkContextMenu(ids: Set<String>) -> some View {
-        let count = ids.count
+        let summary = MacBulkSelectionSummary(store: store, selectedIDs: ids)
         let busy = store.isMutating
-        if appState.sidebarSelection == .trash {
-            Button { Task { await store.bulkRestore(ids: ids) } } label: { Text("Restore \(count) Items", bundle: .vaultUI) }
+
+        if summary.allTrashed {
+            let count = summary.trashedItems.count
+            Button { Task { await store.bulkRestore(ids: summary.trashedIDs) } } label: { Text("Restore \(count) Items", bundle: .vaultUI) }
                 .disabled(busy)
             Button(role: .destructive) {
-                let items = ids.compactMap { store.item(for: $0) }
-                if !items.isEmpty { store.activeDialog = .bulkPermanentDelete(items) }
+                store.activeDialog = .bulkPermanentDelete(summary.trashedItems)
             } label: { Text("Delete \(count) Items Permanently…", bundle: .vaultUI) }
             .disabled(busy)
-        } else {
+        } else if !summary.nonTrashedItems.isEmpty {
+            let count = summary.nonTrashedItems.count
             Menu {
-                Button { Task { await store.bulkMove(ids: ids, toFolderID: nil) } } label: { Text("No Folder", bundle: .vaultUI) }
-                    .disabled(busy)
-                if !store.folders.isEmpty {
-                    Divider()
-                    ForEach(store.folders) { folder in
-                        Button(folder.name) { Task { await store.bulkMove(ids: ids, toFolderID: folder.id) } }
-                            .disabled(busy)
-                    }
-                }
+                MacBulkFolderMenuContent(store: store, ids: summary.nonTrashedIDs, disabled: busy)
             } label: { Text("Move \(count) Items to Folder", bundle: .vaultUI) }
             .disabled(busy)
 
-            if appState.sidebarSelection == .archive {
-                Button { Task { await store.bulkArchive(ids: ids, archived: false) } } label: { Text("Unarchive \(count) Items", bundle: .vaultUI) }
+            if summary.allArchived {
+                Button { Task { await store.bulkArchive(ids: summary.nonTrashedIDs, archived: false) } } label: { Text("Unarchive \(count) Items", bundle: .vaultUI) }
                     .disabled(busy)
             } else {
-                Button { Task { await store.bulkArchive(ids: ids, archived: true) } } label: { Text("Archive \(count) Items", bundle: .vaultUI) }
+                Button { Task { await store.bulkArchive(ids: summary.nonTrashedIDs, archived: true) } } label: { Text("Archive \(count) Items", bundle: .vaultUI) }
                     .disabled(busy)
             }
 
             Divider()
 
-            Button(role: .destructive) { Task { await store.bulkTrash(ids: ids) } } label: { Text("Move \(count) Items to Trash", bundle: .vaultUI) }
+            Button(role: .destructive) { Task { await store.bulkTrash(ids: summary.nonTrashedIDs) } } label: { Text("Move \(count) Items to Trash", bundle: .vaultUI) }
                 .disabled(busy)
         }
     }
@@ -231,7 +245,7 @@ struct MacVaultListColumnView: View {
                     )
                 } label: { Text("Copy Username", bundle: .vaultUI) }
             }
-            if item.type == .login {
+            if item.hasPassword {
                 Button { store.copyPassword(for: item) } label: { Text("Copy Password", bundle: .vaultUI) }
             }
             if item.hasValidTOTP {
@@ -266,7 +280,6 @@ struct MacVaultListColumnView: View {
 struct MacVaultDetailColumnView: View {
     let appState: MacAppState
     let store: VaultStore
-    let account: AccountInfo
     var toolbarSearch: MacToolbarSearchConfig? = nil
 
     var body: some View {
@@ -281,18 +294,13 @@ struct MacVaultDetailColumnView: View {
         case .generator:
             GeneratorScreen(store: store)
         case .send:
-            SendScreen(store: store)
+            SendScreen(store: store, newSendTrigger: appState.newSendCommandTrigger)
+                .onAppear { appState.setSendScreenMounted(true) }
+                .onDisappear { appState.setSendScreenMounted(false) }
         default:
             if store.selectedCipherIDs.count > 1 {
-                MacBulkSelectionDetailView(appState: appState, store: store, selectedIDs: store.selectedCipherIDs)
-                    .toolbar {
-                        ToolbarSpacer(.flexible, placement: .primaryAction)
-                        if let search = toolbarSearch {
-                            ToolbarItem(placement: .primaryAction) {
-                                MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
-                            }
-                        }
-                    }
+                MacBulkSelectionDetailView(store: store, selectedIDs: store.selectedCipherIDs)
+                    .macDetailToolbarSearch(toolbarSearch)
             } else if let selectedID = store.selectedCipherID {
                 ItemDetailScreen(
                     store: store,
@@ -300,24 +308,85 @@ struct MacVaultDetailColumnView: View {
                     infoCommandTrigger: appState.infoCommandTrigger,
                     editCommandTrigger: appState.editCommandTrigger,
                     macToolbarSearch: toolbarSearch,
-                    onEdit: { cipher, repromptPassword in
-                        appState.beginEditing(cipher: cipher, repromptPassword: repromptPassword)
-                    },
                     onCloned: { clonedID in
                         appState.selectClonedItem(clonedID)
+                    },
+                    autoOpenEdit: appState.pendingAutoOpenEditCipherID == selectedID,
+                    onAutoOpenEditConsumed: {
+                        if appState.pendingAutoOpenEditCipherID == selectedID {
+                            appState.pendingAutoOpenEditCipherID = nil
+                        }
+                    },
+                    autoOpenInfo: appState.pendingAutoOpenInfoCipherID == selectedID,
+                    onAutoOpenInfoConsumed: {
+                        if appState.pendingAutoOpenInfoCipherID == selectedID {
+                            appState.pendingAutoOpenInfoCipherID = nil
+                        }
                     }
                 )
             } else {
                 ContentUnavailableView {
                     Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
                 }
-                .toolbar {
-                    ToolbarSpacer(.flexible, placement: .primaryAction)
-                    if let search = toolbarSearch {
-                        ToolbarItem(placement: .primaryAction) {
-                            MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
-                        }
-                    }
+                .macDetailToolbarSearch(toolbarSearch)
+            }
+        }
+    }
+}
+
+// MARK: - Shared Bulk Selection & Toolbar Helpers
+
+/// Resolves bulk-selection eligibility strictly from each selected item's actual state (`isTrashed`/`isArchived`)
+/// so cross-scope selection can never trigger permanent deletion on active or archived items.
+@MainActor
+private struct MacBulkSelectionSummary {
+    let items: [VaultItemIndex]
+    let trashedItems: [VaultItemIndex]
+    let nonTrashedItems: [VaultItemIndex]
+    let trashedIDs: Set<String>
+    let nonTrashedIDs: Set<String>
+    let allTrashed: Bool
+    let allArchived: Bool
+
+    init(store: VaultStore, selectedIDs: Set<String>) {
+        let resolved = selectedIDs.compactMap { store.item(for: $0) }
+        let trashed = resolved.filter(\.isTrashed)
+        let nonTrashed = resolved.filter { !$0.isTrashed }
+        self.items = resolved
+        self.trashedItems = trashed
+        self.nonTrashedItems = nonTrashed
+        self.trashedIDs = Set(trashed.map(\.id))
+        self.nonTrashedIDs = Set(nonTrashed.map(\.id))
+        self.allTrashed = !resolved.isEmpty && trashed.count == resolved.count
+        self.allArchived = !nonTrashed.isEmpty && nonTrashed.allSatisfy(\.isArchived)
+    }
+}
+
+private struct MacBulkFolderMenuContent: View {
+    let store: VaultStore
+    let ids: Set<String>
+    var disabled: Bool = false
+
+    var body: some View {
+        Button { Task { await store.bulkMove(ids: ids, toFolderID: nil) } } label: { Text("No Folder", bundle: .vaultUI) }
+            .disabled(disabled)
+        if !store.folders.isEmpty {
+            Divider()
+            ForEach(store.folders) { folder in
+                Button(folder.name) { Task { await store.bulkMove(ids: ids, toFolderID: folder.id) } }
+                    .disabled(disabled)
+            }
+        }
+    }
+}
+
+private extension View {
+    func macDetailToolbarSearch(_ search: MacToolbarSearchConfig?) -> some View {
+        toolbar {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            if let search {
+                ToolbarItem(placement: .primaryAction) {
+                    MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
                 }
             }
         }
@@ -325,14 +394,12 @@ struct MacVaultDetailColumnView: View {
 }
 
 private struct MacBulkSelectionDetailView: View {
-    let appState: MacAppState
     let store: VaultStore
     let selectedIDs: Set<String>
 
-    private var isTrashScope: Bool { appState.sidebarSelection == .trash }
-    private var isArchiveScope: Bool { appState.sidebarSelection == .archive }
-
     var body: some View {
+        let summary = MacBulkSelectionSummary(store: store, selectedIDs: selectedIDs)
+
         VStack(spacing: VaultTokens.Spacing.lg) {
             Image(systemName: "checklist")
                 .font(.largeTitle)
@@ -340,7 +407,7 @@ private struct MacBulkSelectionDetailView: View {
                 .accessibilityHidden(true)
 
             VStack(spacing: VaultTokens.Spacing.xs) {
-                Text("\(selectedIDs.count) Items Selected", bundle: .vaultUI).font(VaultTokens.Typography.title)
+                Text("\(summary.items.count) Items Selected", bundle: .vaultUI).font(VaultTokens.Typography.title)
                 Text("Apply a bulk action to all selected vault items.", bundle: .vaultUI)
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)
@@ -350,30 +417,23 @@ private struct MacBulkSelectionDetailView: View {
                 ProgressView { Text("Applying bulk action…", bundle: .vaultUI) }
             } else {
                 VStack(spacing: VaultTokens.Spacing.sm) {
-                    if isTrashScope {
-                        Button { Task { await store.bulkRestore(ids: selectedIDs) } } label: {
+                    if summary.allTrashed {
+                        Button { Task { await store.bulkRestore(ids: summary.trashedIDs) } } label: {
                             Label { Text("Restore Selected Items", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
                                 .frame(maxWidth: 260)
                         }
                         .buttonStyle(.borderedProminent)
 
                         Button(role: .destructive) {
-                            let items = selectedIDs.compactMap { store.item(for: $0) }
-                            if !items.isEmpty { store.activeDialog = .bulkPermanentDelete(items) }
+                            store.activeDialog = .bulkPermanentDelete(summary.trashedItems)
                         } label: {
                             Label { Text("Delete Permanently…", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
                                 .frame(maxWidth: 260)
                         }
                         .buttonStyle(.bordered)
-                    } else {
+                    } else if !summary.nonTrashedItems.isEmpty {
                         Menu {
-                            Button { Task { await store.bulkMove(ids: selectedIDs, toFolderID: nil) } } label: { Text("No Folder", bundle: .vaultUI) }
-                            if !store.folders.isEmpty {
-                                Divider()
-                                ForEach(store.folders) { folder in
-                                    Button(folder.name) { Task { await store.bulkMove(ids: selectedIDs, toFolderID: folder.id) } }
-                                }
-                            }
+                            MacBulkFolderMenuContent(store: store, ids: summary.nonTrashedIDs)
                         } label: {
                             Label { Text("Move to Folder…", bundle: .vaultUI) } icon: { Image(systemName: "folder") }
                                 .frame(maxWidth: 260)
@@ -381,15 +441,15 @@ private struct MacBulkSelectionDetailView: View {
                         .buttonStyle(.borderedProminent)
 
                         Button {
-                            Task { await store.bulkArchive(ids: selectedIDs, archived: !isArchiveScope) }
+                            Task { await store.bulkArchive(ids: summary.nonTrashedIDs, archived: !summary.allArchived) }
                         } label: {
-                            Label { Text(isArchiveScope ? "Unarchive Selected" : "Archive Selected", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                            Label { Text(summary.allArchived ? "Unarchive Selected" : "Archive Selected", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                                 .frame(maxWidth: 260)
                         }
                         .buttonStyle(.bordered)
 
                         Button(role: .destructive) {
-                            Task { await store.bulkTrash(ids: selectedIDs) }
+                            Task { await store.bulkTrash(ids: summary.nonTrashedIDs) }
                         } label: {
                             Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                                 .frame(maxWidth: 260)

@@ -12,8 +12,9 @@ public struct RevisionTimestamp: Codable, Sendable, Equatable {
     }
 
     public init(date: Date) {
-        self.rawValue = BitwardenJSON.formatISO8601Date(date)
-        self.date = date
+        let formatted = BitwardenJSON.formatISO8601Date(date)
+        self.rawValue = formatted
+        self.date = BitwardenJSON.parseISO8601Date(formatted) ?? date
     }
 
     public init(from decoder: any Decoder) throws {

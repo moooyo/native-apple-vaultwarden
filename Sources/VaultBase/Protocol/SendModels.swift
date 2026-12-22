@@ -222,14 +222,26 @@ public struct SendRequest: Encodable, Sendable, Equatable {
 
 /// Step-1 response from `POST /api/sends/file/v2`.
 public struct SendFileUploadResponse: Codable, Sendable, Equatable {
-    public let url: String
+    public let url: URL?
     public let fileUploadType: Int
     public let sendResponse: SendResponse
 
-    public init(url: String, fileUploadType: Int, sendResponse: SendResponse) {
+    public init(url: URL? = nil, fileUploadType: Int, sendResponse: SendResponse) {
         self.url = url
         self.fileUploadType = fileUploadType
         self.sendResponse = sendResponse
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.fileUploadType = try container.decode(Int.self, forKey: .fileUploadType)
+        self.sendResponse = try container.decode(SendResponse.self, forKey: .sendResponse)
+        if let rawURL = try container.decodeIfPresent(String.self, forKey: .url) {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.url = trimmed.isEmpty ? nil : URL(string: trimmed)
+        } else {
+            self.url = nil
+        }
     }
 }
 
@@ -346,5 +358,63 @@ public struct SendDraft: Sendable, Equatable {
         self.password = password
         self.disabled = disabled
         self.hideEmail = hideEmail
+    }
+}
+
+// MARK: - Secret-Redacted Descriptions & Mirrors
+
+extension SendRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "SendRequest(type: \(type), hasPassword: \(password != nil), disabled: \(disabled))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "type": type,
+            "key": "<redacted>",
+            "password": password == nil ? "nil" : "<redacted>",
+            "disabled": disabled,
+        ])
+    }
+}
+
+extension SendSummary: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "SendSummary(id: \(id), type: \(type), hasPassword: \(hasPassword), disabled: \(disabled), shareURL: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "id": id,
+            "type": type,
+            "hasPassword": hasPassword,
+            "disabled": disabled,
+            "text": text == nil ? "nil" : "<redacted>",
+            "notes": notes == nil ? "nil" : "<redacted>",
+            "shareURL": "<redacted>",
+        ])
+    }
+}
+
+extension SendDraft: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "SendDraft(id: \(id ?? "nil"), type: \(type), hasPassword: \(password != nil), disabled: \(disabled))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "id": id ?? "nil",
+            "type": type,
+            "text": "<redacted>",
+            "notes": "<redacted>",
+            "password": password == nil ? "nil" : "<redacted>",
+            "disabled": disabled,
+        ])
     }
 }

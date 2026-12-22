@@ -42,6 +42,7 @@ public struct VaultToastBanner: View {
                 .padding(.horizontal, VaultTokens.Spacing.lg)
                 .padding(.vertical, VaultTokens.Spacing.sm)
                 .glassEffect(.regular, in: accessibilityShape)
+                .contentShape(accessibilityShape)
             } else {
                 HStack(spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "checkmark.circle.fill")
@@ -68,9 +69,10 @@ public struct VaultToastBanner: View {
                 .frame(minHeight: 44)
                 #endif
                 .glassEffect(.regular, in: Capsule())
+                .contentShape(Capsule())
             }
         }
-        .contentShape(Capsule())
+        .privacySensitive()
         .onTapGesture {
             if onUndo == nil { onDismiss() }
         }
@@ -115,20 +117,17 @@ public struct VaultToastRequest: Identifiable, Sendable {
     public let message: String
     public let undoTitle: String?
     public let onUndo: (@MainActor @Sendable () -> Void)?
-    public let onDismiss: (@MainActor @Sendable () -> Void)?
 
     public init(
         id: UUID = UUID(),
         message: String,
         undoTitle: String? = nil,
-        onUndo: (@MainActor @Sendable () -> Void)? = nil,
-        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+        onUndo: (@MainActor @Sendable () -> Void)? = nil
     ) {
         self.id = id
         self.message = message
         self.undoTitle = undoTitle
         self.onUndo = onUndo
-        self.onDismiss = onDismiss
     }
 }
 
@@ -136,25 +135,27 @@ public struct VaultToastRequest: Identifiable, Sendable {
 @Observable
 public final class VaultToastCoordinator {
     public private(set) var activeToast: VaultToastRequest?
-    private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored private var dismissTask: Task<Void, Never>?
 
     public init() {}
+
+    isolated deinit {
+        dismissTask?.cancel()
+    }
 
     public func show(
         message: String,
         id: UUID = UUID(),
         undoTitle: String? = nil,
         duration: Duration? = nil,
-        onUndo: (@MainActor @Sendable () -> Void)? = nil,
-        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+        onUndo: (@MainActor @Sendable () -> Void)? = nil
     ) {
         dismissTask?.cancel()
         let request = VaultToastRequest(
             id: id,
             message: message,
             undoTitle: undoTitle,
-            onUndo: onUndo,
-            onDismiss: onDismiss
+            onUndo: onUndo
         )
         activeToast = request
         VaultAccessibility.announce(message)
@@ -170,7 +171,6 @@ public final class VaultToastCoordinator {
             guard !Task.isCancelled, let self else { return }
             if self.activeToast?.id == request.id {
                 self.activeToast = nil
-                request.onDismiss?()
             }
         }
     }
@@ -179,9 +179,7 @@ public final class VaultToastCoordinator {
         if let id, activeToast?.id != id { return }
         dismissTask?.cancel()
         dismissTask = nil
-        let previous = activeToast
         activeToast = nil
-        previous?.onDismiss?()
     }
 }
 

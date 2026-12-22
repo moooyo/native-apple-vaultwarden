@@ -17,6 +17,10 @@ struct MacMenuBarPopoverView: View {
             onGenerateAndCopyPassword: { appState.generateAndCopyPassword(showToast: false) },
             onOpenMainWindow: openMainWindow
         )
+        .onAppear {
+            guard store.isUnlocked else { return }
+            Task { _ = await store.engine.reloadFromDatabaseIfStale() }
+        }
     }
 
     private func openMainWindow() {

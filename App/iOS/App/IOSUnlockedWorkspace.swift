@@ -33,28 +33,52 @@ struct IOSUnlockedWorkspace: View {
 
     @State private var selectedTab: IOSDestination = .vault
     @State private var editSheetToken: EditSheetToken?
-    @State private var cachedAvatarImage: UIImage?
-    @State private var cachedAvatarKey: String = ""
+    @State private var deferredEditTask: Task<Void, Never>?
 
     private static let sidebarCipherTypes: [CipherType] = [.login, .card, .identity, .secureNote, .sshKey]
 
-    private func presentEdit(_ presentation: IOSEditPresentation) {
-        editSheetToken?.viewModel.clear()
+    private func makeEditToken(for presentation: IOSEditPresentation) -> EditSheetToken {
         switch presentation {
         case .create(let type, let folderID):
-            editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID))
+            return EditSheetToken(viewModel: ItemEditViewModel(store: store, type: type, folderID: folderID))
         case .edit(let cipher, let repromptPassword):
-            editSheetToken = EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
+            return EditSheetToken(viewModel: ItemEditViewModel(store: store, existing: cipher, repromptPassword: repromptPassword))
         }
     }
 
+    private func presentEdit(_ presentation: IOSEditPresentation) {
+        deferredEditTask?.cancel()
+        deferredEditTask = nil
+        editSheetToken?.viewModel.clear()
+
+        if store.pendingReprompt != nil {
+            // Defer modal presentation until `RepromptPasswordSheet` clears and completes its
+            // UIKit dismissal transition so `ItemEditSheet` is never dropped.
+            deferredEditTask = Task { @MainActor in
+                while store.pendingReprompt != nil && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, store.isUnlocked, store.pendingReprompt == nil else { return }
+                editSheetToken = makeEditToken(for: presentation)
+                deferredEditTask = nil
+            }
+            return
+        }
+
+        editSheetToken = makeEditToken(for: presentation)
+    }
+
     private func vaultTabContent(
+        destination: IOSDestination,
         scopedQuery: VaultQuery? = nil,
         forcedTitleKey: LocalizedStringKey? = nil,
         forcedVerbatimTitle: String? = nil
     ) -> some View {
         IOSVaultTab(
             store: store,
+            isActiveTab: selectedTab == destination,
             scopedQuery: scopedQuery,
             forcedTitleKey: forcedTitleKey,
             forcedVerbatimTitle: forcedVerbatimTitle,
@@ -80,7 +104,6 @@ struct IOSUnlockedWorkspace: View {
         }
         .onChange(of: selectedTab) { _, _ in
             onActivity()
-            refreshAvatarCacheIfNeeded()
         }
         .onChange(of: horizontalSizeClass) { _, newClass in
             if newClass != .regular, selectedTab.isSidebarOnly {
@@ -93,40 +116,20 @@ struct IOSUnlockedWorkspace: View {
                 selectedTab = .vault
             }
         }
-        .onAppear {
-            refreshAvatarCacheIfNeeded()
+        .onDisappear {
+            deferredEditTask?.cancel()
+            deferredEditTask = nil
         }
-        .onChange(of: store.activeAccount?.email) { _, _ in
-            refreshAvatarCacheIfNeeded()
-        }
-        .onChange(of: store.activeAccount?.name) { _, _ in
-            refreshAvatarCacheIfNeeded()
-        }
+        .vaultToastHost(coordinator: store.toastCoordinator)
         .vaultItemEditSheet(token: $editSheetToken, store: store)
         .workspaceAlertsAndReprompt(store: store, isActive: true)
-    }
-
-    private var currentAvatarKey: String {
-        "\(store.activeAccount?.email ?? "OV")|\(store.activeAccount?.name ?? "")|\(selectedTab == .account)"
-    }
-
-    private func refreshAvatarCacheIfNeeded() {
-        let key = currentAvatarKey
-        guard key != cachedAvatarKey || cachedAvatarImage == nil else { return }
-        cachedAvatarKey = key
-        cachedAvatarImage = AccountInitialsAvatar.renderTabImage(
-            email: store.activeAccount?.email ?? "OV",
-            name: store.activeAccount?.name,
-            size: 30,
-            isSelected: selectedTab == .account
-        )
     }
 
     private var tabViewContent: some View {
         TabView(selection: $selectedTab) {
             // 1. Vault (no tab-bar notification badge per HANDOFF §8 & Main.dc.html)
             Tab(value: IOSDestination.vault) {
-                vaultTabContent()
+                vaultTabContent(destination: .vault)
             } label: {
                 Label { Text("Vault", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield.fill") }
             }
@@ -146,7 +149,6 @@ struct IOSUnlockedWorkspace: View {
                             presentEdit(.edit(cipher: cipher, repromptPassword: pw))
                         }
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             } label: {
                 Label { Text("Codes", bundle: .vaultUI) } icon: { Image(systemName: "clock.fill") }
@@ -156,11 +158,9 @@ struct IOSUnlockedWorkspace: View {
             Tab(value: IOSDestination.send) {
                 if horizontalSizeClass == .regular {
                     SendScreen(store: store)
-                        .vaultToastHost(coordinator: store.toastCoordinator)
                 } else {
                     NavigationStack {
                         SendScreen(store: store)
-                            .vaultToastHost(coordinator: store.toastCoordinator)
                     }
                 }
             } label: {
@@ -171,7 +171,6 @@ struct IOSUnlockedWorkspace: View {
             Tab(value: IOSDestination.generator) {
                 NavigationStack {
                     GeneratorScreen(store: store)
-                        .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             } label: {
                 Label { Text("Generator", bundle: .vaultUI) } icon: { Image(systemName: "sparkles") }
@@ -185,11 +184,10 @@ struct IOSUnlockedWorkspace: View {
                         onLock: { Task { await store.lock() } },
                         onSignOut: { Task { await store.signOut() } }
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             } label: {
                 Image(
-                    uiImage: cachedAvatarImage ?? AccountInitialsAvatar.renderTabImage(
+                    uiImage: AccountInitialsAvatar.renderTabImage(
                         email: store.activeAccount?.email ?? "OV",
                         name: store.activeAccount?.name,
                         size: 30,
@@ -207,6 +205,7 @@ struct IOSUnlockedWorkspace: View {
                     ForEach(Self.sidebarCipherTypes, id: \.self) { cipherType in
                         Tab(value: IOSDestination.type(cipherType)) {
                             vaultTabContent(
+                                destination: .type(cipherType),
                                 scopedQuery: VaultQuery(scope: .active, type: cipherType),
                                 forcedTitleKey: cipherType.localizationKey
                             )
@@ -225,6 +224,7 @@ struct IOSUnlockedWorkspace: View {
                     ForEach(store.folders) { folder in
                         Tab(folder.name, systemImage: "folder", value: IOSDestination.folder(folder.id)) {
                             vaultTabContent(
+                                destination: .folder(folder.id),
                                 scopedQuery: VaultQuery(scope: .active, folder: .folder(folder.id)),
                                 forcedVerbatimTitle: folder.name
                             )
@@ -235,6 +235,7 @@ struct IOSUnlockedWorkspace: View {
 
                     Tab(value: IOSDestination.unfiled) {
                         vaultTabContent(
+                            destination: .unfiled,
                             scopedQuery: VaultQuery(scope: .active, folder: .unfiled),
                             forcedTitleKey: "No Folder"
                         )
@@ -247,7 +248,10 @@ struct IOSUnlockedWorkspace: View {
                     Text("Folders", bundle: .vaultUI)
                 }
                 .sectionActions {
-                    Button { store.beginCreateFolder() } label: {
+                    Button {
+                        onActivity()
+                        store.beginCreateFolder()
+                    } label: {
                         Label { Text("New Folder", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
                     }
                 }
@@ -256,6 +260,7 @@ struct IOSUnlockedWorkspace: View {
                 TabSection {
                     Tab(value: IOSDestination.archived) {
                         vaultTabContent(
+                            destination: .archived,
                             scopedQuery: VaultQuery(scope: .archived),
                             forcedTitleKey: "Archive"
                         )
@@ -267,6 +272,7 @@ struct IOSUnlockedWorkspace: View {
 
                     Tab(value: IOSDestination.trashed) {
                         vaultTabContent(
+                            destination: .trashed,
                             scopedQuery: VaultQuery(scope: .trashed),
                             forcedTitleKey: "Trash"
                         )

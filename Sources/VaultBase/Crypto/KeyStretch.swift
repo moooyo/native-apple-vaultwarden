@@ -25,10 +25,26 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
     }
 
     public init(combined: SecretBox) throws {
-        guard combined.count == 64 else {
-            throw CryptoError.invalidKeyLength
+        let copy = SecretBox(count: 64)
+        try combined.withLiveBytes { bytes in
+            guard bytes.count == 64 else {
+                throw CryptoError.invalidKeyLength
+            }
+            copy.withUnsafeMutableBytes { dst in
+                dst.copyMemory(from: bytes)
+            }
         }
-        storage = combined.isolatedCopy()
+        storage = copy
+    }
+
+    /// Takes ownership of a live 64-byte `SecretBox` without allocating an extra copy.
+    public init(taking box: SecretBox) throws {
+        try box.withLiveBytes { bytes in
+            guard bytes.count == 64 else {
+                throw CryptoError.invalidKeyLength
+            }
+        }
+        self.storage = box
     }
 
     fileprivate init(encryptionKey: SymmetricKey, authenticationKey: SymmetricKey) {
@@ -85,6 +101,9 @@ public enum KeyStretch {
     /// Bitwarden stretched master key: HKDF-Expand("enc", 32) || HKDF-Expand("mac", 32).
     public static func stretchMasterKey(_ masterKey: SecretBox) throws -> SymmetricCryptoKey {
         try masterKey.withLiveBytes { bytes in
+            guard bytes.count == 32 else {
+                throw CryptoError.invalidKeyLength
+            }
             let prk = SymmetricKey(data: bytes)
             let enc = HKDF<SHA256>.expand(
                 pseudoRandomKey: prk,

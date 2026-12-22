@@ -32,7 +32,9 @@ public enum LogRedaction {
         let definitions: [(pattern: String, template: String)] = [
             (#"\b[0-9]\.[A-Za-z0-9+/=]{12,}(?:\|[A-Za-z0-9+/=]+)*"#, placeholder),
             (#"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"#, placeholder),
-            (#"(?i)\b(access_token|refresh_token|twoFactorToken)=[^&\s"'<>]+"#, "$1=\(placeholder)"),
+            (#"(?i)"(access_token|refresh_token|twoFactorToken|masterPasswordHash|password)"\s*:\s*"(?:[^"\\]|\\.)*""#, "\"$1\":\"\(placeholder)\""),
+            (#"(?i)\b(access_token|refresh_token|twoFactorToken|masterPasswordHash|password)=[^&\s"'<>]+"#, "$1=\(placeholder)"),
+            (#"(?i)(#/send/[A-Za-z0-9\-_]+/)[A-Za-z0-9\-_+/=]+"#, "$1\(placeholder)"),
             (#"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"#, placeholder),
             (#"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}"#, placeholder),
         ]

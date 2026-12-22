@@ -24,12 +24,14 @@ struct IOSFolderDetailView: View {
     }
 
     var body: some View {
+        let folderItems = items
+
         List {
-            if items.isEmpty {
+            if folderItems.isEmpty {
                 Text("No items in this folder", bundle: .vaultUI)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(items) { item in
+                ForEach(folderItems) { item in
                     NavigationLink(value: IOSVaultRoute.item(item.id)) {
                         VaultItemRow(
                             summary: item,
@@ -66,10 +68,16 @@ struct IOSFolderDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let folder {
                     Menu {
-                        Button { store.beginRenameFolder(folder) } label: {
+                        Button {
+                            onActivity()
+                            store.beginRenameFolder(folder)
+                        } label: {
                             Label { Text("Rename…", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
                         }
-                        Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.beginDeleteFolder(folder)
+                        } label: {
                             Label { Text("Delete Folder…", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                         }
                     } label: {
@@ -99,7 +107,8 @@ struct IOSFolderDetailView: View {
 /// - Compact muted empty rows without extraneous explanatory copy
 struct IOSCombinedTrashAndArchiveView: View {
     let store: VaultStore
-    let onPresentEdit: (IOSEditPresentation) -> Void
+    let onSelectItem: (String) -> Void
+    let onActivity: () -> Void
 
     private var trashedItems: [VaultItemIndex] {
         store.items(matching: VaultQuery(scope: .trashed, sortOrder: .modifiedDescending))
@@ -109,19 +118,20 @@ struct IOSCombinedTrashAndArchiveView: View {
         store.items(matching: VaultQuery(scope: .archived, sortOrder: .modifiedDescending))
     }
 
-    @State private var inspectedItemID: String?
-
     var body: some View {
+        let trashed = trashedItems
+        let archived = archivedItems
+
         List {
             // Trash Section (no duplicate "Trash" header since navigationTitle is "Trash", `iPhone-Trash.dc.html`)
             Section {
-                if trashedItems.isEmpty {
+                if trashed.isEmpty {
                     Text("Trash is empty", bundle: .vaultUI)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(trashedItems) { item in
+                    ForEach(trashed) { item in
                         Button {
-                            inspectedItemID = item.id
+                            onSelectItem(item.id)
                         } label: {
                             VaultItemRow(
                                 summary: item,
@@ -134,11 +144,13 @@ struct IOSCombinedTrashAndArchiveView: View {
                         .buttonStyle(.plain)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
+                                onActivity()
                                 store.activeDialog = .permanentDelete(item)
                             } label: {
                                 Text("Delete", bundle: .vaultUI)
                             }
                             Button {
+                                onActivity()
                                 Task { await store.restore(id: item.id) }
                             } label: {
                                 Text("Restore", bundle: .vaultUI)
@@ -151,14 +163,14 @@ struct IOSCombinedTrashAndArchiveView: View {
 
             // Archive Section (no unwanted `>` chevron next to Unarchive pill, `iPhone-Trash.dc.html:56-60`)
             Section {
-                if archivedItems.isEmpty {
+                if archived.isEmpty {
                     Text("No archived items", bundle: .vaultUI)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(archivedItems) { item in
+                    ForEach(archived) { item in
                         HStack(spacing: 8) {
                             Button {
-                                inspectedItemID = item.id
+                                onSelectItem(item.id)
                             } label: {
                                 VaultItemRow(
                                     summary: item,
@@ -166,10 +178,12 @@ struct IOSCombinedTrashAndArchiveView: View {
                                     showWebsiteIcons: store.policy.showWebsiteIcons,
                                     subtitleOverride: item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
                                 )
+                                .equatable()
                             }
                             .buttonStyle(.plain)
 
                             Button {
+                                onActivity()
                                 Task { await store.unarchive(id: item.id) }
                             } label: {
                                 Text("Unarchive", bundle: .vaultUI)
@@ -189,8 +203,8 @@ struct IOSCombinedTrashAndArchiveView: View {
                         .foregroundStyle(Color(uiColor: .label))
                         .textCase(nil)
                     Spacer()
-                    if !archivedItems.isEmpty {
-                        Text("\(archivedItems.count) items", bundle: .vaultUI)
+                    if !archived.isEmpty {
+                        Text("\(archived.count) items", bundle: .vaultUI)
                             .font(.footnote)
                             .foregroundStyle(Color(uiColor: .secondaryLabel))
                             .textCase(nil)
@@ -200,20 +214,12 @@ struct IOSCombinedTrashAndArchiveView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle(Text("Trash", bundle: .vaultUI))
-        .navigationDestination(item: $inspectedItemID) { itemID in
-            ItemDetailScreen(
-                store: store,
-                cipherID: itemID,
-                dismissOnDelete: true,
-                onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) }
-            )
-            .vaultToastHost(coordinator: store.toastCoordinator)
-        }
         .toolbar {
-            if !trashedItems.isEmpty {
+            if !trashed.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(role: .destructive) {
-                        store.activeDialog = .emptyTrash(count: trashedItems.count)
+                        onActivity()
+                        store.activeDialog = .emptyTrash(count: trashed.count)
                     } label: {
                         Text("Empty", bundle: .vaultUI)
                     }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 import Testing
 import VaultBase
 import VaultCore
@@ -137,8 +138,8 @@ struct VaultDatabaseAndSecurityTests {
         let identities = SystemCredentialIdentityPublisher.buildIdentities(items: [item], recentUse: [:])
         #expect(identities.count == 2)
         #expect(identities.allSatisfy { $0.recordIdentifier == "raw-cipher-uuid-42" })
-        #expect(identities.contains { $0.kind == .password && $0.serviceIdentifier == "example.com" })
-        #expect(identities.contains { $0.kind == .oneTimeCode && $0.serviceIdentifier == "example.com" })
+        #expect(identities.contains { $0.kind == .password && $0.serviceIdentifier == "https://example.com" })
+        #expect(identities.contains { $0.kind == .oneTimeCode && $0.serviceIdentifier == "https://example.com" })
 
         // Reprompt-protected items are excluded from QuickType so AutoFill never offers an unfillable entry.
         let repromptCipher = CipherResponse(id: "reprompt-1", type: .login, name: req.name, reprompt: 1, login: req.login, key: req.key, revisionDate: Date())
@@ -316,12 +317,198 @@ struct VaultDatabaseAndSecurityTests {
         #expect(indexedLegacy.uris.map(\.rawURI) == ["https://legacy.example.com"])
     }
 
-    @Test("ProcessHardening disables core dumps via RLIMIT_CORE = 0")
+    @Test("ProcessHardening disables core dumps via RLIMIT_CORE = 0 and clears CFNETWORK_DIAGNOSTICS")
     func processHardeningDisablesCoreDumps() {
+        setenv("CFNETWORK_DIAGNOSTICS", "3", 1)
         #expect(ProcessHardening.disableCoreDumps() == true)
+        #expect(getenv("CFNETWORK_DIAGNOSTICS") == nil)
         var current = rlimit()
         #expect(getrlimit(RLIMIT_CORE, &current) == 0)
         #expect(current.rlim_cur == 0)
         #expect(current.rlim_max == 0)
+    }
+
+    @Test("VaultDatabase migrates legacy 3-column ciphers schema to user_version=2 and backfills indexed metadata columns")
+    func databaseUserVersionMigrationAndBackfill() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-migrate")
+        defer { TempTestDirectory.remove(dir) }
+        let dbPath = dir.appendingPathComponent(VaultDatabase.databaseFileName).path
+
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let activeLogin = CipherResponse(
+            id: "c-active",
+            folderId: "f-work",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Active Login", using: userKey),
+            reprompt: 0,
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("alice", using: userKey),
+                password: try SymmetricCrypto.encrypt("pw", using: userKey),
+                fido2Credentials: [Fido2CredentialModel(
+                    credentialID: try SymmetricCrypto.encrypt(Base64URL.encode(Data([1, 2, 3, 4])), using: userKey),
+                    rpID: try SymmetricCrypto.encrypt("example.com", using: userKey)
+                )]
+            ),
+            revisionDate: Date()
+        )
+        let trashedLogin = CipherResponse(
+            id: "c-trashed",
+            folderId: "f-work",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Trashed Login", using: userKey),
+            reprompt: 1,
+            login: LoginModel(password: try SymmetricCrypto.encrypt("pw", using: userKey)),
+            revisionDate: Date(),
+            deletedDate: Date()
+        )
+
+        // Seed a legacy v0 SQLite database with the old 3-column `ciphers` table.
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open(dbPath, &rawDB) == SQLITE_OK)
+        let createSQL = """
+        PRAGMA journal_mode = DELETE;
+        CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE ciphers (id TEXT PRIMARY KEY, type INTEGER NOT NULL, enc_json BLOB NOT NULL);
+        CREATE INDEX idx_ciphers_type ON ciphers(type);
+        CREATE TABLE folders (id TEXT PRIMARY KEY, revision TEXT, enc_name TEXT NOT NULL);
+        """
+        #expect(sqlite3_exec(rawDB, createSQL, nil, nil, nil) == SQLITE_OK)
+
+        let encoder = BitwardenJSON.encoder()
+        for cipher in [activeLogin, trashedLogin] {
+            let blob = try encoder.encode(cipher)
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(rawDB, "INSERT INTO ciphers (id, type, enc_json) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK)
+            sqlite3_bind_text(stmt, 1, (cipher.id as NSString).utf8String, -1, nil)
+            sqlite3_bind_int(stmt, 2, Int32(cipher.type.rawValue))
+            _ = blob.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 3, raw.baseAddress, Int32(raw.count), nil)
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+        }
+        sqlite3_close(rawDB)
+
+        // Opening via VaultDatabase must migrate to user_version = 2 and backfill metadata columns.
+        let db = VaultDatabase(directoryURL: dir)
+        let activeIDs: [String] = try await db.mapActiveAutoFillLogins(requirePasskeys: true) { $0.id }
+        #expect(activeIDs == ["c-active"])
+
+        let allActiveWithReprompt: [String] = try await db.mapActiveAutoFillLogins(includeReprompt: true) { $0.id }
+        #expect(allActiveWithReprompt == ["c-active"])
+
+        // Deleting folder updates only ciphers with matching `folder_id` and returns bumped revision.
+        let revBefore = try await db.localMutationRevision()
+        let revAfter = try await db.deleteFolder(id: "f-work")
+        #expect(revAfter == revBefore + 1)
+        #expect(try await db.cipher(id: "c-active")?.folderId == nil)
+        #expect(try await db.cipher(id: "c-trashed")?.folderId == nil)
+        await db.closeConnection()
+
+        // Verify PRAGMA user_version == 2 directly via SQLite3.
+        var verifyDB: OpaquePointer?
+        #expect(sqlite3_open(dbPath, &verifyDB) == SQLITE_OK)
+        defer { sqlite3_close(verifyDB) }
+        var verStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verifyDB, "PRAGMA user_version", -1, &verStmt, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(verStmt) }
+        #expect(sqlite3_step(verStmt) == SQLITE_ROW)
+        #expect(sqlite3_column_int(verStmt, 0) == 2)
+    }
+
+    @Test("VaultDatabase suspendForBackground blocks reopens and recordRecentServer preserves distinct subpaths")
+    func databaseSuspendAndRecentServersSubpaths() async throws {
+        let (dir, db) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        _ = try await db.recordRecentServer(url: "https://Proxy.Example.COM:443/vault-a/")
+        let list = try await db.recordRecentServer(url: "https://proxy.example.com/vault-b")
+        #expect(list.count == 2)
+        #expect(list[0].url == "https://proxy.example.com/vault-b")
+        #expect(list[1].url == "https://proxy.example.com/vault-a")
+
+        // Suspending for background closes SQLite and rejects late in-flight opens.
+        await db.suspendForBackground()
+        await #expect(throws: VaultStorageError.databaseSuspended) {
+            _ = try await db.recentServers()
+        }
+
+        // Resuming lifts the gate cleanly.
+        await db.resumeFromBackground()
+        #expect(try await db.recentServers().count == 2)
+
+        // Symlinked database file is rejected.
+        let symDir = try TempTestDirectory.make(prefix: "ov-symlink")
+        defer { TempTestDirectory.remove(symDir) }
+        let targetFile = symDir.appendingPathComponent("real.sqlite3")
+        FileManager.default.createFile(atPath: targetFile.path, contents: nil)
+        let symFile = symDir.appendingPathComponent(VaultDatabase.databaseFileName)
+        try FileManager.default.createSymbolicLink(at: symFile, withDestinationURL: targetFile)
+        let symDB = VaultDatabase(directoryURL: symDir)
+        do {
+            _ = try await symDB.loadPolicy()
+            Issue.record("Expected VaultDatabase to reject symlinked database file.")
+        } catch VaultStorageError.databaseOpenFailed(let msg) {
+            #expect(msg.lowercased().contains("symlink"))
+        }
+    }
+
+    @Test("CredentialIdentityPublisher publishes .URL for https/.host/.startsWith/.exact, excludes androidapp:// and non-discoverable passkeys")
+    func credentialIdentityPublisherURLAndPasskeyFiltering() throws {
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let ck1 = try CredentialKey.generate(algorithm: .es256)
+        let ck2 = try CredentialKey.generate(algorithm: .es256)
+        let draft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "secret",
+                uris: [
+                    PlaintextUri(uri: "https://App.Example.com:8443/portal", match: .startsWith),
+                    PlaintextUri(uri: "http://legacy.example.com", match: .domain),
+                    PlaintextUri(uri: "androidapp://com.example.android", match: .domain),
+                    PlaintextUri(uri: "iosapp://com.example.ios", match: .domain),
+                    PlaintextUri(uri: "https://never.example.com", match: .never),
+                ],
+                passkeys: [
+                    PlaintextPasskey(
+                        credentialID: Base64URL.encode(try SecureRandom.bytes(16)),
+                        keyAlgorithm: "ECDSA",
+                        keyCurve: "P-256",
+                        keyValue: Base64URL.encode(ck1.pkcs8Representation),
+                        rpID: "discoverable.example",
+                        userName: "alice",
+                        discoverable: "true"
+                    ),
+                    PlaintextPasskey(
+                        credentialID: Base64URL.encode(try SecureRandom.bytes(16)),
+                        keyAlgorithm: "ECDSA",
+                        keyCurve: "P-256",
+                        keyValue: Base64URL.encode(ck2.pkcs8Representation),
+                        rpID: "nondiscoverable.example",
+                        userName: "alice",
+                        discoverable: "false"
+                    ),
+                ]
+            )),
+            name: "Multi"
+        )
+        let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+        let cipher = CipherResponse(id: "c-multi", type: .login, name: req.name, login: req.login, key: req.key, revisionDate: Date())
+        let item = try #require(try VaultCrypto.buildItemIndex(from: cipher, using: userKey))
+
+        let identities = SystemCredentialIdentityPublisher.buildIdentities(items: [item], recentUse: [:])
+        let pwServices = identities.filter { $0.kind == .password }.map(\.serviceIdentifier)
+        #expect(pwServices.contains("https://app.example.com:8443/portal"))
+        #expect(pwServices.contains("legacy.example.com"))
+        #expect(!pwServices.contains { $0.contains("com.example.android") })
+        #expect(!pwServices.contains { $0.contains("com.example.ios") })
+        #expect(!pwServices.contains { $0.contains("never.example.com") })
+
+        let passkeyRPs = identities.filter { $0.kind == .passkey }.compactMap(\.rpID)
+        #expect(passkeyRPs == ["discoverable.example"])
     }
 }

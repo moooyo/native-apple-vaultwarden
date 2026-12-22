@@ -45,7 +45,14 @@ public enum SecurityBridgeError: Error, LocalizedError, Sendable, Equatable {
 public protocol KeychainItemStore: Sendable {
     func set(_ data: Data, account: String, accessGroup: String) async throws
     func get(account: String, accessGroup: String) async throws -> Data?
+    func exists(account: String, accessGroup: String) async -> Bool
     func remove(account: String, accessGroup: String) async throws
+}
+
+extension KeychainItemStore {
+    public func exists(account: String, accessGroup: String) async -> Bool {
+        (try? await get(account: account, accessGroup: accessGroup)) != nil
+    }
 }
 
 public protocol SecureEnclaveKeyStore: Sendable {
@@ -54,33 +61,69 @@ public protocol SecureEnclaveKeyStore: Sendable {
     func deleteKey(tag: String, accessGroup: String) async
     func wrap(_ plaintext: Data, tag: String, accessGroup: String) async throws -> Data
     func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String, fallbackTitle: String?) async throws -> Data
+    func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String?,
+        using externalContext: BiometricContextBox?
+    ) async throws -> Data
 }
 
 extension SecureEnclaveKeyStore {
     public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
-        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: nil)
+        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: nil, using: nil)
+    }
+
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        fallbackTitle: String?,
+        using externalContext: BiometricContextBox?
+    ) async throws -> Data {
+        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: fallbackTitle)
     }
 }
 
 // MARK: - Data Protection Keychain Backend (Off Cooperative Pool)
 
+/// Serial queue bounding Keychain/SE XPC fan-out and serializing Secure Enclave key lifecycle mutations
+/// so concurrent `createBiometricKey` / `deleteKey` calls cannot leave duplicate keys under the same tag.
 private let keychainIOQueue = DispatchQueue(
     label: "dev.moooyo.openvault.keychain",
-    qos: .userInitiated,
-    attributes: .concurrent
+    qos: .userInitiated
 )
+
+private final class OneShotWorkBox<T: Sendable>: @unchecked Sendable {
+    private var work: (@Sendable () throws -> T)?
+
+    init(_ work: @escaping @Sendable () throws -> T) {
+        self.work = work
+    }
+
+    func executeAndRelease() -> Result<T, Error> {
+        autoreleasepool {
+            let closure = work!
+            work = nil
+            return Result { try closure() }
+        }
+    }
+}
 
 private func runKeychainBlocking<T: Sendable>(
     _ work: @escaping @Sendable () throws -> T
 ) async throws -> T {
     try Task.checkCancellation()
+    let box = OneShotWorkBox(work)
     return try await withCheckedThrowingContinuation { continuation in
         keychainIOQueue.async {
-            do {
-                continuation.resume(returning: try work())
-            } catch {
-                continuation.resume(throwing: error)
-            }
+            // Execute and release the closure (and any captured `Data` buffers) inside an
+            // autoreleasepool BEFORE resuming the caller so in-place CoW zeroization never races.
+            let result = box.executeAndRelease()
+            continuation.resume(with: result)
         }
     }
 }
@@ -159,6 +202,22 @@ public final class DataProtectionKeychainItemStore: KeychainItemStore, Sendable 
             }
             return copy
         }
+    }
+
+    public func exists(account: String, accessGroup: String) async -> Bool {
+        let service = self.service
+        return (try? await runKeychainBlocking {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: accessGroup,
+                kSecUseDataProtectionKeychain as String: true,
+                kSecReturnData as String: false,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        }) ?? false
     }
 
     public func remove(account: String, accessGroup: String) async throws {
@@ -316,13 +375,23 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         using externalContext: BiometricContextBox?
     ) async throws -> Data {
         let box = externalContext ?? BiometricContextBox()
+        defer { box.invalidate() }
         let context = box.context
         context.touchIDAuthenticationAllowableReuseDuration = 0
         context.localizedFallbackTitle = fallbackTitle ?? ""
 
-        var evalError: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) else {
-            throw SecurityBridgeError.unavailable
+        let canEvalError: SecurityBridgeError? = try await runKeychainBlocking {
+            var evalError: NSError?
+            if box.context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evalError) {
+                return nil
+            }
+            if let laError = evalError as? LAError, laError.code == .biometryLockout {
+                return .authenticationFailed
+            }
+            return .unavailable
+        }
+        if let canEvalError {
+            throw canEvalError
         }
 
         do {
@@ -345,6 +414,8 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 throw SecurityBridgeError.userCancelled
             case .biometryNotAvailable, .biometryNotEnrolled, .passcodeNotSet:
                 throw SecurityBridgeError.unavailable
+            case .biometryLockout:
+                throw SecurityBridgeError.authenticationFailed
             default:
                 throw SecurityBridgeError.authenticationFailed
             }
@@ -353,10 +424,14 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
         }
 
         context.interactionNotAllowed = true
-        defer { box.invalidate() }
 
         return try await runKeychainBlocking {
-            let privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: box.context)
+            let privateKey: SecKey
+            do {
+                privateKey = try Self.copyPrivateKeyRef(tag: tag, accessGroup: accessGroup, context: box.context)
+            } catch SecurityBridgeError.notFound {
+                throw SecurityBridgeError.biometricInvalidated
+            }
             var error: Unmanaged<CFError>?
             guard let decrypted = SecKeyCreateDecryptedData(
                 privateKey,
@@ -364,9 +439,15 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
                 ciphertext as CFData,
                 &error
             ) as Data? else {
+                // `evaluatePolicy` just succeeded with a fresh biometric context and `interactionNotAllowed = true`.
+                // `errSecAuthFailed`, `errSecItemNotFound`, or `errSecInteractionNotAllowed` here indicates the
+                // `.biometryCurrentSet` ACL rejected the current biometric enrollment (finger/Face ID changed).
                 let nsErr = error?.takeRetainedValue() as Error? as NSError?
-                if let code = nsErr?.code, code == Int(errSecAuthFailed) {
-                    throw SecurityBridgeError.authenticationFailed
+                if let code = nsErr?.code,
+                   code == Int(errSecAuthFailed)
+                    || code == Int(errSecItemNotFound)
+                    || code == Int(errSecInteractionNotAllowed) {
+                    throw SecurityBridgeError.biometricInvalidated
                 }
                 throw SecurityBridgeError.unavailable
             }
@@ -413,6 +494,7 @@ private struct UnavailableKeychainItemStore: KeychainItemStore {
         throw SecurityBridgeError.unavailable
     }
     func get(account: String, accessGroup: String) async throws -> Data? { nil }
+    func exists(account: String, accessGroup: String) async -> Bool { false }
     func remove(account: String, accessGroup: String) async throws {}
 }
 
@@ -572,24 +654,14 @@ public final class KeychainStore: Sendable {
 
         var rawKey: Data
         do {
-            if let externalContext, let dp = secureEnclave as? DataProtectionSecureEnclaveKeyStore {
-                rawKey = try await dp.unwrap(
-                    ciphertext,
-                    tag: tag,
-                    accessGroup: accessGroup,
-                    reason: reason,
-                    fallbackTitle: fallbackTitle,
-                    using: externalContext
-                )
-            } else {
-                rawKey = try await secureEnclave.unwrap(
-                    ciphertext,
-                    tag: tag,
-                    accessGroup: accessGroup,
-                    reason: reason,
-                    fallbackTitle: fallbackTitle
-                )
-            }
+            rawKey = try await secureEnclave.unwrap(
+                ciphertext,
+                tag: tag,
+                accessGroup: accessGroup,
+                reason: reason,
+                fallbackTitle: fallbackTitle,
+                using: externalContext
+            )
         } catch SecurityBridgeError.notFound {
             throw SecurityBridgeError.biometricInvalidated
         } catch let error as SecurityBridgeError where error == .unavailable || error == .authenticationFailed {
@@ -614,7 +686,7 @@ public final class KeychainStore: Sendable {
         guard let secureEnclave else { return false }
         let tag = OpenVaultConstants.KeychainItem.biometricSEKeyTag
         let item = OpenVaultConstants.KeychainItem.biometricWrappedKey
-        guard (try? await itemStore.get(account: item, accessGroup: accessGroup)) != nil else {
+        guard await itemStore.exists(account: item, accessGroup: accessGroup) else {
             return false
         }
         return await secureEnclave.hasKey(tag: tag, accessGroup: accessGroup)

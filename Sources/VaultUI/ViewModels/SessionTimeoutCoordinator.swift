@@ -41,7 +41,9 @@ public final class SessionTimeoutCoordinator {
 
     public func start() {
         guard watchdogTask == nil else { return }
-        lastActivityAt = nowProvider()
+        if !store.isUnlocked {
+            lastActivityAt = nowProvider()
+        }
         watchdogTask = Task { [weak self] in
             var wasUnlocked = self?.store.isUnlocked ?? false
             while !Task.isCancelled {

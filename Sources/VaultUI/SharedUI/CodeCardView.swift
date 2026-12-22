@@ -10,6 +10,26 @@ public enum CodeCardStyle: Sendable, Equatable {
     case compact
 }
 
+/// Shared TOTP remaining-time math with clamped rollover so stale codes never wrap back to a full period.
+enum TOTPRemainingTime {
+    static func secondsRemaining(for snapshot: TOTPCodeSnapshot, at now: Date) -> TimeInterval {
+        let period = Double(max(1, snapshot.period))
+        let raw = snapshot.expirationDate.timeIntervalSince(now)
+        if !raw.isFinite || raw <= 0 {
+            return 0
+        }
+        return min(raw, period)
+    }
+
+    static func wholeSecondsRemaining(for snapshot: TOTPCodeSnapshot, at now: Date) -> Int {
+        max(0, Int(ceil(secondsRemaining(for: snapshot, at: now))))
+    }
+
+    static func wholeSecondAnchor(from date: Date = Date()) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
+    }
+}
+
 /// Reusable solid-surface verification code card aligned with `CodeCard.dc.html`, `States.dc.html`, and `iPhone.dc.html`.
 ///
 /// Liquid Glass is intentionally NOT applied to the card surface (content layer); glass is reserved
@@ -22,7 +42,9 @@ public struct CodeCardView: View {
 
     private let entry: TOTPEntry
     private let style: CodeCardStyle
-    private let now: Date
+    private let now: Date?
+    private let isExpiringOverride: Bool?
+    private let isLiveTicking: Bool
     private let isCopied: Bool
     private let showWebsiteIcons: Bool
     private let previewForceHover: Bool
@@ -38,7 +60,9 @@ public struct CodeCardView: View {
     public init(
         entry: TOTPEntry,
         style: CodeCardStyle,
-        now: Date,
+        now: Date? = nil,
+        isExpiring: Bool? = nil,
+        isLiveTicking: Bool = false,
         isCopied: Bool,
         showWebsiteIcons: Bool,
         previewForceHover: Bool = false,
@@ -52,6 +76,8 @@ public struct CodeCardView: View {
         self.entry = entry
         self.style = style
         self.now = now
+        self.isExpiringOverride = isExpiring
+        self.isLiveTicking = isLiveTicking
         self.isCopied = isCopied
         self.showWebsiteIcons = showWebsiteIcons
         self.previewForceHover = previewForceHover
@@ -66,20 +92,18 @@ public struct CodeCardView: View {
     private var isCompact: Bool { style == .compact }
     private var isLocked: Bool { entry.snapshot.reprompt != 0 }
 
-    private var remainingSeconds: TimeInterval {
-        let period = Double(max(1, entry.snapshot.period))
-        let raw = entry.snapshot.expirationDate.timeIntervalSince(now)
-        if raw > 0 && raw <= period { return raw }
-        let elapsed = now.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
-        return max(0.01, period - (elapsed >= 0 ? elapsed : elapsed + period))
+    private var staticRemainingSeconds: TimeInterval {
+        TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now ?? Date())
     }
 
     private var wholeSecondsRemaining: Int {
-        max(0, Int(ceil(remainingSeconds)))
+        TOTPRemainingTime.wholeSecondsRemaining(for: entry.snapshot, at: now ?? Date())
     }
 
     private var isExpiring: Bool {
-        !isLocked && OTPRingMath.isExpiring(secondsRemaining: remainingSeconds)
+        guard !isLocked else { return false }
+        if let isExpiringOverride { return isExpiringOverride }
+        return OTPRingMath.isExpiring(secondsRemaining: staticRemainingSeconds)
     }
 
     private var showHoverHighlight: Bool {
@@ -234,17 +258,32 @@ public struct CodeCardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if showNonStandardPeriodRing {
-                OTPRingCountdown(
-                    secondsRemaining: remainingSeconds,
-                    period: TimeInterval(entry.snapshot.period),
-                    size: isCompact ? 18 : 20,
-                    lineWidth: 1.6,
-                    centerLabel: "\(entry.snapshot.period)",
-                    accessibilityLabel: Text("Period \(entry.snapshot.period) seconds", bundle: .module)
-                )
+                nonStandardPeriodRing
             }
         }
         .frame(minHeight: isCompact ? 24 : 26, alignment: .center)
+    }
+
+    @ViewBuilder
+    private var nonStandardPeriodRing: some View {
+        if now == nil && isLiveTicking {
+            TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { context in
+                periodRing(secondsRemaining: TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: context.date))
+            }
+        } else {
+            periodRing(secondsRemaining: staticRemainingSeconds)
+        }
+    }
+
+    private func periodRing(secondsRemaining: TimeInterval) -> some View {
+        OTPRingCountdown(
+            secondsRemaining: secondsRemaining,
+            period: TimeInterval(entry.snapshot.period),
+            size: isCompact ? 18 : 20,
+            lineWidth: 1.6,
+            centerLabel: "\(entry.snapshot.period)",
+            accessibilityLabel: Text("Period \(entry.snapshot.period) seconds", bundle: .module)
+        )
     }
 
     /// Status priority: Copied > Master password required > Last 5 seconds > Default account.

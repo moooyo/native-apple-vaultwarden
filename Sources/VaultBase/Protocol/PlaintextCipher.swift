@@ -203,3 +203,151 @@ public struct PlaintextAttachment: Identifiable, Sendable, Equatable, Hashable {
         self.url = url
     }
 }
+
+// MARK: - Secret-Redacted Descriptions & Mirrors
+
+extension CipherBody: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "CipherBody.\(cipherType)(<redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: ["type": cipherType, "payload": "<redacted>"])
+    }
+}
+
+extension PlaintextCipher: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "PlaintextCipher(id: \(id ?? "nil"), type: \(type), favorite: \(favorite), fields: \(fields.count), attachments: \(attachments.count))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "id": id ?? "nil",
+            "type": type,
+            "favorite": favorite,
+            "fieldsCount": fields.count,
+            "attachmentsCount": attachments.count,
+            "passwordHistoryCount": passwordHistory.count,
+            "body": "<redacted>",
+            "notes": notes == nil ? "nil" : "<redacted>",
+        ])
+    }
+}
+
+extension PlaintextLogin: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "PlaintextLogin(hasUsername: \(username != nil), hasPassword: \(password != nil), hasTOTP: \(totp != nil), uris: \(uris.count), passkeys: \(passkeys.count))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "username": username == nil ? "nil" : "<redacted>",
+            "password": password == nil ? "nil" : "<redacted>",
+            "totp": totp == nil ? "nil" : "<redacted>",
+            "urisCount": uris.count,
+            "passkeysCount": passkeys.count,
+        ])
+    }
+}
+
+extension CardPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextCard(hasNumber: \(number != nil), hasCode: \(code != nil))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "hasCardholderName": cardholderName != nil,
+            "hasNumber": number != nil,
+            "hasCode": code != nil,
+        ])
+    }
+}
+
+extension IdentityPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextIdentity(hasEmail: \(email != nil), hasSSN: \(ssn != nil))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "hasEmail": email != nil,
+            "hasPhone": phone != nil,
+            "hasSSN": ssn != nil,
+        ])
+    }
+}
+
+extension SshKeyPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextSshKey(hasPrivateKey: \(privateKey != nil), hasPublicKey: \(publicKey != nil), hasFingerprint: \(keyFingerprint != nil))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "privateKey": privateKey == nil ? "nil" : "<redacted>",
+            "hasPublicKey": publicKey != nil,
+            "hasFingerprint": keyFingerprint != nil,
+        ])
+    }
+}
+
+extension Fido2CredentialPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextPasskey(hasCredentialID: \(credentialID != nil), hasKeyValue: \(keyValue != nil))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "hasCredentialID": credentialID != nil,
+            "keyValue": keyValue == nil ? "nil" : "<redacted>",
+            "hasRPID": rpID != nil,
+        ])
+    }
+}
+
+extension FieldPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextField(type: \(type), hasName: \(name != nil), hasValue: \(value != nil))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "type": type,
+            "name": name == nil ? "nil" : "<redacted>",
+            "value": value == nil ? "nil" : "<redacted>",
+        ])
+    }
+}
+
+extension PasswordHistoryPayload: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable where Field == String {
+    public var description: String {
+        "PlaintextPasswordHistory(lastUsedDate: \(lastUsedDate), password: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "lastUsedDate": lastUsedDate,
+            "password": "<redacted>",
+        ])
+    }
+}

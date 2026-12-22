@@ -12,7 +12,6 @@ public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseI
 @MainActor
 @Observable
 public final class GeneratorViewModel {
-    public static let passwordLengthRange: ClosedRange<Int> = PasswordGenerator.validLengthRange.lowerBound...64
     public static let passphraseWordCountRange: ClosedRange<Int> = PassphraseGenerator.validWordCountRange
 
     public var mode: GeneratorMode = .password {
@@ -30,7 +29,12 @@ public final class GeneratorViewModel {
                 clamped.minSymbols = min(max(0, clamped.minSymbols), max(0, length - usedByDigits))
             }
             if clamped != passwordOptions {
+                let wasSuppressed = suppressAutoRegenerate
+                if clamped == oldValue {
+                    suppressAutoRegenerate = true
+                }
                 passwordOptions = clamped
+                suppressAutoRegenerate = wasSuppressed
                 return
             }
             if !suppressAutoRegenerate, passwordOptions != oldValue, mode == .password { _ = generate() }
@@ -49,7 +53,15 @@ public final class GeneratorViewModel {
     public var aliasSuffixLength: Int = 4 {
         didSet {
             let clamped = min(max(aliasSuffixLength, 2), 12)
-            if clamped != aliasSuffixLength { aliasSuffixLength = clamped; return }
+            if clamped != aliasSuffixLength {
+                let wasSuppressed = suppressAutoRegenerate
+                if clamped == oldValue {
+                    suppressAutoRegenerate = true
+                }
+                aliasSuffixLength = clamped
+                suppressAutoRegenerate = wasSuppressed
+                return
+            }
             if !suppressAutoRegenerate, aliasSuffixLength != oldValue, mode == .username { _ = generate() }
         }
     }
@@ -64,6 +76,7 @@ public final class GeneratorViewModel {
     @ObservationIgnored private let engine: VaultEngine?
     @ObservationIgnored private var lastAliasSuffix: String?
     @ObservationIgnored private var suppressAutoRegenerate = false
+    @ObservationIgnored private var historyGeneration: UInt64 = 0
 
     public init(engine: VaultEngine? = nil, defaultEmail: String? = nil) {
         self.engine = engine
@@ -87,14 +100,9 @@ public final class GeneratorViewModel {
     public func refreshAliasPreservingSuffix() {
         guard mode == .username else { return }
         errorMessage = nil
-        let previousValue = generatedValue
         let suffix = lastAliasSuffix ?? randomAliasSuffix(length: aliasSuffixLength)
         lastAliasSuffix = suffix
         generatedValue = formatAlias(suffix: suffix)
-        if !generatedValue.isEmpty, !previousValue.isEmpty, generatedValue != previousValue,
-           let first = history.first, first.value == previousValue {
-            history[0] = GeneratorHistoryItem(id: first.id, value: generatedValue, createdAt: first.createdAt, mode: first.mode)
-        }
     }
 
     private func formatAlias(suffix: String) -> String {
@@ -160,11 +168,21 @@ public final class GeneratorViewModel {
 
     public func loadHistory() async {
         guard let engine else { return }
+        historyGeneration &+= 1
+        let startGeneration = historyGeneration
         isLoadingHistory = true
         errorMessage = nil
-        do { history = try await engine.generatorHistory() }
-        catch { errorMessage = error.localizedDescription }
-        isLoadingHistory = false
+        do {
+            let loaded = try await engine.generatorHistory()
+            guard historyGeneration == startGeneration else { return }
+            history = loaded
+        } catch {
+            guard historyGeneration == startGeneration else { return }
+            errorMessage = error.localizedDescription
+        }
+        if historyGeneration == startGeneration {
+            isLoadingHistory = false
+        }
     }
 
     public func recordCurrentSecret() async {
@@ -174,25 +192,40 @@ public final class GeneratorViewModel {
 
     public func recordSecret(_ value: String, mode overrideMode: GeneratorMode? = nil) async {
         guard let engine, !value.isEmpty else { return }
+        historyGeneration &+= 1
+        let startGeneration = historyGeneration
         errorMessage = nil
-        do { history = try await engine.recordGeneratedPassword(value, mode: (overrideMode ?? mode).rawValue) }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            let updated = try await engine.recordGeneratedPassword(value, mode: (overrideMode ?? mode).rawValue)
+            guard historyGeneration == startGeneration else { return }
+            history = updated
+        } catch {
+            guard historyGeneration == startGeneration else { return }
+            errorMessage = error.localizedDescription
+        }
     }
 
     public func clearHistory() async {
+        historyGeneration &+= 1
+        let startGeneration = historyGeneration
         guard let engine else { history = []; return }
         errorMessage = nil
         do {
             try await engine.clearGeneratorHistory()
+            guard historyGeneration == startGeneration else { return }
             history = []
         } catch {
+            guard historyGeneration == startGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     public func clear() {
+        historyGeneration &+= 1
         suppressAutoRegenerate = true
         defer { suppressAutoRegenerate = false }
+        aliasBaseName = ""
+        aliasDomain = ""
         generatedValue = ""
         entropyBits = 0
         strengthLevel = .veryWeak
