@@ -424,5 +424,330 @@ struct VaultUIScreenTests {
         box.invalidate()
         #expect(context.invalidateCount == 1)
     }
+
+    @Test("MacEmbeddedBiometricController honors cancel() inside onOutcome and resets fallback cleanly")
+    func macEmbeddedBiometricControllerCancelAndResetFallback() async throws {
+        let controller = MacEmbeddedBiometricController()
+        var evalCount = 0
+        var lastOutcome: MacEmbeddedBiometricController.Outcome?
+
+        controller.start(
+            automatic: false,
+            useEmbedded: true,
+            canRearm: { true },
+            evaluate: { _ in
+                evalCount += 1
+                return .embeddedUnavailable
+            },
+            onOutcome: { outcome, _ in
+                lastOutcome = outcome
+                controller.cancel()
+            }
+        )
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while lastOutcome == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(evalCount == 1)
+        #expect(controller.fallbackActive == true)
+        #expect(controller.isRunning == false)
+
+        controller.resetFallback()
+        #expect(controller.fallbackActive == false)
+    }
     #endif
+
+    @Test("SessionTimeoutCoordinator start() after stop() preserves lastActivityAt while unlocked")
+    func sessionTimeoutPreservesActivityAcrossBackgroundStopStart() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: ContinuousClock.Instant = .now
+            func now() -> ContinuousClock.Instant { lock.withLock { current } }
+            func advance(by duration: Duration) { lock.withLock { current = current.advanced(by: duration) } }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-timeout-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        await store.updatePolicy { policy in
+            policy.autoLockPolicy = .minutes(5)
+            policy.timeoutAction = .lock
+        }
+        #expect(store.isUnlocked)
+
+        let clock = FakeClock()
+        let coordinator = SessionTimeoutCoordinator(store: store, now: { clock.now() })
+        coordinator.start()
+        coordinator.recordUserActivity()
+
+        // Simulate iOS backgrounding: stop watchdog, advance wall/monotonic clock past 5 minutes, resume.
+        coordinator.stop()
+        clock.advance(by: .seconds(301))
+        coordinator.start()
+        await coordinator.evaluateIdleTimeout()
+        coordinator.stop()
+
+        #expect(!store.isUnlocked)
+    }
+
+    @Test("LoginViewModel 2FA grace period, background teardown, and header preservation on failure")
+    func loginViewModelTwoFactorAndHeaders() async throws {
+        final class LoginStubProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var mode: String = "invalid"
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+
+            override func startLoading() {
+                let url = request.url!
+                let (status, body): (Int, String)
+                switch (request.httpMethod, url.path) {
+                case ("POST", "/identity/accounts/prelogin"):
+                    (status, body) = (200, #"{"kdf":0,"kdfIterations":5000}"#)
+                case ("POST", "/identity/connect/token"):
+                    if Self.mode == "2fa" {
+                        (status, body) = (
+                            400,
+                            #"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0","1"],"TwoFactorProviders2":{"0":null,"1":{"Email":"u***@example.com"}}}"#
+                        )
+                    } else {
+                        (status, body) = (400, #"{"error":"invalid_grant","error_description":"Username or password is incorrect."}"#)
+                    }
+                default:
+                    (status, body) = (404, "{}")
+                }
+                client?.urlProtocol(
+                    self,
+                    didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    cacheStoragePolicy: .notAllowed
+                )
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-login-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [LoginStubProtocol.self]
+        let engine = VaultEngine(
+            database: VaultDatabase(directoryURL: root),
+            keychain: KeychainStore(configuration: .dataProtection(accessGroup: "test.ui", service: "test.login"), itemStore: UIStubKeychainItemStore()),
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: .init(urlSessionConfiguration: session, enableAutomaticBackgroundSync: false)
+        )
+        let store = VaultStore(engine: engine)
+        let suiteName = "ov-login-prefs-\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suiteName)!
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+
+        let vm = LoginViewModel(
+            store: store,
+            preferences: prefs,
+            initialServerURL: "https://vault.example.com",
+            twoFactorBackgroundGraceDuration: .milliseconds(80)
+        )
+        vm.email = "user@example.com"
+        vm.password = "WrongPassword!"
+        vm.customHeadersText = "CF-Access-Client-Id: demo-id\nCF-Access-Client-Secret: demo-secret"
+
+        // 1. Failed non-2FA sign-in preserves customHeadersText for retry.
+        LoginStubProtocol.mode = "invalid"
+        _ = await vm.submit()
+        #expect(vm.errorMessage != nil)
+        #expect(vm.customHeadersText.contains("CF-Access-Client-Id: demo-id"))
+        #expect(vm.hasHomelabOverrides == true)
+
+        // 2. Malformed custom headers surface error in requestPasswordHint().
+        let savedHeaders = vm.customHeadersText
+        vm.customHeadersText = "MalformedHeaderWithoutColon"
+        await vm.requestPasswordHint()
+        #expect(vm.errorMessage != nil)
+        vm.customHeadersText = savedHeaders
+
+        // 3. Entering 2FA stores pending password + pending headers, and brief .inactive preserves them.
+        LoginStubProtocol.mode = "2fa"
+        vm.password = "CorrectPassword!"
+        _ = await vm.submit()
+        #expect(vm.twoFactorChallenge != nil)
+        #expect(vm.hasPendingTwoFactorPassword == true)
+        #expect(vm.hasPendingCustomHeaders == true)
+        #expect(vm.hasHomelabOverrides == true)
+
+        vm.handleScenePhaseChange(isActive: false, isBackground: false)
+        #expect(vm.twoFactorChallenge != nil)
+        #expect(vm.hasPendingTwoFactorPassword == true)
+        #expect(vm.hasPendingCustomHeaders == true)
+
+        // 4. Returning to active cancels any background grace period; expiring grace period exits 2FA cleanly.
+        vm.handleScenePhaseChange(isActive: false, isBackground: true)
+        vm.handleScenePhaseChange(isActive: true, isBackground: false)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(vm.twoFactorChallenge != nil)
+        #expect(vm.hasPendingTwoFactorPassword == true)
+
+        vm.handleScenePhaseChange(isActive: false, isBackground: true)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.hasPendingTwoFactorPassword == false)
+        #expect(vm.hasPendingCustomHeaders == false)
+        #expect(vm.errorMessage != nil)
+
+        // 5. Direct clearSecretsOnBackground() clears both password AND twoFactorChallenge (no deadlock).
+        vm.password = "CorrectPassword!"
+        vm.customHeadersText = savedHeaders
+        _ = await vm.submit()
+        #expect(vm.twoFactorChallenge != nil)
+        vm.clearSecretsOnBackground()
+        #expect(vm.password.isEmpty)
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.twoFactorProvider == nil)
+        #expect(vm.hasPendingTwoFactorPassword == false)
+        #expect(vm.hasPendingCustomHeaders == false)
+    }
+
+    @Test("ItemEditViewModel clear() wipes initialSnapshot/TOTP cache and setType clears loginURIs")
+    func itemEditViewModelClearAndSetType() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-edit-clear-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        let existing = PlaintextCipher(
+            id: "edit-1",
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "super-secret-password",
+                totp: "INVALID-SEED!!!",
+                uris: [PlaintextUri(uri: "https://example.com")]
+            )),
+            name: "Example"
+        )
+        let editVM = ItemEditViewModel(store: store, existing: existing)
+        #expect(editVM.validationError != nil) // populates cachedTOTPValidation
+        editVM.clear()
+        #expect(editVM.hasUnsavedChanges == false)
+        #expect(editVM.name.isEmpty)
+        #expect(editVM.password.isEmpty)
+        #expect(editVM.loginURIs.isEmpty)
+        // Re-entering a valid name with no TOTP should have no stale validation error from cache.
+        editVM.name = "Fresh"
+        #expect(editVM.validationError == nil)
+
+        let createVM = ItemEditViewModel(store: store, type: .login)
+        createVM.addURI()
+        createVM.loginURIs[0].uri = "https://stale.example.com"
+        #expect(createVM.loginURIs.count == 1)
+        createVM.setType(.secureNote)
+        #expect(createVM.loginURIs.isEmpty)
+    }
+
+    @Test("VaultStore items(matching:) enforces deterministic id tie-breaking and pre-sorted order")
+    func vaultStoreDeterministicSortingAndPreSortedOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-sort-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = VaultDatabase(directoryURL: root)
+        let keychain = KeychainStore(configuration: .dataProtection(accessGroup: "test.ui", service: "test.sort"), itemStore: UIStubKeychainItemStore())
+        let engine = VaultEngine(
+            database: database,
+            keychain: keychain,
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            configuration: .init(enableAutomaticBackgroundSync: false)
+        )
+        let email = "sort@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let masterKey = try KDF.deriveMasterKey(password: Self.fixturePassword, email: email, parameters: kdf)
+        defer { masterKey.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(masterKey)
+        defer { stretched.erase() }
+        let userKey = try UIStubVaultURLProtocol.fixtureKey()
+        defer { userKey.erase() }
+        let wrappedKey = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+        try await database.saveAccount(.init(id: "sort", email: email, serverURL: "https://vault.example.com", kdfConfig: kdf, protectedUserKey: wrappedKey.stringValue))
+
+        let sharedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        // Insert out-of-order same-named items to verify pre-sort and deterministic `id` tie-breaking.
+        for (id, name, favorite) in [
+            ("id-c", "Shared", false),
+            ("id-a", "Shared", false),
+            ("id-b", "Shared", true),
+            ("id-z", "Alpha", false),
+        ] {
+            try await database.upsertCipher(CipherResponse(
+                id: id,
+                type: .login,
+                name: try SymmetricCrypto.encrypt(name, using: userKey),
+                favorite: favorite,
+                login: LoginModel(username: try SymmetricCrypto.encrypt("u", using: userKey)),
+                revisionDate: sharedDate
+            ))
+        }
+
+        let store = VaultStore(engine: engine)
+        try await store.unlockWithPassword(Self.fixturePassword)
+
+        // Pre-sorted `allItems` must already be in `.nameAscending` order with `id` tie-breaker.
+        #expect(store.allItems.map(\.id) == ["id-z", "id-a", "id-b", "id-c"])
+
+        let nameOrder = store.items(matching: VaultQuery(pinnedFirst: false, sortOrder: .nameAscending))
+        #expect(nameOrder.map(\.id) == ["id-z", "id-a", "id-b", "id-c"])
+
+        let pinnedOrder = store.items(matching: VaultQuery(pinnedFirst: true, sortOrder: .nameAscending))
+        #expect(pinnedOrder.map(\.id) == ["id-b", "id-z", "id-a", "id-c"])
+
+        let modifiedOrder = store.items(matching: VaultQuery(pinnedFirst: false, sortOrder: .modifiedDescending))
+        #expect(modifiedOrder.map(\.id) == ["id-z", "id-a", "id-b", "id-c"])
+
+        // Normalized search query returns identical deterministic results.
+        let s1 = store.items(matching: VaultQuery(searchQuery: "shared"))
+        let s2 = store.items(matching: VaultQuery(searchQuery: "  SHARED  "))
+        #expect(s1.map(\.id) == ["id-a", "id-b", "id-c"])
+        #expect(s2.map(\.id) == s1.map(\.id))
+
+        // Locking clears transient UI state and projections.
+        store.folderNameDraft = "Temp"
+        store.errorMessage = "Transient"
+        store.toastCoordinator.show(message: "Copied")
+        await store.lock()
+        #expect(store.allItems.isEmpty)
+        #expect(store.folderNameDraft.isEmpty)
+        #expect(store.errorMessage == nil)
+        #expect(store.toastCoordinator.activeToast == nil)
+    }
+
+    @Test("GeneratorViewModel clear() removes alias PII and OTPRingMath.isResetting detects true rollovers")
+    func generatorClearAndOTPRollover() {
+        let gen = GeneratorViewModel(engine: nil, defaultEmail: "alice@company.example")
+        #expect(gen.aliasBaseName == "alice")
+        #expect(gen.aliasDomain == "company.example")
+        gen.clear()
+        #expect(gen.aliasBaseName.isEmpty)
+        #expect(gen.aliasDomain.isEmpty)
+        gen.configureDefaultAlias(fromEmail: "bob@other.example")
+        #expect(gen.aliasBaseName == "bob")
+        #expect(gen.aliasDomain == "other.example")
+
+        // Clamping back to an already-active bound does not spuriously regenerate.
+        gen.mode = .username
+        gen.aliasSuffixLength = 2
+        let valueAtLowerBound = gen.generatedValue
+        gen.aliasSuffixLength = 1
+        #expect(gen.aliasSuffixLength == 2)
+        #expect(gen.generatedValue == valueAtLowerBound)
+
+        // OTPRingMath.isResetting: smooth during (29.0, 30.0) countdown, true on rollover jump or >= 0.999.
+        #expect(OTPRingMath.isResetting(fraction: 29.5 / 30.0, previousFraction: 29.8 / 30.0) == false)
+        #expect(OTPRingMath.isResetting(fraction: 29.8 / 30.0, previousFraction: 0.2 / 30.0) == true)
+        #expect(OTPRingMath.isResetting(fraction: 1.0, previousFraction: nil) == true)
+    }
 }

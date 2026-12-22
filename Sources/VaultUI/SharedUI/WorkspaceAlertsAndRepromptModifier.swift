@@ -8,31 +8,88 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     let isActive: Bool
     let onFolderDeleted: (@MainActor () -> Void)?
 
+    @State private var ownsDialogPresentation = false
+    @State private var ownsErrorPresentation = false
+    @State private var ownsRepromptPresentation = false
+
     public init(store: VaultStore, isActive: Bool = true, onFolderDeleted: (@MainActor () -> Void)? = nil) {
         self.store = store
         self.isActive = isActive
         self.onFolderDeleted = onFolderDeleted
     }
 
+    private var canPresentDialog: Bool {
+        isActive || ownsDialogPresentation
+    }
+
+    private var canPresentError: Bool {
+        store.activeDialog == nil && (isActive || ownsErrorPresentation)
+    }
+
+    private var canPresentReprompt: Bool {
+        store.activeDialog == nil && (isActive || ownsRepromptPresentation)
+    }
+
     private var isDialogPresented: Binding<Bool> {
         Binding(
-            get: { isActive && store.activeDialog != nil },
-            set: { if !$0 { store.activeDialog = nil; store.folderNameDraft = "" } }
+            get: { canPresentDialog && store.activeDialog != nil },
+            set: { presented in
+                guard canPresentDialog else { return }
+                if !presented {
+                    ownsDialogPresentation = false
+                    store.activeDialog = nil
+                    store.folderNameDraft = ""
+                }
+            }
         )
     }
 
     private var isErrorPresented: Binding<Bool> {
         Binding(
-            get: { isActive && store.errorMessage != nil },
-            set: { if !$0 { store.errorMessage = nil } }
+            get: { canPresentError && store.errorMessage != nil },
+            set: { presented in
+                guard canPresentError else { return }
+                if !presented {
+                    ownsErrorPresentation = false
+                    store.errorMessage = nil
+                }
+            }
         )
     }
 
     private var activeRepromptBinding: Binding<PendingReprompt?> {
         Binding(
-            get: { isActive ? store.pendingReprompt : nil },
-            set: { store.pendingReprompt = $0 }
+            get: { canPresentReprompt ? store.pendingReprompt : nil },
+            set: { newValue in
+                guard canPresentReprompt else { return }
+                if newValue == nil {
+                    ownsRepromptPresentation = false
+                    store.pendingReprompt = nil
+                } else {
+                    store.pendingReprompt = newValue
+                }
+            }
         )
+    }
+
+    private func syncPresentationOwnership() {
+        if store.activeDialog == nil {
+            ownsDialogPresentation = false
+        } else if isActive {
+            ownsDialogPresentation = true
+        }
+
+        if store.errorMessage == nil {
+            ownsErrorPresentation = false
+        } else if isActive && store.activeDialog == nil {
+            ownsErrorPresentation = true
+        }
+
+        if store.pendingReprompt == nil {
+            ownsRepromptPresentation = false
+        } else if isActive && store.activeDialog == nil {
+            ownsRepromptPresentation = true
+        }
     }
 
     public func body(content: Content) -> some View {
@@ -42,7 +99,10 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 RepromptPasswordSheet(
                     message: Text(verbatim: pending.reason),
                     onVerify: { pw in try await store.confirmReprompt(password: pw) },
-                    onCancel: { store.pendingReprompt = nil }
+                    onCancel: {
+                        ownsRepromptPresentation = false
+                        store.pendingReprompt = nil
+                    }
                 )
             }
             .alert(dialog.map(dialogTitle) ?? Text(""), isPresented: isDialogPresented, presenting: dialog) { dialog in
@@ -67,6 +127,11 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
             } message: { error in
                 Text(verbatim: error)
             }
+            .onAppear { syncPresentationOwnership() }
+            .onChange(of: isActive) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.activeDialog?.id) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.errorMessage) { _, _ in syncPresentationOwnership() }
+            .onChange(of: store.pendingReprompt?.id) { _, _ in syncPresentationOwnership() }
     }
 
     @ViewBuilder

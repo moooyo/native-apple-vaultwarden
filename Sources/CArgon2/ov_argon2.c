@@ -2,7 +2,6 @@
 #include "argon2.h"
 #include "core.h"
 
-#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -16,13 +15,8 @@ static int ov_argon2_ctx(argon2_context *context, argon2_type type) {
         return ARGON2_INCORRECT_TYPE;
     }
 
-    uint32_t memory_blocks = context->m_cost;
-    if (memory_blocks < 2 * ARGON2_SYNC_POINTS * context->lanes) {
-        memory_blocks = 2 * ARGON2_SYNC_POINTS * context->lanes;
-    }
-
-    uint32_t segment_length = memory_blocks / (context->lanes * ARGON2_SYNC_POINTS);
-    memory_blocks = segment_length * (context->lanes * ARGON2_SYNC_POINTS);
+    uint32_t segment_length = context->m_cost / (context->lanes * ARGON2_SYNC_POINTS);
+    uint32_t memory_blocks = segment_length * (context->lanes * ARGON2_SYNC_POINTS);
 
     argon2_instance_t instance = {0};
     instance.version = context->version;
@@ -32,7 +26,7 @@ static int ov_argon2_ctx(argon2_context *context, argon2_type type) {
     instance.segment_length = segment_length;
     instance.lane_length = segment_length * ARGON2_SYNC_POINTS;
     instance.lanes = context->lanes;
-    instance.threads = context->threads > context->lanes ? context->lanes : context->threads;
+    instance.threads = context->threads;
     instance.type = type;
 
     result = initialize(&instance, context);
@@ -92,7 +86,7 @@ int ov_argon2id_hash_raw_ext(
     if (adlen > UINT32_MAX || (adlen > 0 && ad == NULL)) {
         return OV_ARGON2_INVALID_PARAM;
     }
-    if (t_cost == 0 || parallelism == 0 || m_cost_kib < 8U * parallelism) {
+    if (t_cost == 0 || parallelism == 0 || parallelism > ARGON2_MAX_LANES || m_cost_kib < 8U * parallelism) {
         return OV_ARGON2_INVALID_PARAM;
     }
 
@@ -124,6 +118,9 @@ int ov_argon2id_hash_raw_ext(
     }
     if (rc == ARGON2_MEMORY_ALLOCATION_ERROR) {
         return OV_ARGON2_MEMORY_ALLOC_ERROR;
+    }
+    if (rc == ARGON2_THREAD_FAIL) {
+        return OV_ARGON2_THREAD_ERROR;
     }
     return OV_ARGON2_INVALID_PARAM;
 }

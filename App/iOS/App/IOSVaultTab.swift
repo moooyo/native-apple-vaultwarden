@@ -53,11 +53,10 @@ enum IOSVaultRoute: Hashable {
 /// two-column split with independent pane headers/toolbars on iPad (`iPad-Vault.dc.html`).
 struct IOSVaultTab: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Namespace private var pinnedZoomNamespace
 
     let store: VaultStore
+    let isActiveTab: Bool
     let scopedQuery: VaultQuery?
     let forcedTitleKey: LocalizedStringKey?
     let forcedVerbatimTitle: String?
@@ -68,6 +67,7 @@ struct IOSVaultTab: View {
     @State private var path: [IOSVaultRoute] = []
     @State private var padSelectedCipherID: String?
     @State private var isShowingPadSearch = false
+    @State private var padSearchPath: [IOSVaultRoute] = []
 
     private var isPadRegular: Bool {
         horizontalSizeClass == .regular
@@ -122,6 +122,62 @@ struct IOSVaultTab: View {
                 phoneNavigationStack
             }
         }
+        .onChange(of: horizontalSizeClass) { oldClass, newClass in
+            guard oldClass != newClass else { return }
+            if newClass == .regular {
+                if activeChip == .totp {
+                    activeChip = .all
+                }
+                if case .item(let id) = path.last {
+                    padSelectedCipherID = id
+                    if scopedQuery == nil,
+                       activeChip != .all,
+                       !displayedItems.contains(where: { $0.id == id }) {
+                        activeChip = .all
+                    }
+                    isShowingPadSearch = false
+                } else if path.last == .search {
+                    isShowingPadSearch = true
+                }
+                path.removeAll()
+            } else {
+                if activeChip == .pinned {
+                    activeChip = .all
+                }
+                if isShowingPadSearch {
+                    path = [.search] + padSearchPath
+                    padSearchPath.removeAll()
+                    isShowingPadSearch = false
+                } else if let selectedID = padSelectedCipherID, path.last != .item(selectedID) {
+                    path = [.item(selectedID)]
+                }
+            }
+        }
+    }
+
+    private func consumeSelectedCipherForPhone() {
+        guard isActiveTab, let targetID = store.selectedCipherID else { return }
+        store.selectedCipherID = nil
+        if path.last != .item(targetID) {
+            path.append(.item(targetID))
+        }
+    }
+
+    private func consumeSelectedCipherForPad() {
+        guard isActiveTab else { return }
+        if let targetID = store.selectedCipherID {
+            store.selectedCipherID = nil
+            isShowingPadSearch = false
+            padSearchPath.removeAll()
+            if scopedQuery == nil,
+               activeChip != .all,
+               !displayedItems.contains(where: { $0.id == targetID }) {
+                activeChip = .all
+            }
+            padSelectedCipherID = targetID
+        } else if padSelectedCipherID == nil {
+            padSelectedCipherID = displayedItems.first?.id
+        }
     }
 
     // MARK: - iPhone Single-Column NavigationStack (`Main.dc.html`)
@@ -135,7 +191,8 @@ struct IOSVaultTab: View {
                             store: store,
                             chips: IOSVaultFilterChip.phoneChips,
                             selection: $activeChip,
-                            wrapping: false
+                            wrapping: false,
+                            onActivity: onActivity
                         )
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                         .listRowBackground(Color.clear)
@@ -172,10 +229,16 @@ struct IOSVaultTab: View {
                                 }
                             }
                             .contextMenu {
-                                Button { store.beginRenameFolder(folder) } label: {
+                                Button {
+                                    onActivity()
+                                    store.beginRenameFolder(folder)
+                                } label: {
                                     Label { Text("Rename…", bundle: .vaultUI) } icon: { Image(systemName: "pencil") }
                                 }
-                                Button(role: .destructive) { store.beginDeleteFolder(folder) } label: {
+                                Button(role: .destructive) {
+                                    onActivity()
+                                    store.beginDeleteFolder(folder)
+                                } label: {
                                     Label { Text("Delete Folder…", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                                 }
                             }
@@ -201,7 +264,10 @@ struct IOSVaultTab: View {
                                 .foregroundStyle(Color(uiColor: .label))
                                 .textCase(nil)
                             Spacer()
-                            Button { store.beginCreateFolder() } label: {
+                            Button {
+                                onActivity()
+                                store.beginCreateFolder()
+                            } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundStyle(Color.accentColor)
@@ -256,14 +322,23 @@ struct IOSVaultTab: View {
                             }
                             .contextMenu {
                                 if item.hasPassword {
-                                    Button { store.copyPassword(for: item) } label: {
+                                    Button {
+                                        onActivity()
+                                        store.copyPassword(for: item)
+                                    } label: {
                                         Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
                                     }
                                 }
-                                Button(role: .destructive) { store.softDelete(item: item) } label: {
+                                Button(role: .destructive) {
+                                    onActivity()
+                                    store.softDelete(item: item)
+                                } label: {
                                     Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                                 }
-                                Button { Task { await store.archive(id: item.id) } } label: {
+                                Button {
+                                    onActivity()
+                                    Task { await store.archive(id: item.id) }
+                                } label: {
                                     Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                                 }
                             }
@@ -319,7 +394,6 @@ struct IOSVaultTab: View {
                 _ = await store.sync(forceFullSync: true)
             }
             .navigationTitle(navigationTitleText)
-            .vaultToastHost(coordinator: store.toastCoordinator)
             .toolbar { phoneVaultToolbar }
             .navigationDestination(for: IOSVaultRoute.self) { route in
                 switch route {
@@ -328,10 +402,8 @@ struct IOSVaultTab: View {
                         store: store,
                         cipherID: id,
                         dismissOnDelete: true,
-                        onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) },
                         onCloned: { clonedID in path.append(.item(clonedID)) }
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
 
                 case .folder(let folderID):
                     IOSFolderDetailView(
@@ -340,7 +412,6 @@ struct IOSVaultTab: View {
                         onPresentEdit: onPresentEdit,
                         onActivity: onActivity
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
 
                 case .unfiled:
                     IOSFolderDetailView(
@@ -349,36 +420,33 @@ struct IOSVaultTab: View {
                         onPresentEdit: onPresentEdit,
                         onActivity: onActivity
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
 
                 case .hidden:
                     IOSCombinedTrashAndArchiveView(
                         store: store,
-                        onPresentEdit: onPresentEdit
+                        onSelectItem: { id in
+                            onActivity()
+                            path.append(.item(id))
+                        },
+                        onActivity: onActivity
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
 
                 case .search:
                     IOSSearchScreen(
                         store: store,
-                        onPresentEdit: onPresentEdit,
                         onActivity: onActivity
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             }
         }
         .onAppear {
-            if let targetID = store.selectedCipherID, path.last != .item(targetID) {
-                path.append(.item(targetID))
-                store.selectedCipherID = nil
-            }
+            consumeSelectedCipherForPhone()
         }
-        .onChange(of: store.selectedCipherID) { _, newID in
-            if let newID, path.last != .item(newID) {
-                path.append(.item(newID))
-                store.selectedCipherID = nil
-            }
+        .onChange(of: store.selectedCipherID) { _, _ in
+            consumeSelectedCipherForPhone()
+        }
+        .onChange(of: isActiveTab) { _, _ in
+            consumeSelectedCipherForPhone()
         }
     }
 
@@ -403,7 +471,6 @@ struct IOSVaultTab: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .matchedTransitionSource(id: item.id, in: pinnedZoomNamespace)
             }
         }
     }
@@ -416,14 +483,25 @@ struct IOSVaultTab: View {
 
         return Group {
             if isShowingPadSearch {
-                NavigationStack {
+                NavigationStack(path: $padSearchPath) {
                     IOSSearchScreen(
                         store: store,
-                        onPresentEdit: onPresentEdit,
                         onActivity: onActivity,
-                        onClose: { isShowingPadSearch = false }
+                        onClose: {
+                            padSearchPath.removeAll()
+                            isShowingPadSearch = false
+                        }
                     )
-                    .vaultToastHost(coordinator: store.toastCoordinator)
+                    .navigationDestination(for: IOSVaultRoute.self) { route in
+                        if case .item(let id) = route {
+                            ItemDetailScreen(
+                                store: store,
+                                cipherID: id,
+                                dismissOnDelete: true,
+                                onCloned: { clonedID in padSearchPath.append(.item(clonedID)) }
+                            )
+                        }
+                    }
                 }
             } else {
                 HStack(spacing: 0) {
@@ -469,7 +547,10 @@ struct IOSVaultTab: View {
                                     Menu {
                                         Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
                                             get: { store.sortOrder },
-                                            set: { store.sortOrder = $0 }
+                                            set: {
+                                                onActivity()
+                                                store.sortOrder = $0
+                                            }
                                         )) {
                                             ForEach(VaultSortOrder.allCases) { order in
                                                 Text(order.titleKey, bundle: .vaultUI).tag(order)
@@ -512,7 +593,8 @@ struct IOSVaultTab: View {
                                 store: store,
                                 chips: IOSVaultFilterChip.padChips,
                                 selection: $activeChip,
-                                wrapping: true
+                                wrapping: true,
+                                onActivity: onActivity
                             )
                             .padding(.horizontal, 16)
                             .padding(.bottom, 12)
@@ -554,25 +636,43 @@ struct IOSVaultTab: View {
                                         .contextMenu {
                                             if item.isActive {
                                                 if item.hasPassword {
-                                                    Button { store.copyPassword(for: item) } label: {
+                                                    Button {
+                                                        onActivity()
+                                                        store.copyPassword(for: item)
+                                                    } label: {
                                                         Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
                                                     }
                                                 }
-                                                Button(role: .destructive) { store.softDelete(item: item) } label: {
+                                                Button(role: .destructive) {
+                                                    onActivity()
+                                                    store.softDelete(item: item)
+                                                } label: {
                                                     Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                                                 }
-                                                Button { Task { await store.archive(id: item.id) } } label: {
+                                                Button {
+                                                    onActivity()
+                                                    Task { await store.archive(id: item.id) }
+                                                } label: {
                                                     Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
                                                 }
                                             } else if item.isTrashed {
-                                                Button { Task { await store.restore(id: item.id) } } label: {
+                                                Button {
+                                                    onActivity()
+                                                    Task { await store.restore(id: item.id) }
+                                                } label: {
                                                     Label { Text("Restore", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
                                                 }
-                                                Button(role: .destructive) { store.activeDialog = .permanentDelete(item) } label: {
+                                                Button(role: .destructive) {
+                                                    onActivity()
+                                                    store.activeDialog = .permanentDelete(item)
+                                                } label: {
                                                     Label { Text("Delete Permanently", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
                                                 }
                                             } else if item.isArchived {
-                                                Button { Task { await store.unarchive(id: item.id) } } label: {
+                                                Button {
+                                                    onActivity()
+                                                    Task { await store.unarchive(id: item.id) }
+                                                } label: {
                                                     Label { Text("Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "tray.and.arrow.up") }
                                                 }
                                             }
@@ -595,9 +695,9 @@ struct IOSVaultTab: View {
                                 store: store,
                                 cipherID: activeID,
                                 dismissOnDelete: false,
-                                onEdit: { cipher, pw in onPresentEdit(.edit(cipher: cipher, repromptPassword: pw)) },
                                 onCloned: { clonedID in padSelectedCipherID = clonedID }
                             )
+                            .id(activeID)
                         } else {
                             VStack {
                                 Text("No Item Selected", bundle: .vaultUI)
@@ -610,14 +710,16 @@ struct IOSVaultTab: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .vaultToastHost(coordinator: store.toastCoordinator)
             }
         }
         .onAppear {
-            if padSelectedCipherID == nil { padSelectedCipherID = store.selectedCipherID ?? items.first?.id }
+            consumeSelectedCipherForPad()
         }
-        .onChange(of: store.selectedCipherID) { _, newID in
-            if let newID { padSelectedCipherID = newID }
+        .onChange(of: store.selectedCipherID) { _, _ in
+            consumeSelectedCipherForPad()
+        }
+        .onChange(of: isActiveTab) { _, _ in
+            consumeSelectedCipherForPad()
         }
     }
 
@@ -670,7 +772,10 @@ struct IOSVaultTab: View {
             Menu {
                 Picker(String(localized: "Sort By", bundle: .vaultUI), selection: Binding(
                     get: { store.sortOrder },
-                    set: { store.sortOrder = $0 }
+                    set: {
+                        onActivity()
+                        store.sortOrder = $0
+                    }
                 )) {
                     ForEach(VaultSortOrder.allCases) { order in
                         Text(order.titleKey, bundle: .vaultUI).tag(order)
@@ -709,6 +814,7 @@ struct IOSVaultFilterChipStrip: View {
     let chips: [IOSVaultFilterChip]
     @Binding var selection: IOSVaultFilterChip
     let wrapping: Bool
+    let onActivity: () -> Void
 
     @State private var selectionTrigger = 0
 
@@ -746,6 +852,7 @@ struct IOSVaultFilterChipStrip: View {
         let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
 
         return Button {
+            onActivity()
             selection = chip
             selectionTrigger &+= 1
         } label: {

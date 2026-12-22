@@ -59,7 +59,7 @@ struct VaultNetworkTests {
             _ = try await transport.perform(URLRequest(url: URL(string: "https://\(host)/redirect")!))
         }
 
-        await #expect(throws: HTTPTransport.responseTooLargeError) {
+        await #expect(throws: NetworkingError.responseTooLarge(maximumBytes: 512)) {
             _ = try await transport.perform(
                 URLRequest(url: URL(string: "https://\(host)/big")!),
                 maximumResponseBytes: 512
@@ -113,5 +113,137 @@ struct VaultNetworkTests {
 
         #expect(lock.withLock { tokenHits } == 1)
         #expect(revisions.allSatisfy { $0 == 1_715_509_230_123 })
+    }
+
+    @Test("HTTPTransport incrementally aborts oversized streams before buffering unbounded chunks and scopes custom headers by origin")
+    func httpTransportIncrementalStreamCancellationAndOriginScoping() async throws {
+        let hostA = TestFixtures.uniqueHost()
+        let hostB = TestFixtures.uniqueHost()
+        defer {
+            StubURLProtocol.unregister(host: hostA)
+            StubURLProtocol.unregister(host: hostB)
+        }
+
+        let stateLock = NSLock()
+        nonisolated(unsafe) var chunksDelivered = 0
+        nonisolated(unsafe) var didStopEarly = false
+        nonisolated(unsafe) var hostASawHeader = false
+        nonisolated(unsafe) var hostBSawHeader = false
+
+        StubURLProtocol.register(host: hostA) { req, _ in
+            if req.value(forHTTPHeaderField: "X-Homelab-Secret") == "top-secret" {
+                stateLock.withLock { hostASawHeader = true }
+            }
+            if req.url?.path == "/stream-huge" {
+                return .streamingChunks(
+                    statusCode: 200,
+                    chunkSize: 512,
+                    totalChunks: 200,
+                    onChunkSent: { count in
+                        stateLock.withLock { chunksDelivered = max(chunksDelivered, count) }
+                    },
+                    onStop: {
+                        stateLock.withLock { didStopEarly = true }
+                    }
+                )
+            }
+            if req.url?.path == "/error-download" {
+                return .response(statusCode: 404, body: Data(#"{"message":"Attachment gone"}"#.utf8))
+            }
+            return .response(statusCode: 200, body: Data("ok".utf8))
+        }
+
+        StubURLProtocol.register(host: hostB) { req, _ in
+            if req.value(forHTTPHeaderField: "X-Homelab-Secret") != nil {
+                stateLock.withLock { hostBSawHeader = true }
+            }
+            return .response(statusCode: 200, body: Data("cross-origin".utf8))
+        }
+
+        let env = try ServerEnvironment(
+            baseURL: URL(string: "https://\(hostA)")!,
+            customHeaders: ["X-Homelab-Secret": "top-secret"]
+        )
+        let transport = HTTPTransport(
+            environment: env,
+            baseConfiguration: StubURLProtocol.makeStubSessionConfiguration()
+        )
+
+        // 1. Incremental size cap aborts mid-stream well before all 200 chunks are sent.
+        await #expect(throws: NetworkingError.responseTooLarge(maximumBytes: 1024)) {
+            _ = try await transport.perform(
+                URLRequest(url: URL(string: "https://\(hostA)/stream-huge")!),
+                maximumResponseBytes: 1024
+            )
+        }
+        #expect(stateLock.withLock { chunksDelivered } < 50)
+        #expect(stateLock.withLock { didStopEarly } == true)
+
+        // 2. Origin-scoped custom headers attach to hostA but NEVER leak to cross-origin hostB.
+        _ = try await transport.perform(URLRequest(url: URL(string: "https://\(hostA)/ok")!))
+        _ = try await transport.perform(URLRequest(url: URL(string: "https://\(hostB)/other")!))
+        #expect(stateLock.withLock { hostASawHeader } == true)
+        #expect(stateLock.withLock { hostBSawHeader } == false)
+
+        // 3. downloadAttachment preserves pre-existing destination on 4xx and surfaces server error message.
+        let dir = try TempTestDirectory.make(prefix: "ov-net-dl")
+        defer { TempTestDirectory.remove(dir) }
+        let dest = dir.appendingPathComponent("keep-me.bin")
+        try Data("EXISTING".utf8).write(to: dest)
+
+        let client = BitwardenAPIClient(environment: env, transport: transport)
+        do {
+            try await client.downloadAttachment(
+                from: URL(string: "https://\(hostA)/error-download")!,
+                to: dest,
+                maximumBytes: 1024 * 1024
+            )
+            Issue.record("Expected HTTP 404 error from downloadAttachment.")
+        } catch NetworkingError.httpStatus(404, let message) {
+            #expect(message == "Attachment gone")
+        }
+        #expect(try String(contentsOf: dest, encoding: .utf8) == "EXISTING")
+    }
+
+    @Test("ServerEnvironment normalizes host casing, trailing dot, default ports, subpath downloads, and RFC 9110 headers")
+    func serverEnvironmentNormalizationAndHeaderHardening() throws {
+        let env1 = try ServerEnvironment(baseURL: URL(string: "https://Vault.Example.COM.:443/vault/")!)
+        let env2 = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/vault")!)
+        #expect(env1.baseURL == env2.baseURL)
+        #expect(env1.baseURL.absoluteString == "https://vault.example.com/vault")
+
+        let httpEnv = try ServerEnvironment(
+            baseURL: URL(string: "http://LOCALHOST.:80/sub/")!,
+            allowLoopbackHTTPPort: 80
+        )
+        #expect(httpEnv.baseURL.absoluteString == "http://localhost/sub")
+
+        // Relative attachment URL under subpath deployment preserves `/vault/`.
+        let (resolved, isSameOrigin) = try env1.validateDownloadURL(URL(string: "attachments/c1/a1")!)
+        #expect(resolved.absoluteString == "https://vault.example.com/vault/attachments/c1/a1")
+        #expect(isSameOrigin == true)
+
+        // Forbidden hop-by-hop headers, control chars, and leading/trailing whitespace values are stripped;
+        // duplicate case variants deduplicate deterministically.
+        let sanitized = ServerEnvironment.sanitizeCustomHeaders([
+            "Proxy-Authorization": "Basic abc",
+            "Connection": "keep-alive",
+            "Upgrade": "h2c",
+            "TE": "trailers",
+            "Trailer": "Expires",
+            "Keep-Alive": "timeout=5",
+            "Proxy-Connection": "keep-alive",
+            "Expect": "100-continue",
+            "X-Bad-Leading": " value",
+            "X-Bad-Trailing": "value ",
+            "X-Bad-Control": "val\u{0007}ue",
+            "x-dup": "lower",
+            "X-Dup": "upper",
+            "X-Valid": "ok-123",
+        ])
+        #expect(sanitized.count == 2)
+        #expect(sanitized["X-Valid"] == "ok-123")
+        // Sorted lexicographically: "X-Dup" < "x-dup" in ASCII, so "X-Dup" always wins deterministically.
+        #expect(sanitized["X-Dup"] == "upper")
     }
 }

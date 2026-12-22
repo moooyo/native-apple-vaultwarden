@@ -103,6 +103,10 @@ final class MacAppState {
     @ObservationIgnored private var lastObservedGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedPhase: VaultStore.Phase = .signedOut
     @ObservationIgnored private var lastObservedHotKeyEnabled: Bool = false
+    @ObservationIgnored private var initialSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var preserveSelectionOnNextSidebarChange = false
+    @ObservationIgnored private var isSendScreenMounted = false
+    @ObservationIgnored private var pendingNewSendOnAppear = false
 
     var sidebarSelection: MacSidebarDestination? = .allItems
     var searchQuery: String = ""
@@ -112,6 +116,9 @@ final class MacAppState {
     var isExportSheetPresented = false
     var infoCommandTrigger = 0
     var editCommandTrigger = 0
+    var newSendCommandTrigger = 0
+    var pendingAutoOpenEditCipherID: String?
+    var pendingAutoOpenInfoCipherID: String?
 
     var currentQuery: VaultQuery {
         let dest = sidebarSelection ?? .allItems
@@ -150,8 +157,9 @@ final class MacAppState {
             await result.engine.setSSHAgentManager(sshServer)
 
             let store = VaultStore(engine: result.engine)
-            await sshServer.setApprovalHandler { request in
-                await MacSSHApprovalCoordinator.shared.requestApproval(request, store: store)
+            await sshServer.setApprovalHandler { [weak store] request in
+                guard let store else { return SSHApprovalDecision(approved: false) }
+                return await MacSSHApprovalCoordinator.shared.requestApproval(request, store: store)
             }
             await result.engine.restoreSSHAgentIfPersisted()
 
@@ -176,8 +184,8 @@ final class MacAppState {
 
             activity.start()
             await store.bootstrap()
-            await handlePhaseChanged()
             startObservingStoreLifecycle()
+            handlePhaseChanged()
             Self.logger.notice("OpenVault macOS composition root initialized.")
         } catch {
             Self.logger.error("OpenVault macOS bootstrap failed: \(error.localizedDescription, privacy: .public)")
@@ -187,9 +195,13 @@ final class MacAppState {
 
     func shutdownForTermination() async {
         isObservingStore = false
-        await engine?.stopSSHAgentForTeardown()
+        initialSyncTask?.cancel()
+        initialSyncTask = nil
+        MacSSHApprovalCoordinator.shared.cancelActivePrompt()
+        VaultClipboard.shared.clearIfOwned()
         await engine?.lock()
         await database?.closeConnection()
+        await engine?.stopSSHAgentForTeardown()
     }
 
     /// Observes `VaultStore` session/policy transitions directly on `MacAppState` so clipboard clearing,
@@ -211,16 +223,28 @@ final class MacAppState {
             _ = store.policy.globalLockHotKeyEnabled
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                await self?.processObservedStoreLifecycleChange()
+                self?.processObservedStoreLifecycleChange()
             }
         }
     }
 
-    private func processObservedStoreLifecycleChange() async {
+    private func processObservedStoreLifecycleChange() {
         guard isObservingStore, let store else { return }
-        let currentGeneration = store.contentGeneration
-        let currentPhase = store.phase
-        let currentHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+        var currentGeneration = lastObservedGeneration
+        var currentPhase = lastObservedPhase
+        var currentHotKeyEnabled = lastObservedHotKeyEnabled
+
+        // Re-arm observation synchronously while reading the current snapshot so lock, sign-out,
+        // or clipboard-clear transitions can never be dropped while async work is in flight.
+        withObservationTracking {
+            currentGeneration = store.contentGeneration
+            currentPhase = store.phase
+            currentHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.processObservedStoreLifecycleChange()
+            }
+        }
 
         if currentGeneration != lastObservedGeneration {
             lastObservedGeneration = currentGeneration
@@ -239,19 +263,26 @@ final class MacAppState {
             }()
             lastObservedPhase = currentPhase
             if !sameUnlockedAccount {
-                await handlePhaseChanged()
+                handlePhaseChanged()
             }
         }
-        trackNextStoreLifecycleChange()
     }
 
     // MARK: - State Reconciliation & Lifecycle
 
     func reconcileSidebarSelectionAfterVaultReload() {
         guard let store else { return }
-        if case .folder(let folderID) = sidebarSelection,
-           !store.folders.contains(where: { $0.id == folderID }) {
-            sidebarSelection = .allItems
+        switch sidebarSelection {
+        case .folder(let folderID):
+            if !store.folders.contains(where: { $0.id == folderID }) {
+                sidebarSelection = .allItems
+            }
+        case .unfiled:
+            if store.unfiledCount == 0 {
+                sidebarSelection = .allItems
+            }
+        default:
+            break
         }
     }
 
@@ -259,9 +290,12 @@ final class MacAppState {
         guard let store else { return }
         if store.isUnlocked && store.policy.globalLockHotKeyEnabled {
             if !globalHotKeyManager.isRegistered {
-                globalHotKeyManager.registerLockVaultHotKey { [weak self] in
+                let registered = globalHotKeyManager.registerLockVaultHotKey { [weak self] in
                     guard let self, let store = self.store, store.isUnlocked else { return }
                     Task { await store.lock() }
+                }
+                if !registered {
+                    Self.logger.warning("Failed to register global lock vault hotkey (⇧⌘L); another app may already hold it.")
                 }
             }
         } else {
@@ -280,19 +314,31 @@ final class MacAppState {
         isExportSheetPresented = false
         searchQuery = ""
         isSearchPresented = false
+        pendingAutoOpenEditCipherID = nil
+        pendingAutoOpenInfoCipherID = nil
+        pendingNewSendOnAppear = false
+        preserveSelectionOnNextSidebarChange = false
     }
 
-    func handlePhaseChanged() async {
+    func handlePhaseChanged() {
         guard let store else { return }
         syncGlobalHotKeyRegistration()
         switch store.phase {
         case .unlocked(let account):
             if account.lastSyncDate == nil {
-                _ = await store.sync(forceFullSync: false)
+                initialSyncTask?.cancel()
+                initialSyncTask = Task { @MainActor [weak store] in
+                    guard let store, store.isUnlocked else { return }
+                    _ = await store.sync(forceFullSync: false)
+                }
             }
         case .locked:
+            initialSyncTask?.cancel()
+            initialSyncTask = nil
             globalHotKeyManager.unregister()
         case .signedOut:
+            initialSyncTask?.cancel()
+            initialSyncTask = nil
             sidebarSelection = .allItems
             searchQuery = ""
             globalHotKeyManager.unregister()
@@ -323,14 +369,69 @@ final class MacAppState {
     }
 
     func beginEditingItem(_ item: VaultItemIndex) {
-        guard let store, !item.isTrashed, !item.isArchived else { return }
+        guard let store, item.isActive else { return }
+        let alreadyPending = pendingAutoOpenEditCipherID == item.id
+        pendingAutoOpenEditCipherID = item.id
         store.selectedCipherID = item.id
-        editCommandTrigger &+= 1
+        if alreadyPending {
+            editCommandTrigger &+= 1
+        }
+    }
+
+    func beginShowingItemInfo(_ item: VaultItemIndex) {
+        guard let store, item.isActive else { return }
+        let alreadyPending = pendingAutoOpenInfoCipherID == item.id
+        pendingAutoOpenInfoCipherID = item.id
+        store.selectedCipherID = item.id
+        if alreadyPending {
+            infoCommandTrigger &+= 1
+        }
+    }
+
+    func clearPendingDetailCommands() {
+        pendingAutoOpenEditCipherID = nil
+        pendingAutoOpenInfoCipherID = nil
+    }
+
+    func beginCreatingNewSend() {
+        guard store?.isUnlocked == true else { return }
+        if isSendScreenMounted && sidebarSelection == .send {
+            newSendCommandTrigger &+= 1
+        } else {
+            pendingNewSendOnAppear = true
+            sidebarSelection = .send
+        }
+    }
+
+    func setSendScreenMounted(_ mounted: Bool) {
+        isSendScreenMounted = mounted
+        if mounted, pendingNewSendOnAppear {
+            pendingNewSendOnAppear = false
+            Task { @MainActor [weak self] in
+                guard let self, self.isSendScreenMounted, self.sidebarSelection == .send, self.store?.isUnlocked == true else {
+                    return
+                }
+                self.newSendCommandTrigger &+= 1
+            }
+        }
+    }
+
+    func switchSidebarPreservingSelection(to destination: MacSidebarDestination) {
+        if sidebarSelection != destination {
+            preserveSelectionOnNextSidebarChange = true
+            sidebarSelection = destination
+        }
+    }
+
+    func consumePreserveSelectionOnSidebarChange() -> Bool {
+        guard preserveSelectionOnNextSidebarChange else { return false }
+        preserveSelectionOnNextSidebarChange = false
+        return true
     }
 
     func selectClonedItem(_ cipherID: String) {
         if sidebarSelection == .archive || sidebarSelection == .favorites {
-            sidebarSelection = .allItems
+            switchSidebarPreservingSelection(to: .allItems)
         }
         store?.selectedCipherID = cipherID
     }
@@ -339,7 +440,7 @@ final class MacAppState {
         guard let store, store.isUnlocked else { return }
         isSearchPresented = false
         searchQuery = ""
-        sidebarSelection = .allItems
+        switchSidebarPreservingSelection(to: .allItems)
         store.selectedCipherID = cipherID
     }
 
@@ -347,9 +448,12 @@ final class MacAppState {
         guard store?.isUnlocked == true else { return }
         if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
+            isSearchPresented = true
+        } else if isSearchPresented {
+            isSearchPresented = false
             Task { @MainActor [weak self] in
-                await Task.yield()
-                self?.isSearchPresented = true
+                guard let self, self.store?.isUnlocked == true else { return }
+                self.isSearchPresented = true
             }
         } else {
             isSearchPresented = true

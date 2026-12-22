@@ -63,7 +63,7 @@ public struct SSHWireReader {
     }
 
     public mutating func readUInt32() throws -> UInt32 {
-        guard offset + 4 <= bytes.count else {
+        guard bytes.count - offset >= 4 else {
             throw SSHAgentError.malformedWireFrame("Unexpected EOF reading uint32")
         }
         let v = (UInt32(bytes[offset]) << 24)
@@ -74,8 +74,20 @@ public struct SSHWireReader {
         return v
     }
 
+    public mutating func readUInt64() throws -> UInt64 {
+        guard bytes.count - offset >= 8 else {
+            throw SSHAgentError.malformedWireFrame("Unexpected EOF reading uint64")
+        }
+        var v: UInt64 = 0
+        for i in 0..<8 {
+            v = (v << 8) | UInt64(bytes[offset + i])
+        }
+        offset += 8
+        return v
+    }
+
     public mutating func readRawBytes(count: Int) throws -> Data {
-        guard count >= 0, offset + count <= bytes.count else {
+        guard count >= 0, count <= bytes.count - offset else {
             throw SSHAgentError.malformedWireFrame("Unexpected EOF reading \(count) bytes")
         }
         let slice = Data(bytes[offset..<(offset + count)])
@@ -100,15 +112,62 @@ public struct SSHWireReader {
     }
 
     public mutating func readMPIntUnsignedBytes(maxLength: Int = 1024) throws -> Data {
-        let raw = try readLengthPrefixedData(maxLength: maxLength)
-        if let first = raw.first, (first & 0x80) != 0 {
+        let len = Int(try readUInt32())
+        guard len <= maxLength else {
+            throw SSHAgentError.frameTooLarge(len)
+        }
+        guard len <= bytes.count - offset else {
+            throw SSHAgentError.malformedWireFrame("Unexpected EOF reading \(len) bytes")
+        }
+        let start = offset
+        let end = offset + len
+        offset = end
+        if start < end, (bytes[start] & 0x80) != 0 {
             throw SSHAgentError.malformedKey("Negative mpint")
         }
-        var trimmed = raw
-        while trimmed.first == 0x00 && trimmed.count > 1 {
-            trimmed.removeFirst()
+        var firstNonZero = start
+        while firstNonZero < end - 1 && bytes[firstNonZero] == 0x00 {
+            firstNonZero += 1
         }
-        return trimmed
+        return Data(bytes[firstNonZero..<end])
+    }
+
+    /// Reads a non-negative RFC 4251 `mpint` directly from the internal byte buffer into a single
+    /// pre-allocated fixed-width big-endian `Data` (left-padded with zeros), avoiding intermediate
+    /// unzeroed `Data` copies or CoW reallocations when parsing private ECDSA scalars.
+    mutating func readMPIntUnsignedFixedWidth(_ fixedWidth: Int, maxLength: Int = 1024) throws -> Data {
+        let len = Int(try readUInt32())
+        guard len <= maxLength else {
+            throw SSHAgentError.frameTooLarge(len)
+        }
+        guard len <= bytes.count - offset else {
+            throw SSHAgentError.malformedWireFrame("Unexpected EOF reading \(len) bytes")
+        }
+        let start = offset
+        let end = offset + len
+        offset = end
+        if start < end, (bytes[start] & 0x80) != 0 {
+            throw SSHAgentError.malformedKey("Negative mpint")
+        }
+        var firstNonZero = start
+        while firstNonZero < end - 1 && bytes[firstNonZero] == 0x00 {
+            firstNonZero += 1
+        }
+        let sigLen = end - firstNonZero
+        guard sigLen <= fixedWidth else {
+            throw SSHAgentError.malformedKey("Invalid ECDSA scalar length")
+        }
+        var out = Data(count: fixedWidth)
+        if sigLen > 0 {
+            let destOffset = fixedWidth - sigLen
+            out.withUnsafeMutableBytes { dst in
+                bytes.withUnsafeBytes { src in
+                    guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
+                    dstBase.advanced(by: destOffset).copyMemory(from: srcBase.advanced(by: firstNonZero), byteCount: sigLen)
+                }
+            }
+        }
+        return out
     }
 
     public mutating func remainingBytes() -> Data {
@@ -231,12 +290,6 @@ public enum SSHKeyEncoding {
             throw SSHAgentError.malformedKey("Invalid base64 in PEM body")
         }
         return decoded
-    }
-
-    public static func extractPEMBlock(_ pem: String, expectedLabel: String) throws -> Data {
-        var copy = Data(pem.utf8)
-        defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try copy.withUnsafeBytes { try extractPEMBlock($0, expectedLabel: expectedLabel) }
     }
 
     static func containsASCII(_ needle: [UInt8], in haystack: UnsafeRawBufferPointer) -> Bool {
@@ -366,8 +419,6 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
         case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
             let curveName = try priv.readString()
             let pubPoint = try priv.readLengthPrefixedData()
-            var scalar = try priv.readMPIntUnsignedBytes()
-            defer { scalar.withUnsafeMutableBytes(SecureBytes.erase) }
 
             let expectedCurve: String
             let scalarSize: Int
@@ -376,11 +427,10 @@ public struct SSHSigningKey: ~Copyable, @unchecked Sendable {
             case "ecdsa-sha2-nistp384": (expectedCurve, scalarSize) = ("nistp384", 48)
             default: (expectedCurve, scalarSize) = ("nistp521", 66)
             }
-            guard curveName == expectedCurve, scalar.count <= scalarSize else {
-                throw SSHAgentError.malformedKey("Invalid ECDSA curve or scalar length")
+            guard curveName == expectedCurve else {
+                throw SSHAgentError.malformedKey("Invalid ECDSA curve")
             }
-            var padded = Data(repeating: 0, count: scalarSize - scalar.count)
-            padded.append(scalar)
+            var padded = try priv.readMPIntUnsignedFixedWidth(scalarSize)
             defer { padded.withUnsafeMutableBytes(SecureBytes.erase) }
 
             let derivedPoint: Data
@@ -496,23 +546,122 @@ public enum SSHAgentResponse: Sendable, Equatable {
     case extensionFailure
 }
 
-/// Lightweight human-readable summary extracted from OpenSSH `SIGN_REQUEST` payload for Touch ID prompts.
+/// Structured, validated summary extracted from an OpenSSH `SIGN_REQUEST` payload for approval prompts and cache scoping.
 public enum SSHSignSummary {
-    public static func describe(_ signData: Data) -> (label: String, cacheKey: String) {
-        if signData.starts(with: Data("SSHSIG".utf8)) {
-            var r = SSHWireReader(data: Data(signData.dropFirst(6)))
-            if let ns = try? r.readString(maxLength: 256), !ns.isEmpty {
-                return ("\(ns) signature", "sshsig:\(ns)")
+    public enum Kind: Sendable, Equatable {
+        case userauth(user: String, sessionID: Data, isHostBound: Bool)
+        case sshsig(namespace: String)
+        case generic
+    }
+
+    public struct Parsed: Sendable, Equatable {
+        public let label: String
+        public let cacheKey: String
+        public let kind: Kind
+
+        public var sessionID: Data? {
+            if case .userauth(_, let sid, _) = kind {
+                return sid
             }
-            return ("SSHSIG signature", "sshsig")
+            return nil
         }
+
+        public var isCacheable: Bool {
+            switch kind {
+            case .userauth, .sshsig:
+                return true
+            case .generic:
+                return false
+            }
+        }
+    }
+
+    public static func describe(_ signData: Data) -> (label: String, cacheKey: String) {
+        let parsed = parse(signData, expectedKeyBlob: nil)
+        return (parsed.label, parsed.cacheKey)
+    }
+
+    public static func parse(_ signData: Data, expectedKeyBlob: Data? = nil) -> Parsed {
+        // 1. OpenSSH PROTOCOL.sshsig: "SSHSIG" || string(namespace) || string(reserved) || string(hash_alg) || string(H(message))
+        let sshsigMagic = Data("SSHSIG".utf8)
+        if signData.starts(with: sshsigMagic) {
+            var r = SSHWireReader(data: Data(signData.dropFirst(sshsigMagic.count)))
+            if let ns = try? r.readString(maxLength: 256),
+               !ns.isEmpty,
+               (try? r.readLengthPrefixedData(maxLength: 256)) != nil, // reserved
+               let hashAlg = try? r.readString(maxLength: 64),
+               !hashAlg.isEmpty,
+               let messageHash = try? r.readLengthPrefixedData(maxLength: 128),
+               !messageHash.isEmpty,
+               r.isAtEnd {
+                let displayNS = sanitizeForDisplay(ns)
+                if !displayNS.isEmpty {
+                    return Parsed(
+                        label: "\(displayNS) signature",
+                        cacheKey: "sshsig:\(ns)",
+                        kind: .sshsig(namespace: ns)
+                    )
+                }
+            }
+            return Parsed(label: "SSH request", cacheKey: "generic", kind: .generic)
+        }
+
+        // 2. RFC 4252 §7 SSH_MSG_USERAUTH_REQUEST (and OpenSSH publickey-hostbound-v00@openssh.com)
         var r = SSHWireReader(data: signData)
-        if (try? r.readLengthPrefixedData(maxLength: 1024)) != nil,
+        if let sessionID = try? r.readLengthPrefixedData(maxLength: 1024),
+           !sessionID.isEmpty,
            (try? r.readByte()) == 50,
-           let user = try? r.readString(maxLength: 256), !user.isEmpty {
-            return ("SSH login as \"\(user)\"", "userauth:\(user)")
+           let user = try? r.readString(maxLength: 256),
+           !user.isEmpty,
+           let service = try? r.readString(maxLength: 64),
+           service == "ssh-connection",
+           let method = try? r.readString(maxLength: 64),
+           method == "publickey" || method == "publickey-hostbound-v00@openssh.com",
+           (try? r.readByte()) == 1,
+           let alg = try? r.readString(maxLength: 128),
+           !alg.isEmpty,
+           let embeddedKeyBlob = try? r.readLengthPrefixedData(maxLength: 16_384),
+           !embeddedKeyBlob.isEmpty {
+            let isHostBound = (method == "publickey-hostbound-v00@openssh.com")
+            let hostKeyOK: Bool
+            if isHostBound {
+                if let hostKey = try? r.readLengthPrefixedData(maxLength: 16_384), !hostKey.isEmpty {
+                    hostKeyOK = true
+                } else {
+                    hostKeyOK = false
+                }
+            } else {
+                hostKeyOK = true
+            }
+            let keyMatches = expectedKeyBlob.map { embeddedKeyBlob == $0 } ?? true
+            if hostKeyOK, keyMatches, r.isAtEnd {
+                let displayUser = sanitizeForDisplay(user)
+                if !displayUser.isEmpty {
+                    return Parsed(
+                        label: "SSH login as \"\(displayUser)\"",
+                        cacheKey: "userauth:\(user)",
+                        kind: .userauth(user: user, sessionID: sessionID, isHostBound: isHostBound)
+                    )
+                }
+            }
         }
-        return ("SSH request", "generic")
+
+        return Parsed(label: "SSH request", cacheKey: "generic", kind: .generic)
+    }
+
+    private static func sanitizeForDisplay(_ input: String) -> String {
+        String(input.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                return false
+            }
+            if v == 0x061C || v == 0x200E || v == 0x200F
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069) {
+                return false
+            }
+            return true
+        })
     }
 }
 

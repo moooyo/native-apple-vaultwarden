@@ -16,11 +16,15 @@ set -euo pipefail
 #   OPENVAULT_IOS_APP_PROFILE=...
 #   OPENVAULT_IOS_AUTOFILL_PROFILE=...
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
 LOCAL_SIGNING_CONFIG="$REPO_ROOT/.openvault.signing.local"
 if [[ ! -f "$LOCAL_SIGNING_CONFIG" ]]; then
-  COMMON_GIT_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  COMMON_GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
   if [[ -n "$COMMON_GIT_DIR" ]]; then
+    if [[ "$COMMON_GIT_DIR" != /* ]]; then
+      COMMON_GIT_DIR="$REPO_ROOT/$COMMON_GIT_DIR"
+    fi
     COMMON_ROOT="$(cd "$COMMON_GIT_DIR/.." 2>/dev/null && pwd || true)"
     if [[ -n "$COMMON_ROOT" && -f "$COMMON_ROOT/.openvault.signing.local" ]]; then
       LOCAL_SIGNING_CONFIG="$COMMON_ROOT/.openvault.signing.local"
@@ -28,7 +32,7 @@ if [[ ! -f "$LOCAL_SIGNING_CONFIG" ]]; then
   fi
 fi
 if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
-  while IFS='=' read -r raw_key raw_val; do
+  while IFS='=' read -r raw_key raw_val || [[ -n "$raw_key" ]]; do
     key="$(printf '%s' "$raw_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     [[ -z "$key" || "$key" == \#* ]] && continue
     val="$(printf '%s' "$raw_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//;s/^'\''//;s/'\''$//')"
@@ -59,6 +63,14 @@ Usage: build.sh <macos|ios> [options]
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 ]]; then
+    echo "Missing value for $1." >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
   usage
   exit 0
@@ -83,17 +95,17 @@ SKIP_TESTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --team) TEAM_ID="$2"; shift 2 ;;
-    --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
-    --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
-    --configuration) CONFIGURATION="$2"; shift 2 ;;
+    --team) require_arg "$@"; TEAM_ID="$2"; shift 2 ;;
+    --bundle-id) require_arg "$@"; BUNDLE_ID="$2"; shift 2 ;;
+    --sign-identity) require_arg "$@"; SIGN_IDENTITY="$2"; shift 2 ;;
+    --configuration) require_arg "$@"; CONFIGURATION="$2"; shift 2 ;;
     --simulator) SIMULATOR=1; shift ;;
-    --device) DEVICE_ID="$2"; shift 2 ;;
+    --device) require_arg "$@"; DEVICE_ID="$2"; shift 2 ;;
     --install) INSTALL=1; shift ;;
-    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --install-dir) require_arg "$@"; INSTALL_DIR="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
@@ -101,6 +113,50 @@ if [[ "$PLATFORM" != "macos" && "$PLATFORM" != "ios" ]]; then
   echo "Unknown platform '$PLATFORM' (expected 'macos' or 'ios')." >&2
   exit 1
 fi
+
+if [[ "$CONFIGURATION" != "Debug" && "$CONFIGURATION" != "Release" ]]; then
+  echo "Unknown configuration '$CONFIGURATION' (expected 'Debug' or 'Release')." >&2
+  exit 1
+fi
+
+if [[ "$PLATFORM" == "macos" && "$SIMULATOR" -eq 1 ]]; then
+  echo "--simulator is only supported for ios builds." >&2
+  exit 1
+fi
+
+if [[ "$PLATFORM" == "ios" && "$SIMULATOR" -eq 1 && "$INSTALL" -eq 1 ]]; then
+  echo "--install is only supported for physical iOS devices (omit --simulator)." >&2
+  exit 1
+fi
+
+DERIVED="$REPO_ROOT/build/DerivedData"
+if [[ "$PLATFORM" == "macos" ]]; then
+  SCHEME="OpenVault"
+  DEST="platform=macOS"
+  PRODUCTS_DIR="$DERIVED/Build/Products/${CONFIGURATION}"
+  APP_PATH="$PRODUCTS_DIR/OpenVault.app"
+  AUTOFILL_PATH="$APP_PATH/Contents/PlugIns/OpenVaultAutoFill.appex"
+  APP_PROFILE="$MACOS_APP_PROFILE"
+  AUTOFILL_PROFILE="$MACOS_AUTOFILL_PROFILE"
+  APP_PROFILE_VAR="OPENVAULT_MACOS_APP_PROFILE"
+  AUTOFILL_PROFILE_VAR="OPENVAULT_MACOS_AUTOFILL_PROFILE"
+else
+  SCHEME="OpenVault-iOS"
+  if [[ "$SIMULATOR" -eq 1 ]]; then
+    DEST="generic/platform=iOS Simulator"
+    PRODUCTS_DIR="$DERIVED/Build/Products/${CONFIGURATION}-iphonesimulator"
+  else
+    DEST="generic/platform=iOS"
+    PRODUCTS_DIR="$DERIVED/Build/Products/${CONFIGURATION}-iphoneos"
+  fi
+  APP_PATH="$PRODUCTS_DIR/OpenVault.app"
+  AUTOFILL_PATH="$APP_PATH/PlugIns/OpenVaultAutoFill.appex"
+  APP_PROFILE="$IOS_APP_PROFILE"
+  AUTOFILL_PROFILE="$IOS_AUTOFILL_PROFILE"
+  APP_PROFILE_VAR="OPENVAULT_IOS_APP_PROFILE"
+  AUTOFILL_PROFILE_VAR="OPENVAULT_IOS_AUTOFILL_PROFILE"
+fi
+STANDALONE_AUTOFILL_PATH="$PRODUCTS_DIR/OpenVaultAutoFill.appex"
 
 NEEDS_SIGNING=1
 if [[ "$PLATFORM" == "ios" && "$SIMULATOR" -eq 1 ]]; then
@@ -111,6 +167,42 @@ if [[ "$NEEDS_SIGNING" -eq 1 && -z "$TEAM_ID" ]]; then
   echo "Signed $PLATFORM build requires --team TEAM_ID, OPENVAULT_DEVELOPMENT_TEAM, or .openvault.signing.local." >&2
   exit 1
 fi
+
+MANUAL_SIGNING=0
+if [[ "$NEEDS_SIGNING" -eq 1 && ( -n "$SIGN_IDENTITY" || -n "$APP_PROFILE" || -n "$AUTOFILL_PROFILE" ) ]]; then
+  MANUAL_SIGNING=1
+  if [[ -z "$APP_PROFILE" || -z "$AUTOFILL_PROFILE" ]]; then
+    echo "Manual signing for $PLATFORM requires both $APP_PROFILE_VAR and $AUTOFILL_PROFILE_VAR." >&2
+    exit 1
+  fi
+fi
+
+JSON_FILE=""
+STAGING_DIR=""
+cleanup() {
+  if [[ -n "$JSON_FILE" ]]; then
+    rm -f "$JSON_FILE"
+  fi
+  if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then
+    if [[ -d "$STAGING_DIR/OpenVault.app" ]]; then
+      "$LSREGISTER" -u "$STAGING_DIR/OpenVault.app" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$STAGING_DIR"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+remove_built_bundles() {
+  local bundle
+  for bundle in "$APP_PATH" "$STANDALONE_AUTOFILL_PATH"; do
+    if [[ -e "$bundle" ]]; then
+      "$LSREGISTER" -u "$bundle" >/dev/null 2>&1 || true
+      rm -rf "$bundle"
+    fi
+  done
+}
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 unset XCODE_XCCONFIG_FILE
@@ -128,35 +220,9 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
 fi
 
 echo "==> Regenerating Xcode project..."
-OPENVAULT_DEVELOPMENT_TEAM="$TEAM_ID" OPENVAULT_BUNDLE_ID="$BUNDLE_ID" xcodegen generate --spec project.yml
+xcodegen generate --use-cache --spec project.yml
 
-DERIVED="$REPO_ROOT/build/DerivedData"
 mkdir -p "$DERIVED"
-
-if [[ "$PLATFORM" == "macos" ]]; then
-  SCHEME="OpenVault"
-  DEST="platform=macOS"
-  APP_PATH="$DERIVED/Build/Products/${CONFIGURATION}/OpenVault.app"
-  AUTOFILL_PATH="$APP_PATH/Contents/PlugIns/OpenVaultAutoFill.appex"
-  APP_PROFILE="$MACOS_APP_PROFILE"
-  AUTOFILL_PROFILE="$MACOS_AUTOFILL_PROFILE"
-  APP_PROFILE_VAR="OPENVAULT_MACOS_APP_PROFILE"
-  AUTOFILL_PROFILE_VAR="OPENVAULT_MACOS_AUTOFILL_PROFILE"
-else
-  SCHEME="OpenVault-iOS"
-  if [[ "$SIMULATOR" -eq 1 ]]; then
-    DEST="generic/platform=iOS Simulator"
-    APP_PATH="$DERIVED/Build/Products/${CONFIGURATION}-iphonesimulator/OpenVault.app"
-  else
-    DEST="generic/platform=iOS"
-    APP_PATH="$DERIVED/Build/Products/${CONFIGURATION}-iphoneos/OpenVault.app"
-  fi
-  AUTOFILL_PATH="$APP_PATH/PlugIns/OpenVaultAutoFill.appex"
-  APP_PROFILE="$IOS_APP_PROFILE"
-  AUTOFILL_PROFILE="$IOS_AUTOFILL_PROFILE"
-  APP_PROFILE_VAR="OPENVAULT_IOS_APP_PROFILE"
-  AUTOFILL_PROFILE_VAR="OPENVAULT_IOS_AUTOFILL_PROFILE"
-fi
 
 BUILD_ARGS=(
   -project "$REPO_ROOT/OpenVault.xcodeproj"
@@ -164,23 +230,18 @@ BUILD_ARGS=(
   -configuration "$CONFIGURATION"
   -destination "$DEST"
   -derivedDataPath "$DERIVED"
-  -skipMacroValidation
   "OPENVAULT_BUNDLE_ID=$BUNDLE_ID"
 )
 
 if [[ "$NEEDS_SIGNING" -eq 1 ]]; then
   BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID")
-  if [[ -n "$SIGN_IDENTITY" || -n "$APP_PROFILE" || -n "$AUTOFILL_PROFILE" ]]; then
+  if [[ "$MANUAL_SIGNING" -eq 1 ]]; then
     BUILD_ARGS+=(
       "CODE_SIGN_STYLE=Manual"
       "CODE_SIGN_IDENTITY=${SIGN_IDENTITY:-Apple Development}"
+      "${APP_PROFILE_VAR}=${APP_PROFILE}"
+      "${AUTOFILL_PROFILE_VAR}=${AUTOFILL_PROFILE}"
     )
-    if [[ -n "$APP_PROFILE" ]]; then
-      BUILD_ARGS+=("${APP_PROFILE_VAR}=${APP_PROFILE}")
-    fi
-    if [[ -n "$AUTOFILL_PROFILE" ]]; then
-      BUILD_ARGS+=("${AUTOFILL_PROFILE_VAR}=${AUTOFILL_PROFILE}")
-    fi
   else
     BUILD_ARGS+=(-allowProvisioningUpdates)
   fi
@@ -188,18 +249,17 @@ else
   BUILD_ARGS+=(CODE_SIGNING_ALLOWED=NO)
 fi
 
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
 mkdir -p "$REPO_ROOT/build"
 touch "$REPO_ROOT/build/.metadata_never_index"
 
-# Remove stale .app/.appex bundles from previous build configurations so Spotlight/LaunchServices
-# never accumulate duplicates and Xcode always freshly signs embedded extensions.
-if [[ -d "$DERIVED/Build/Products" ]]; then
+# Remove stale .app/.appex bundles in the active configuration/platform product directory so
+# Spotlight/LaunchServices never accumulate duplicates and Xcode freshly signs embedded extensions.
+if [[ -d "$PRODUCTS_DIR" ]]; then
   while IFS= read -r stale_bundle; do
     [[ -n "$stale_bundle" ]] || continue
     "$LSREGISTER" -u "$stale_bundle" >/dev/null 2>&1 || true
     rm -rf "$stale_bundle"
-  done < <(find "$DERIVED/Build/Products" -maxdepth 2 \( -name "*.app" -o -name "*.appex" \) 2>/dev/null)
+  done < <(find "$PRODUCTS_DIR" -maxdepth 1 \( -name "*.app" -o -name "*.appex" \) 2>/dev/null)
 fi
 
 echo "==> Building $SCHEME ($CONFIGURATION, $DEST)..."
@@ -224,22 +284,29 @@ if [[ "$INSTALL" -eq 1 ]]; then
     mkdir -p "$INSTALL_DIR"
     DEST_APP="$INSTALL_DIR/OpenVault.app"
     echo "==> Installing to $DEST_APP..."
-    rm -rf "$DEST_APP"
-    ditto "$APP_PATH" "$DEST_APP"
-    codesign --verify --deep --strict "$DEST_APP"
-    "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
-    rm -rf "$APP_PATH"
+    STAGING_DIR="$(mktemp -d "$INSTALL_DIR/.OpenVault.staging.XXXXXX")"
+    STAGING_APP="$STAGING_DIR/OpenVault.app"
+    ditto "$APP_PATH" "$STAGING_APP"
+    codesign --verify --deep --strict "$STAGING_APP"
+    if [[ -e "$DEST_APP" ]]; then
+      BACKUP_APP="$STAGING_DIR/OpenVault.app.backup"
+      mv "$DEST_APP" "$BACKUP_APP"
+      if ! mv "$STAGING_APP" "$DEST_APP"; then
+        mv "$BACKUP_APP" "$DEST_APP" || true
+        exit 1
+      fi
+    else
+      mv "$STAGING_APP" "$DEST_APP"
+    fi
+    rm -rf "$STAGING_DIR"
+    STAGING_DIR=""
+    remove_built_bundles
     "$LSREGISTER" -f -R "$DEST_APP" >/dev/null 2>&1 || true
     pluginkit -a "$DEST_APP/Contents/PlugIns/OpenVaultAutoFill.appex" >/dev/null 2>&1 || true
     echo "==> Installed: $DEST_APP"
   else
-    if [[ "$SIMULATOR" -eq 1 ]]; then
-      echo "--install is only supported for physical iOS devices (omit --simulator)." >&2
-      exit 1
-    fi
     if [[ -z "$DEVICE_ID" ]]; then
       JSON_FILE="$(mktemp)"
-      trap 'rm -f "$JSON_FILE"' EXIT
       xcrun devicectl list devices --json-output "$JSON_FILE" >/dev/null
       DEVICE_ID="$(python3 -I - "$JSON_FILE" <<'PY'
 import json, sys
@@ -265,6 +332,8 @@ elif len(paired) == 1:
     print(paired[0])
 PY
 )"
+      rm -f "$JSON_FILE"
+      JSON_FILE=""
       if [[ -z "$DEVICE_ID" ]]; then
         echo "Could not auto-detect a single paired physical iOS device. Re-run with --device <UDID>." >&2
         exit 1
@@ -272,11 +341,9 @@ PY
     fi
     echo "==> Installing onto iOS device $DEVICE_ID..."
     xcrun devicectl device install app --device "$DEVICE_ID" "$APP_PATH"
-    "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
-    rm -rf "$APP_PATH"
+    remove_built_bundles
     echo "==> Installed onto $DEVICE_ID."
   fi
 elif [[ "$SIMULATOR" -eq 1 ]]; then
-  "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
-  rm -rf "$APP_PATH"
+  remove_built_bundles
 fi

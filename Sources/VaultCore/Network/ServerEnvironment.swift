@@ -38,12 +38,14 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
     public static let forbiddenCustomHeaderNames: Set<String> = [
         "authorization", "content-type", "host", "content-length", "transfer-encoding", "cookie",
+        "proxy-authorization", "connection", "upgrade", "te", "trailer", "keep-alive",
+        "proxy-connection", "expect",
     ]
 
     public static func sanitizeCustomHeaders(_ headers: [String: String]) -> [String: String] {
         var sanitized: [String: String] = [:]
         var seenLower = Set<String>()
-        for (rawName, rawValue) in headers {
+        for (rawName, rawValue) in headers.sorted(by: { $0.key < $1.key }) {
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { continue }
             let lower = name.lowercased()
@@ -67,8 +69,16 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         }
     }
 
+    /// Validates an RFC 9110 / HTTP/2 header field value: printable ASCII (`0x20...0x7E`),
+    /// HTAB (`0x09`), or obs-text (`0x80...0xFF`), with no control characters and no leading/trailing whitespace.
     public static func isValidHeaderValue(_ value: String) -> Bool {
-        !value.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0.value == 0x00 }
+        let scalars = value.unicodeScalars
+        if let first = scalars.first, first.value == 0x20 || first.value == 0x09 { return false }
+        if let last = scalars.last, last.value == 0x20 || last.value == 0x09 { return false }
+        return scalars.allSatisfy { s in
+            let v = s.value
+            return v == 0x09 || (v >= 0x20 && v <= 0x7E) || (v >= 0x80 && v <= 0xFF)
+        }
     }
 
     static func applySanitizedCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
@@ -87,10 +97,20 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         try Self.appendValidatedComponents(pathComponents, to: identityBaseURL)
     }
 
+    public func matchesOrigin(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return false
+        }
+        return Self.matchesOrigin(components, base: baseURL)
+    }
+
     public func validateDownloadURL(_ rawURL: URL) throws -> (url: URL, isSameOrigin: Bool) {
         let resolved: URL
         if rawURL.scheme == nil {
-            guard let absolute = URL(string: rawURL.absoluteString, relativeTo: baseURL)?.absoluteURL else {
+            let baseForRelative: URL = baseURL.absoluteString.hasSuffix("/")
+                ? baseURL
+                : (URL(string: baseURL.absoluteString + "/") ?? baseURL)
+            guard let absolute = URL(string: rawURL.absoluteString, relativeTo: baseForRelative)?.absoluteURL else {
                 throw NetworkingError.invalidServerURL
             }
             resolved = absolute
@@ -140,14 +160,23 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     private static func validateBaseURL(_ url: URL, allowLoopbackHTTPPort: Int?) throws -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true),
               let rawScheme = components.scheme?.lowercased(), !rawScheme.isEmpty,
-              let host = components.host, !host.isEmpty,
+              let rawHost = components.host, !rawHost.isEmpty,
               components.user == nil, components.password == nil,
               components.query == nil, components.percentEncodedQuery == nil,
               components.fragment == nil, components.percentEncodedFragment == nil else {
             throw NetworkingError.invalidServerURL
         }
-        try validateScheme(rawScheme, host: host, port: components.port, allowLoopbackHTTPPort: allowLoopbackHTTPPort)
+        var normalizedHost = rawHost.lowercased()
+        while normalizedHost.hasSuffix(".") { normalizedHost.removeLast() }
+        guard !normalizedHost.isEmpty else { throw NetworkingError.invalidServerURL }
+
+        try validateScheme(rawScheme, host: normalizedHost, port: components.port, allowLoopbackHTTPPort: allowLoopbackHTTPPort)
         components.scheme = rawScheme
+        components.host = normalizedHost
+        if (rawScheme == "https" && components.port == 443) || (rawScheme == "http" && components.port == 80) {
+            components.port = nil
+        }
+
         var path = components.percentEncodedPath
         if path.contains("..") || components.path.contains("..") { throw NetworkingError.invalidServerURL }
         while path.hasSuffix("/") { path.removeLast() }
@@ -158,7 +187,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
     private static func validateScheme(_ scheme: String, host: String, port: Int?, allowLoopbackHTTPPort: Int?) throws {
         if scheme == "https" { return }
-        if scheme == "http", let allowedPort = allowLoopbackHTTPPort, port == allowedPort {
+        let effectivePort = port ?? (scheme == "http" ? 80 : 443)
+        if scheme == "http", let allowedPort = allowLoopbackHTTPPort, effectivePort == allowedPort {
             let lower = host.lowercased()
             if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]" { return }
         }

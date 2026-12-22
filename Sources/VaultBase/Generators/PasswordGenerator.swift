@@ -167,6 +167,7 @@ public enum PasswordGenerator: Sendable {
     }
 
     public static func strengthLevel(forEntropyBits bits: Double) -> PasswordStrengthLevel {
+        guard bits.isFinite else { return .veryWeak }
         switch bits {
         case ..<28.0: return .veryWeak
         case 28.0..<40.0: return .weak

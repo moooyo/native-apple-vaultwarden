@@ -1,6 +1,7 @@
 import Foundation
 
-/// Canonical passkey `credentialId` codec accepting UUID, Base64URL, or standard Base64.
+/// Canonical passkey `credentialId` codec accepting UUID, Base64URL (padded or unpadded),
+/// or standard Base64 (padded or unpadded).
 public enum CredentialIDCodec {
     public static func decode(_ raw: String) -> Data? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8,13 +9,32 @@ public enum CredentialIDCodec {
         if trimmed.count == 36, trimmed.contains("-"), let uuid = UUID(uuidString: trimmed) {
             return withUnsafeBytes(of: uuid.uuid) { Data($0) }
         }
+        return decodeBinary(trimmed)
+    }
+
+    /// Decodes padded or unpadded Base64URL / standard Base64 into non-empty binary data.
+    internal static func decodeBinary(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         if let b64url = Base64URL.decode(trimmed), !b64url.isEmpty {
             return b64url
         }
-        if let b64 = Data(base64Encoded: trimmed), !b64.isEmpty {
-            return b64
+        let hasURLChars = trimmed.contains("-") || trimmed.contains("_")
+        let hasStdChars = trimmed.contains("+") || trimmed.contains("/")
+        guard !(hasURLChars && hasStdChars) else { return nil }
+
+        var standard = hasURLChars
+            ? trimmed.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            : trimmed
+        let rem = standard.count % 4
+        guard rem != 1 else { return nil }
+        if rem != 0 {
+            standard.append(String(repeating: "=", count: 4 - rem))
         }
-        return nil
+        guard let decoded = Data(base64Encoded: standard), !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
     }
 
     public static func canonicalize(_ raw: String) -> String? {

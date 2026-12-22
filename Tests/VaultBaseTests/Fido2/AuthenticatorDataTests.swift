@@ -147,5 +147,21 @@ struct AuthenticatorDataTests {
         #expect(throws: Fido2Error.invalidFlags) {
             _ = try AuthenticatorData.parse(badFlagsBytes)
         }
+
+        // Reserved RFU1 (0x02) and RFU2 (0x20) flag bits must be rejected.
+        #expect(throws: Fido2Error.invalidFlags) {
+            _ = try AuthenticatorData(rpId: "example.com", flags: AuthenticatorData.Flags(rawValue: 0x01 | 0x02))
+        }
+        #expect(throws: Fido2Error.invalidFlags) {
+            _ = try AuthenticatorData(rpId: "example.com", flags: AuthenticatorData.Flags(rawValue: 0x01 | 0x20))
+        }
+
+        // Invalid RP IDs (IP literal, port, path) rejected by AuthenticatorData.rpIdHash.
+        #expect(throws: Fido2Error.invalidRelyingPartyID) {
+            _ = try AuthenticatorData.rpIdHash(for: "127.0.0.1")
+        }
+        #expect(throws: Fido2Error.invalidRelyingPartyID) {
+            _ = try AuthenticatorData.rpIdHash(for: "example.com:443")
+        }
     }
 }

@@ -32,6 +32,64 @@ public enum SecureBytes {
         return diff == 0
         #endif
     }
+
+    /// Invokes `body` with a guaranteed non-nil pointer even when `data` is empty,
+    /// avoiding undefined behavior in C APIs such as CommonCrypto.
+    internal static func withNonNilBytes<R>(
+        _ data: UnsafeRawBufferPointer,
+        _ body: (UnsafeRawPointer, Int) -> R
+    ) -> R {
+        if let base = data.baseAddress, !data.isEmpty {
+            return body(base, data.count)
+        }
+        var scratch: UInt8 = 0
+        return withUnsafePointer(to: &scratch) { body(UnsafeRawPointer($0), 0) }
+    }
+
+    private static let base64Alphabet: [UInt8] = Array(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8
+    )
+
+    /// Encodes `raw` as standard padded RFC 4648 Base64 directly into a `String`
+    /// without allocating an intermediate `Data` or `[UInt8]` copy of the secret bytes.
+    internal static func base64Encode(_ raw: UnsafeRawBufferPointer) -> String {
+        let count = raw.count
+        guard count > 0 else { return "" }
+        let outLen = ((count + 2) / 3) * 4
+        return base64Alphabet.withUnsafeBufferPointer { alphabet in
+            String(unsafeUninitializedCapacity: outLen) { dst in
+                var i = 0
+                var o = 0
+                while i + 2 < count {
+                    let b0 = raw[i]
+                    let b1 = raw[i + 1]
+                    let b2 = raw[i + 2]
+                    dst[o] = alphabet[Int(b0 >> 2)]
+                    dst[o + 1] = alphabet[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                    dst[o + 2] = alphabet[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
+                    dst[o + 3] = alphabet[Int(b2 & 0x3F)]
+                    i += 3
+                    o += 4
+                }
+                let rem = count - i
+                if rem == 1 {
+                    let b0 = raw[i]
+                    dst[o] = alphabet[Int(b0 >> 2)]
+                    dst[o + 1] = alphabet[Int((b0 & 0x03) << 4)]
+                    dst[o + 2] = 0x3D // '='
+                    dst[o + 3] = 0x3D // '='
+                } else if rem == 2 {
+                    let b0 = raw[i]
+                    let b1 = raw[i + 1]
+                    dst[o] = alphabet[Int(b0 >> 2)]
+                    dst[o + 1] = alphabet[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                    dst[o + 2] = alphabet[Int((b1 & 0x0F) << 2)]
+                    dst[o + 3] = 0x3D // '='
+                }
+                return outLen
+            }
+        }
+    }
 }
 
 /// Lock-protected, erasable heap buffer for sensitive material (master keys,
@@ -149,6 +207,11 @@ public final class SecretBox: @unchecked Sendable {
                 return SecureBytes.constantTimeEqual(lhs, rhs)
             }
         }
+    }
+
+    /// Encodes the live secret bytes directly as standard Base64 without intermediate `Data` copies.
+    internal func base64EncodedString() throws -> String {
+        try withLiveBytes { SecureBytes.base64Encode($0) }
     }
 
     deinit {

@@ -435,4 +435,202 @@ struct AutoFillEngineTests {
             // Expected
         }
     }
+
+    @Test("AutoFillURIMatcher isolates mobile app vs web schemes, rejects ReDoS regexes, and enforces path constraints")
+    func uriMatcherCrossSchemeReDoSAndPathConstraints() throws {
+        let emptyEq = EquivalentDomainMatcher()
+        let bridgedEq = EquivalentDomainMatcher(groups: [["iosapp://com.bank.app", "bank.example.com"]])
+
+        // 1. Cross-scheme spoofing blocked without explicit equivalent-domain bridge.
+        let iosURI = try #require(IndexedURI.from(PlaintextUri(uri: "iosapp://bank.example.com")))
+        let webQuery = try #require(DomainNormalizer.normalizeURI("https://bank.example.com"))
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [iosURI],
+            queryRaw: "https://bank.example.com",
+            queryNormalized: webQuery,
+            equivalentDomains: emptyEq
+        ) == nil)
+
+        // Android vs iOS app schemes never cross-match directly.
+        let androidURI = try #require(IndexedURI.from(PlaintextUri(uri: "androidapp://com.bank.app")))
+        let iosQuery = try #require(DomainNormalizer.normalizeURI("iosapp://com.bank.app"))
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [androidURI],
+            queryRaw: "iosapp://com.bank.app",
+            queryNormalized: iosQuery,
+            equivalentDomains: emptyEq
+        ) == nil)
+
+        // Explicitly bridged iosapp:// <-> web domain matches.
+        let bridgedIOS = try #require(IndexedURI.from(PlaintextUri(uri: "iosapp://com.bank.app")))
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [bridgedIOS],
+            queryRaw: "https://bank.example.com",
+            queryNormalized: webQuery,
+            equivalentDomains: bridgedEq
+        ) != nil)
+
+        // 2. ReDoS-prone regex patterns are rejected; safe regexes match.
+        #expect(AutoFillURIMatcher.isSafeRegexPattern("(a+)+$") == false)
+        #expect(AutoFillURIMatcher.isSafeRegexPattern("(a|aa)+$") == false)
+        #expect(AutoFillURIMatcher.isSafeRegexPattern("([a-z]+)*") == false)
+        #expect(AutoFillURIMatcher.isSafeRegexPattern(#"(foo)\1"#) == false)
+        #expect(AutoFillURIMatcher.isSafeRegexPattern(#"^https://sub[0-9]+\.example\.com/app"#) == true)
+
+        let evilRegexURI = IndexedURI(rawURI: "(a+)+$", host: nil, registrableDomain: nil, matchType: .regex)
+        let safeRegexURI = IndexedURI(rawURI: #"^https://sub[0-9]+\.example\.com/app"#, host: nil, registrableDomain: nil, matchType: .regex)
+        let subQuery = try #require(DomainNormalizer.normalizeURI("https://sub42.example.com/app/home"))
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [evilRegexURI],
+            queryRaw: "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+            queryNormalized: subQuery,
+            equivalentDomains: emptyEq
+        ) == nil)
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [safeRegexURI],
+            queryRaw: "https://sub42.example.com/app/home",
+            queryNormalized: subQuery,
+            equivalentDomains: emptyEq
+        ) != nil)
+
+        // 3. `.startsWith` / `.exact` with path constraints do not match schemeless bare-host queries
+        // and compare scheme+host case-insensitively.
+        let pathStartsWith = try #require(IndexedURI.from(PlaintextUri(uri: "https://Portal.Example.com/admin", match: .startsWith)))
+        let pathExact = try #require(IndexedURI.from(PlaintextUri(uri: "https://Portal.Example.com/admin/login", match: .exact)))
+        let portalNorm = try #require(DomainNormalizer.normalizeURI("portal.example.com"))
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [pathStartsWith, pathExact],
+            queryRaw: "portal.example.com",
+            queryNormalized: portalNorm,
+            equivalentDomains: emptyEq
+        ) == nil)
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [pathStartsWith],
+            queryRaw: "HTTPS://portal.example.com/admin/users",
+            queryNormalized: portalNorm,
+            equivalentDomains: emptyEq
+        ) != nil)
+        #expect(AutoFillURIMatcher.bestMatch(
+            in: [pathExact],
+            queryRaw: "https://portal.example.com/admin/login",
+            queryNormalized: portalNorm,
+            equivalentDomains: emptyEq
+        ) != nil)
+    }
+
+    @Test("fillTOTP enforces expectedDomains, registerPasskey encodes Base64URL keyValue, and assertPasskey persists local signCount")
+    func fillTOTPDomainCheckAndPasskeyBase64URLAndSignCount() async throws {
+        let (dir, db, _, engine, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        let totpDraft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice",
+                password: "pw",
+                totp: "JBSWY3DPEHPK3PXP",
+                uris: [PlaintextUri(uri: "https://bank.example.com")]
+            )),
+            name: "Bank"
+        )
+        let totpReq = try VaultCrypto.encryptCipher(totpDraft, using: userKey)
+        let totpResp = CipherResponse(id: "totp-1", type: .login, name: totpReq.name, login: totpReq.login, key: totpReq.key, revisionDate: Date())
+        try await db.upsertCipher(totpResp)
+
+        nonisolated(unsafe) var failPUT = false
+        MockURLProtocol.lock.withLock {
+            MockURLProtocol.handler = { req, body in
+                if req.url?.path.contains("/connect/token") == true {
+                    return (200, Data(#"{"access_token":"at-pk","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+                }
+                if req.httpMethod == "POST", req.url?.path.hasSuffix("/ciphers") == true,
+                   let decoded = try? BitwardenJSON.decoder().decode(CipherRequest.self, from: body) {
+                    let resp = CipherResponse(
+                        id: "pk-created-1",
+                        type: decoded.type,
+                        name: decoded.name,
+                        login: decoded.login,
+                        key: decoded.key,
+                        revisionDate: Date()
+                    )
+                    if let out = try? BitwardenJSON.encoder().encode(resp) { return (200, out) }
+                }
+                if req.httpMethod == "PUT", failPUT {
+                    return (503, Data())
+                }
+                return (404, Data())
+            }
+        }
+        defer { MockURLProtocol.lock.withLock { MockURLProtocol.handler = nil } }
+
+        _ = try await engine.unlockWithBiometrics()
+
+        // 1. fillTOTP validates expectedDomains when provided.
+        await #expect(throws: AutoFillError.domainMismatch) {
+            _ = try await engine.fillTOTP(cipherID: "totp-1", expectedDomains: ["https://evil.otherdomain.org"])
+        }
+        let filledTOTP = try await engine.fillTOTP(cipherID: "totp-1", expectedDomains: ["https://bank.example.com"])
+        #expect(filledTOTP.code.count == 6)
+
+        // 2. registerPasskey stores canonical unpadded Base64URL keyValue.
+        let registered = try await engine.registerPasskey(
+            rpID: "passkey.example.com",
+            rpName: "Passkey Site",
+            userHandle: Data("user-handle".utf8),
+            userName: "alice@passkey.example.com",
+            userDisplayName: "Alice",
+            clientDataHash: Data(repeating: 0x22, count: 32)
+        )
+        #expect(registered.cipherID == "pk-created-1")
+
+        let storedRaw = try #require(try await db.cipher(id: "pk-created-1"))
+        let storedPlain = try VaultCrypto.decryptCipher(storedRaw, using: userKey)
+        let storedKeyValue = try #require(storedPlain.login?.passkeys.first?.keyValue)
+        #expect(!storedKeyValue.contains("+"))
+        #expect(!storedKeyValue.contains("/"))
+        #expect(!storedKeyValue.contains("="))
+        #expect(Base64URL.decode(storedKeyValue) != nil)
+
+        // 3. findExistingLoginForPasskeyRegistration matches exact RP + username without loading PSL.
+        let found = try await engine.findExistingLoginForPasskeyRegistration(
+            rpID: "passkey.example.com",
+            userName: "ALICE@passkey.example.com"
+        )
+        #expect(found?.cipherID == "pk-created-1")
+
+        // 4. assertPasskey succeeds using Base64URL keyValue and persists incremented signCount locally
+        // when storedSignCount > 0 even if the online PUT fails.
+        let counterCK = try CredentialKey.generate(algorithm: .es256)
+        let counterCredID = try SecureRandom.bytes(16)
+        let counterDraft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "bob",
+                passkeys: [PlaintextPasskey(
+                    credentialID: Base64URL.encode(counterCredID),
+                    keyAlgorithm: "ECDSA",
+                    keyCurve: "P-256",
+                    keyValue: Base64URL.encode(counterCK.pkcs8Representation),
+                    rpID: "counter.example.org",
+                    userName: "bob",
+                    counter: "5"
+                )]
+            )),
+            name: "Counter Site"
+        )
+        let counterReq = try VaultCrypto.encryptCipher(counterDraft, using: userKey)
+        let counterResp = CipherResponse(id: "pk-counter-1", type: .login, name: counterReq.name, login: counterReq.login, key: counterReq.key, revisionDate: Date())
+        try await db.upsertCipher(counterResp)
+
+        failPUT = true
+        let assertion = try await engine.assertPasskey(
+            cipherID: "pk-counter-1",
+            credentialID: counterCredID,
+            rpID: "counter.example.org",
+            clientDataHash: Data(repeating: 0x33, count: 32)
+        )
+        #expect(assertion.nextSignCount == 6)
+
+        let afterAssertRaw = try #require(try await db.cipher(id: "pk-counter-1"))
+        let afterAssertPlain = try VaultCrypto.decryptCipher(afterAssertRaw, using: userKey)
+        #expect(afterAssertPlain.login?.passkeys.first?.counter == "6")
+    }
 }

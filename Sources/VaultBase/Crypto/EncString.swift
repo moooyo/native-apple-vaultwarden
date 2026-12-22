@@ -53,8 +53,13 @@ public struct EncString: Equatable, Hashable, Sendable {
             throw CryptoError.invalidEncString
         }
 
+        let prefix = utf8[..<dot]
+        if prefix.count > 1, prefix.first == 0x30 {
+            throw CryptoError.invalidEncString
+        }
+
         var rawType = 0
-        for byte in utf8[..<dot] {
+        for byte in prefix {
             guard byte >= 0x30, byte <= 0x39 else { throw CryptoError.invalidEncString }
             let (shifted, ov1) = rawType.multipliedReportingOverflow(by: 10)
             let (next, ov2) = shifted.addingReportingOverflow(Int(byte - 0x30))
@@ -151,7 +156,6 @@ public struct EncString: Equatable, Hashable, Sendable {
             throw CryptoError.invalidEncString
         }
 
-        let table = base64DecodeTable
         func decodeBytes(_ buf: UnsafeBufferPointer<UInt8>) throws -> Data {
             let last0 = buf[len - 4]
             let last1 = buf[len - 3]
@@ -169,44 +173,46 @@ public struct EncString: Equatable, Hashable, Sendable {
             guard outLen > 0 else { throw CryptoError.invalidEncString }
 
             var out = Data(count: outLen)
-            try out.withUnsafeMutableBytes { outRaw in
-                guard let dst = outRaw.bindMemory(to: UInt8.self).baseAddress else {
-                    throw CryptoError.invalidEncString
-                }
-                let fullEnd = padCount == 0 ? len : len - 4
-                var srcIdx = 0
-                var dstIdx = 0
-                while srcIdx < fullEnd {
-                    let v0 = table[Int(buf[srcIdx])]
-                    let v1 = table[Int(buf[srcIdx + 1])]
-                    let v2 = table[Int(buf[srcIdx + 2])]
-                    let v3 = table[Int(buf[srcIdx + 3])]
-                    guard (v0 | v1 | v2 | v3) < 64 else {
+            try Self.base64DecodeTable.withUnsafeBufferPointer { table in
+                try out.withUnsafeMutableBytes { outRaw in
+                    guard let dst = outRaw.bindMemory(to: UInt8.self).baseAddress else {
                         throw CryptoError.invalidEncString
                     }
-                    dst[dstIdx] = (v0 << 2) | (v1 >> 4)
-                    dst[dstIdx + 1] = (v1 << 4) | (v2 >> 2)
-                    dst[dstIdx + 2] = (v2 << 6) | v3
-                    srcIdx += 4
-                    dstIdx += 3
-                }
+                    let fullEnd = padCount == 0 ? len : len - 4
+                    var srcIdx = 0
+                    var dstIdx = 0
+                    while srcIdx < fullEnd {
+                        let v0 = table[Int(buf[srcIdx])]
+                        let v1 = table[Int(buf[srcIdx + 1])]
+                        let v2 = table[Int(buf[srcIdx + 2])]
+                        let v3 = table[Int(buf[srcIdx + 3])]
+                        guard (v0 | v1 | v2 | v3) < 64 else {
+                            throw CryptoError.invalidEncString
+                        }
+                        dst[dstIdx] = (v0 << 2) | (v1 >> 4)
+                        dst[dstIdx + 1] = (v1 << 4) | (v2 >> 2)
+                        dst[dstIdx + 2] = (v2 << 6) | v3
+                        srcIdx += 4
+                        dstIdx += 3
+                    }
 
-                if padCount == 1 {
-                    let v0 = table[Int(last0)]
-                    let v1 = table[Int(last1)]
-                    let v2 = table[Int(last2)]
-                    guard (v0 | v1 | v2) < 64, (v2 & 0x03) == 0 else {
-                        throw CryptoError.invalidEncString
+                    if padCount == 1 {
+                        let v0 = table[Int(last0)]
+                        let v1 = table[Int(last1)]
+                        let v2 = table[Int(last2)]
+                        guard (v0 | v1 | v2) < 64, (v2 & 0x03) == 0 else {
+                            throw CryptoError.invalidEncString
+                        }
+                        dst[dstIdx] = (v0 << 2) | (v1 >> 4)
+                        dst[dstIdx + 1] = (v1 << 4) | (v2 >> 2)
+                    } else if padCount == 2 {
+                        let v0 = table[Int(last0)]
+                        let v1 = table[Int(last1)]
+                        guard (v0 | v1) < 64, (v1 & 0x0F) == 0 else {
+                            throw CryptoError.invalidEncString
+                        }
+                        dst[dstIdx] = (v0 << 2) | (v1 >> 4)
                     }
-                    dst[dstIdx] = (v0 << 2) | (v1 >> 4)
-                    dst[dstIdx + 1] = (v1 << 4) | (v2 >> 2)
-                } else if padCount == 2 {
-                    let v0 = table[Int(last0)]
-                    let v1 = table[Int(last1)]
-                    guard (v0 | v1) < 64, (v1 & 0x0F) == 0 else {
-                        throw CryptoError.invalidEncString
-                    }
-                    dst[dstIdx] = (v0 << 2) | (v1 >> 4)
                 }
             }
             return out

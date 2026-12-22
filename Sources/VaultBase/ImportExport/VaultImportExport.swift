@@ -91,7 +91,13 @@ public struct ImportCiphersRequest: Encodable, Sendable, Equatable {
 // MARK: - Zero-I/O Importers
 
 public enum VaultImporter {
+    /// Maximum supported import payload size (100 MiB) to guard against accidental OOM on huge files.
+    public static let maxImportBytes = 100 * 1024 * 1024
+
     public static func parse(data: Data, source: VaultImportSource) throws -> ParsedVaultImport {
+        guard data.count <= maxImportBytes else {
+            throw VaultImportError.invalidFormat("Import file exceeds the maximum supported size (100 MB).")
+        }
         switch source {
         case .bitwardenJSON:
             return try parseBitwardenJSON(data)
@@ -397,18 +403,15 @@ public enum VaultImporter {
         guard let raw, !raw.isEmpty else { return [] }
         var result: [PlaintextField] = []
         raw.enumerateLines { line, _ in
-            guard !line.isEmpty else { return }
-            if let range = line.range(of: ": ") {
-                let name = String(line[..<range.lowerBound])
-                let value = String(line[range.upperBound...])
-                guard !name.isEmpty else { return }
-                result.append(PlaintextField(type: .text, name: name, value: value))
-            } else if let colon = line.firstIndex(of: ":") {
-                let name = String(line[..<colon])
-                let value = String(line[line.index(after: colon)...])
-                guard !name.isEmpty else { return }
-                result.append(PlaintextField(type: .text, name: name, value: value))
+            guard !line.isEmpty, let colon = line.firstIndex(of: ":") else { return }
+            let name = String(line[..<colon])
+            guard !name.isEmpty else { return }
+            var valueStart = line.index(after: colon)
+            if valueStart < line.endIndex, line[valueStart] == " " {
+                valueStart = line.index(after: valueStart)
             }
+            let value = String(line[valueStart...])
+            result.append(PlaintextField(type: .text, name: name, value: value))
         }
         return result
     }
@@ -533,9 +536,20 @@ public enum VaultImporter {
         let concealed: String?
         let email: String?
         let phone: String?
+        let url: String?
         let creditCardNumber: String?
+        let creditCardType: String?
         let monthYear: Int?
+        let address: PUXAddress?
         let sshKey: PUXSSHKey?
+
+        struct PUXAddress: Decodable {
+            let street: String?
+            let city: String?
+            let state: String?
+            let zip: String?
+            let country: String?
+        }
 
         struct PUXSSHKey: Decodable {
             let privateKey: String?
@@ -544,7 +558,11 @@ public enum VaultImporter {
         }
 
         var firstText: String? {
-            string ?? concealed ?? email ?? phone ?? creditCardNumber ?? totp
+            string ?? concealed ?? email ?? phone ?? url ?? creditCardNumber ?? creditCardType ?? totp
+        }
+
+        var isConcealed: Bool {
+            concealed != nil
         }
     }
 
@@ -559,6 +577,39 @@ public enum VaultImporter {
         var folders: [String] = []
         var seenFolders: Set<String> = []
         var items: [ParsedVaultImport.ParsedItem] = []
+
+        func nonEmpty(_ s: String?) -> String? {
+            guard let s, !s.isEmpty else { return nil }
+            return s
+        }
+
+        func fieldText(in fields: [PUXDetails.Section.Field], ids: [String]) -> String? {
+            for id in ids {
+                if let val = nonEmpty(fields.first(where: { $0.id == id })?.value?.firstText) {
+                    return val
+                }
+            }
+            return nil
+        }
+
+        func collectCustomFields(
+            from fields: [PUXDetails.Section.Field],
+            excludingIDs: Set<String>,
+            excludingPredicate: (PUXDetails.Section.Field) -> Bool = { _ in false }
+        ) -> [PlaintextField] {
+            var out: [PlaintextField] = []
+            for f in fields {
+                if let id = f.id, excludingIDs.contains(id) { continue }
+                if excludingPredicate(f) { continue }
+                guard let val = nonEmpty(f.value?.firstText) else { continue }
+                let label = nonEmpty(f.title?.trimmingCharacters(in: .whitespacesAndNewlines))
+                    ?? nonEmpty(f.id?.trimmingCharacters(in: .whitespacesAndNewlines))
+                guard let label else { continue }
+                let isHidden = f.value?.isConcealed == true || f.id == "pin"
+                out.append(PlaintextField(type: isHidden ? .hidden : .text, name: label, value: val))
+            }
+            return out
+        }
 
         for account in root.accounts ?? [] {
             for vault in account.vaults ?? [] {
@@ -578,12 +629,14 @@ public enum VaultImporter {
 
                     let body: CipherBody
                     var notes = item.details?.notesPlain
+                    var customFields: [PlaintextField] = []
 
                     switch category {
                     case "001": // Login
                         let username = item.details?.loginFields?.first(where: { $0.designation == "username" })?.value
                         let password = item.details?.loginFields?.first(where: { $0.designation == "password" })?.value
-                        let totp = allFields.compactMap { $0.value?.totp }.first
+                        let totpIndex = allFields.firstIndex(where: { $0.value?.totp != nil })
+                        let totp = totpIndex.flatMap { allFields[$0].value?.totp }
                         var rawURIs: [String] = []
                         if let primary = item.overview?.url, !primary.isEmpty { rawURIs.append(primary) }
                         for u in item.overview?.urls ?? [] {
@@ -595,17 +648,26 @@ public enum VaultImporter {
                             totp: totp,
                             uris: rawURIs.map { PlaintextUri(uri: $0) }
                         ))
+                        customFields = collectCustomFields(from: allFields, excludingIDs: []) { field in
+                            field.value?.totp != nil
+                        }
 
                     case "002": // Credit Card
                         let number = allFields.compactMap { $0.value?.creditCardNumber }.first
-                        let holder = allFields.first(where: { $0.id == "cardholder" })?.value?.firstText
-                        let cvv = allFields.first(where: { $0.id == "cvv" })?.value?.firstText
-                        let brand = allFields.first(where: { $0.id == "type" })?.value?.firstText
+                        let holder = fieldText(in: allFields, ids: ["cardholder"])
+                        let cvv = fieldText(in: allFields, ids: ["cvv"])
+                        let brand = nonEmpty(allFields.first(where: { $0.id == "type" })?.value?.creditCardType)
+                            ?? nonEmpty(allFields.compactMap { $0.value?.creditCardType }.first)
+                            ?? fieldText(in: allFields, ids: ["type"])
                         var expMonth: String?
                         var expYear: String?
-                        if let my = allFields.compactMap({ $0.value?.monthYear }).first, my > 0 {
-                            expYear = String(my / 100)
-                            expMonth = String(format: "%02d", my % 100)
+                        if let my = allFields.first(where: { $0.id == "expiry" })?.value?.monthYear, my > 0 {
+                            let year = my / 100
+                            let month = my % 100
+                            if year > 0, (1...12).contains(month) {
+                                expYear = String(year)
+                                expMonth = String(format: "%02d", month)
+                            }
                         }
                         body = .card(PlaintextCard(
                             cardholderName: holder,
@@ -615,15 +677,57 @@ public enum VaultImporter {
                             expYear: expYear,
                             code: cvv
                         ))
+                        customFields = collectCustomFields(
+                            from: allFields,
+                            excludingIDs: ["cardholder", "cvv", "type", "expiry", "ccnum"]
+                        ) { field in
+                            field.value?.creditCardNumber != nil || field.value?.creditCardType != nil
+                        }
 
                     case "004": // Identity
+                        let addr = allFields.compactMap { $0.value?.address }.first
+                        let streetLines = addr?.street?
+                            .split(whereSeparator: \.isNewline)
+                            .map { String($0).trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty } ?? []
+                        let address1 = fieldText(in: allFields, ids: ["address1"]) ?? streetLines.first
+                        let address2 = fieldText(in: allFields, ids: ["address2"]) ?? (streetLines.count > 1 ? streetLines[1] : nil)
+                        let address3 = fieldText(in: allFields, ids: ["address3"]) ?? (streetLines.count > 2 ? streetLines[2...].joined(separator: ", ") : nil)
+                        let city = fieldText(in: allFields, ids: ["city"]) ?? nonEmpty(addr?.city)
+                        let state = fieldText(in: allFields, ids: ["state"]) ?? nonEmpty(addr?.state)
+                        let postalCode = fieldText(in: allFields, ids: ["postalCode", "zip"]) ?? nonEmpty(addr?.zip)
+                        let country = fieldText(in: allFields, ids: ["country"]) ?? nonEmpty(addr?.country)
+
                         body = .identity(PlaintextIdentity(
-                            firstName: allFields.first(where: { $0.id == "firstname" })?.value?.firstText,
-                            lastName: allFields.first(where: { $0.id == "lastname" })?.value?.firstText,
-                            company: allFields.first(where: { $0.id == "company" })?.value?.firstText,
-                            email: allFields.first(where: { $0.id == "email" })?.value?.firstText,
-                            phone: allFields.first(where: { $0.id == "defphone" })?.value?.firstText
+                            title: fieldText(in: allFields, ids: ["title", "salutation"]),
+                            firstName: fieldText(in: allFields, ids: ["firstname"]),
+                            middleName: fieldText(in: allFields, ids: ["middlename", "initial"]),
+                            lastName: fieldText(in: allFields, ids: ["lastname"]),
+                            address1: address1,
+                            address2: address2,
+                            address3: address3,
+                            city: city,
+                            state: state,
+                            postalCode: postalCode,
+                            country: country,
+                            company: fieldText(in: allFields, ids: ["company"]),
+                            email: fieldText(in: allFields, ids: ["email"]),
+                            phone: fieldText(in: allFields, ids: ["defphone", "homephone", "cellphone", "busphone"]),
+                            ssn: fieldText(in: allFields, ids: ["ssn", "socialSecurityNumber"]),
+                            username: fieldText(in: allFields, ids: ["username"]),
+                            passportNumber: fieldText(in: allFields, ids: ["passport", "passportNumber"]),
+                            licenseNumber: fieldText(in: allFields, ids: ["driverlicense", "licenseNumber"])
                         ))
+                        let consumedIdentityIDs: Set<String> = [
+                            "title", "salutation", "firstname", "middlename", "initial", "lastname",
+                            "address", "address1", "address2", "address3", "city", "state", "postalCode", "zip", "country",
+                            "company", "email", "defphone", "homephone", "cellphone", "busphone",
+                            "ssn", "socialSecurityNumber", "username",
+                            "passport", "passportNumber", "driverlicense", "licenseNumber",
+                        ]
+                        customFields = collectCustomFields(from: allFields, excludingIDs: consumedIdentityIDs) { field in
+                            field.value?.address != nil
+                        }
 
                     case "114": // SSH Key
                         let ssh = allFields.compactMap { $0.value?.sshKey }.first
@@ -632,6 +736,9 @@ public enum VaultImporter {
                             publicKey: ssh?.publicKey,
                             keyFingerprint: ssh?.fingerprint
                         ))
+                        customFields = collectCustomFields(from: allFields, excludingIDs: []) { field in
+                            field.value?.sshKey != nil
+                        }
 
                     default: // Secure Note & all other categories convert to Secure Note
                         var noteLines: [String] = []
@@ -646,7 +753,13 @@ public enum VaultImporter {
                     }
 
                     items.append(.init(
-                        cipher: PlaintextCipher(body: body, name: title, notes: notes, favorite: favorite),
+                        cipher: PlaintextCipher(
+                            body: body,
+                            name: title,
+                            notes: notes,
+                            favorite: favorite,
+                            fields: customFields
+                        ),
                         sourceFolderName: cleanFolder
                     ))
                 }
@@ -660,12 +773,13 @@ public enum VaultImporter {
     // MARK: RFC 4180 CSV Table Parser
 
     private struct CSVRow {
-        let map: [String: String]
+        let headerIndex: [String: Int]
+        let columns: [String]
 
         func value(for keys: [String]) -> String? {
             for key in keys {
-                if let raw = map[key] {
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let idx = headerIndex[key], idx < columns.count {
+                    let trimmed = columns[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty { return trimmed }
                 }
             }
@@ -675,15 +789,43 @@ public enum VaultImporter {
         /// Returns the first non-empty column value verbatim without stripping leading/trailing whitespace.
         func rawValue(for keys: [String]) -> String? {
             for key in keys {
-                if let raw = map[key], !raw.isEmpty {
-                    return raw
+                if let idx = headerIndex[key], idx < columns.count {
+                    let raw = columns[idx]
+                    if !raw.isEmpty { return raw }
                 }
             }
             return nil
         }
     }
 
-    private static func parseCSVTable(_ data: Data) throws -> [CSVRow] {
+    private struct CSVTable: Sequence {
+        let headerIndex: [String: Int]
+        let rows: [[String]]
+
+        func makeIterator() -> Iterator {
+            Iterator(headerIndex: headerIndex, rows: rows)
+        }
+
+        struct Iterator: IteratorProtocol {
+            let headerIndex: [String: Int]
+            let rows: [[String]]
+            var index = 0
+
+            mutating func next() -> CSVRow? {
+                while index < rows.count {
+                    let cols = rows[index]
+                    index += 1
+                    if cols.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        continue
+                    }
+                    return CSVRow(headerIndex: headerIndex, columns: cols)
+                }
+                return nil
+            }
+        }
+    }
+
+    private static func parseCSVTable(_ data: Data) throws -> CSVTable {
         guard var text = String(data: data, encoding: .utf8) else {
             throw VaultImportError.invalidUTF8
         }
@@ -692,76 +834,87 @@ public enum VaultImporter {
         guard let header = matrix.first, !header.isEmpty else {
             throw VaultImportError.emptyImport
         }
-        let normalizedHeader = header.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        var rows: [CSVRow] = []
-        for rawRow in matrix.dropFirst() {
-            if rawRow.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { continue }
-            var dict: [String: String] = [:]
-            for (idx, key) in normalizedHeader.enumerated() where idx < rawRow.count {
-                dict[key] = rawRow[idx]
+        var headerIndex: [String: Int] = [:]
+        headerIndex.reserveCapacity(header.count)
+        for (idx, col) in header.enumerated() {
+            let normalized = col.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Preserve first occurrence on duplicate header names.
+            if !normalized.isEmpty, headerIndex[normalized] == nil {
+                headerIndex[normalized] = idx
             }
-            rows.append(CSVRow(map: dict))
         }
-        return rows
+        return CSVTable(headerIndex: headerIndex, rows: Array(matrix.dropFirst()))
     }
 
+    /// Parses RFC 4180 CSV records directly over UTF-8 bytes so CRLF pairs and quotes followed
+    /// by combining Unicode marks are handled accurately without `Character` grapheme merging.
     static func parseCSVRecords(_ text: String) -> [[String]] {
-        var records: [[String]] = []
-        var row: [String] = []
-        var field = ""
-        var inQuotes = false
-        var iterator = text.makeIterator()
-        var pendingChar: Character?
+        var copy = text
+        return copy.withUTF8 { utf8 in
+            var records: [[String]] = []
+            var row: [String] = []
+            var fieldBytes: [UInt8] = []
+            var inQuotes = false
+            let count = utf8.count
+            var i = 0
 
-        func nextChar() -> Character? {
-            if let p = pendingChar { pendingChar = nil; return p }
-            return iterator.next()
-        }
-
-        while let ch = nextChar() {
-            if inQuotes {
-                if ch == "\"" {
-                    if let peek = nextChar() {
-                        if peek == "\"" {
-                            field.append("\"")
+            while i < count {
+                let byte = utf8[i]
+                if inQuotes {
+                    if byte == 0x22 { // '"'
+                        if i + 1 < count && utf8[i + 1] == 0x22 {
+                            fieldBytes.append(0x22)
+                            i += 2
                         } else {
                             inQuotes = false
-                            pendingChar = peek
+                            i += 1
                         }
                     } else {
-                        inQuotes = false
+                        fieldBytes.append(byte)
+                        i += 1
                     }
                 } else {
-                    field.append(ch)
-                }
-            } else {
-                switch ch {
-                case "\"":
-                    if field.isEmpty { inQuotes = true } else { field.append(ch) }
-                case ",":
-                    row.append(field)
-                    field = ""
-                case "\r":
-                    if let peek = nextChar(), peek != "\n" { pendingChar = peek }
-                    row.append(field)
-                    field = ""
-                    records.append(row)
-                    row = []
-                case "\r\n", "\n":
-                    row.append(field)
-                    field = ""
-                    records.append(row)
-                    row = []
-                default:
-                    field.append(ch)
+                    switch byte {
+                    case 0x22: // '"'
+                        if fieldBytes.isEmpty {
+                            inQuotes = true
+                        } else {
+                            fieldBytes.append(byte)
+                        }
+                        i += 1
+                    case 0x2C: // ','
+                        row.append(String(decoding: fieldBytes, as: UTF8.self))
+                        fieldBytes.removeAll(keepingCapacity: true)
+                        i += 1
+                    case 0x0D: // '\r'
+                        if i + 1 < count && utf8[i + 1] == 0x0A {
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                        row.append(String(decoding: fieldBytes, as: UTF8.self))
+                        fieldBytes.removeAll(keepingCapacity: true)
+                        records.append(row)
+                        row = []
+                    case 0x0A: // '\n'
+                        row.append(String(decoding: fieldBytes, as: UTF8.self))
+                        fieldBytes.removeAll(keepingCapacity: true)
+                        records.append(row)
+                        row = []
+                        i += 1
+                    default:
+                        fieldBytes.append(byte)
+                        i += 1
+                    }
                 }
             }
+
+            if !fieldBytes.isEmpty || !row.isEmpty {
+                row.append(String(decoding: fieldBytes, as: UTF8.self))
+                records.append(row)
+            }
+            return records
         }
-        if !field.isEmpty || !row.isEmpty {
-            row.append(field)
-            records.append(row)
-        }
-        return records
     }
 }
 
@@ -830,7 +983,7 @@ public enum VaultExporter {
         folders: [FolderSummary],
         items: [PlaintextCipher]
     ) -> Data {
-        let folderNames = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.name) })
+        let folderNames = Dictionary(folders.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         var lines: [String] = [
             "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp"
         ]
@@ -856,10 +1009,32 @@ public enum VaultExporter {
     }
 
     private static func escapeCSV(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let utf8 = value.utf8
+        var needsQuoting = false
+        var quoteCount = 0
+        for byte in utf8 {
+            if byte == 0x22 { // '"'
+                needsQuoting = true
+                quoteCount += 1
+            } else if byte == 0x2C || byte == 0x0A || byte == 0x0D { // ',', '\n', '\r'
+                needsQuoting = true
+            }
         }
-        return value
+        guard needsQuoting else { return value }
+
+        var out: [UInt8] = []
+        out.reserveCapacity(utf8.count + quoteCount + 2)
+        out.append(0x22)
+        for byte in utf8 {
+            if byte == 0x22 {
+                out.append(0x22)
+                out.append(0x22)
+            } else {
+                out.append(byte)
+            }
+        }
+        out.append(0x22)
+        return String(decoding: out, as: UTF8.self)
     }
 
     // MARK: Export DTOs

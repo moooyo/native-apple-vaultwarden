@@ -52,6 +52,16 @@ public struct LoginScreen: View {
                 isShowingMacHelp = false
                 emailCodeResent = false
                 focusedField = .twoFactorCode
+            } else {
+                cancelActiveWebAuthn()
+            }
+        }
+        .onChange(of: viewModel.twoFactorProvider) { oldProvider, newProvider in
+            if oldProvider != nil, newProvider != nil, oldProvider != newProvider {
+                cancelActiveWebAuthn()
+                viewModel.twoFactorCode = ""
+                viewModel.errorMessage = nil
+                emailCodeResent = false
             }
         }
         .onChange(of: viewModel.email) { _, _ in
@@ -86,8 +96,15 @@ public struct LoginScreen: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 showPassword = false
-                viewModel.clearSecretsOnBackground()
             }
+            viewModel.handleScenePhaseChange(
+                isActive: phase == .active,
+                isBackground: phase == .background
+            )
+        }
+        .onDisappear {
+            showPassword = false
+            cancelActiveWebAuthn()
         }
     }
 
@@ -128,6 +145,7 @@ public struct LoginScreen: View {
 
             if viewModel.twoFactorChallenge != nil {
                 Button {
+                    cancelActiveWebAuthn()
                     viewModel.cancelTwoFactor()
                 } label: {
                     Image(systemName: "chevron.left")
@@ -400,6 +418,20 @@ public struct LoginScreen: View {
             }
 
             if viewModel.isWebAuthnTwoFactorActive {
+                Toggle(isOn: $viewModel.rememberTwoFactor) {
+                    Text(deviceRememberLabel, bundle: .module)
+                        .font(.body)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+                .background(VaultTokens.Colors.cardBackground, in: groupShape)
+                .overlay {
+                    if contrast == .increased {
+                        groupShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                    }
+                }
+                .padding(.top, 24)
+
                 Button(action: triggerWebAuthn) {
                     HStack(spacing: 8) {
                         if isPerformingWebAuthn || viewModel.isSubmitting {
@@ -416,7 +448,7 @@ public struct LoginScreen: View {
                 .buttonBorderShape(.capsule)
                 .controlSize(.extraLarge)
                 .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
-                .padding(.top, 24)
+                .padding(.top, 20)
             } else {
                 if activeProvider == .authenticator || activeProvider == .email {
                     SplitOTPCodeField(
@@ -597,6 +629,7 @@ public struct LoginScreen: View {
 
                 if is2FA {
                     Button {
+                        cancelActiveWebAuthn()
                         viewModel.cancelTwoFactor()
                     } label: {
                         Text("Back", bundle: .module)
@@ -858,36 +891,36 @@ public struct LoginScreen: View {
                                 .strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
                         )
                 }
+            }
 
-                // 3-column symmetric layout (`1fr auto 1fr`) so checkbox stays centered regardless of Resend visibility
-                HStack(spacing: 12) {
-                    Color.clear.frame(maxWidth: .infinity).frame(height: 1)
-                    Toggle(isOn: $viewModel.rememberTwoFactor) {
-                        Text("Remember this Mac", bundle: .module)
-                            .font(VaultTokens.Typography.macBody)
-                    }
-                    .toggleStyle(.checkbox)
-                    .fixedSize()
-
-                    Group {
-                        if activeProvider == .email {
-                            Button {
-                                Task {
-                                    await viewModel.requestEmailCode()
-                                    if viewModel.errorMessage == nil { emailCodeResent = true }
-                                }
-                            } label: {
-                                Text(emailCodeResent ? "Resent" : "Resend Email", bundle: .module)
-                                    .font(VaultTokens.Typography.macSubheadline)
-                                    .foregroundStyle(.secondary)
-                                    .underline(color: VaultTokens.Colors.placeholderText)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(viewModel.isRequestingEmailCode)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // 3-column symmetric layout (`1fr auto 1fr`) so checkbox stays centered regardless of Resend visibility
+            HStack(spacing: 12) {
+                Color.clear.frame(maxWidth: .infinity).frame(height: 1)
+                Toggle(isOn: $viewModel.rememberTwoFactor) {
+                    Text("Remember this Mac", bundle: .module)
+                        .font(VaultTokens.Typography.macBody)
                 }
+                .toggleStyle(.checkbox)
+                .fixedSize()
+
+                Group {
+                    if activeProvider == .email {
+                        Button {
+                            Task {
+                                await viewModel.requestEmailCode()
+                                if viewModel.errorMessage == nil { emailCodeResent = true }
+                            }
+                        } label: {
+                            Text(emailCodeResent ? "Resent" : "Resend Email", bundle: .module)
+                                .font(VaultTokens.Typography.macSubheadline)
+                                .foregroundStyle(.secondary)
+                                .underline(color: VaultTokens.Colors.placeholderText)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isRequestingEmailCode)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -915,6 +948,11 @@ public struct LoginScreen: View {
         }
     }
 
+    private func cancelActiveWebAuthn() {
+        activeWebAuthnSession?.cancel()
+        activeWebAuthnSession = nil
+    }
+
     private func triggerWebAuthn() {
         guard let challenge = viewModel.activeWebAuthnChallenge, !isPerformingWebAuthn else { return }
         isPerformingWebAuthn = true
@@ -930,14 +968,16 @@ public struct LoginScreen: View {
                     anchorProvider: { WebAuthnTwoFactorAssertionSession.defaultPresentationAnchor() },
                     onSessionChanged: { activeWebAuthnSession = $0 }
                 ) {
+                    guard viewModel.twoFactorChallenge != nil else { return }
                     if await viewModel.submitWebAuthnAssertion(tokenJSON) != nil {
                         authSuccessCount &+= 1
                         onAuthenticated()
-                    } else {
+                    } else if viewModel.errorMessage != nil {
                         authFailureCount &+= 1
                     }
                 }
             } catch {
+                guard viewModel.twoFactorChallenge != nil else { return }
                 viewModel.errorMessage = error.localizedDescription
                 authFailureCount &+= 1
             }
@@ -950,7 +990,7 @@ public struct LoginScreen: View {
             if await viewModel.submit() != nil {
                 authSuccessCount &+= 1
                 onAuthenticated()
-            } else if viewModel.twoFactorChallenge == nil {
+            } else if viewModel.errorMessage != nil {
                 authFailureCount &+= 1
             }
         }
@@ -998,11 +1038,13 @@ private struct SplitOTPCodeField<FocusTag: Hashable>: View {
                         .padding(.leading, idx == 3 ? 10 : 0)
                 }
             }
+            .privacySensitive()
             .allowsHitTesting(false)
 
             TextField("", text: $code)
                 .textFieldStyle(.plain)
                 .textContentType(.oneTimeCode)
+                .privacySensitive()
                 #if os(iOS)
                 .keyboardType(.numberPad)
                 .textInputAutocapitalization(.never)

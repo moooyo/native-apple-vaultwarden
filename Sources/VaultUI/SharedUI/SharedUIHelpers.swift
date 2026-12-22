@@ -58,6 +58,18 @@ public extension Bundle {
     static var vaultUI: Bundle { .module }
 }
 
+@MainActor
+func vaultSignOutConsequenceMessage() -> String {
+    #if os(macOS)
+    String(localized: "The cached vault on this Mac will be removed. Any unsynced changes will be lost.", bundle: .module)
+    #else
+    if UIDevice.current.userInterfaceIdiom == .pad {
+        return String(localized: "The cached vault on this iPad will be removed. Any unsynced changes will be lost.", bundle: .module)
+    }
+    return String(localized: "The cached vault on this iPhone will be removed. Any unsynced changes will be lost.", bundle: .module)
+    #endif
+}
+
 // MARK: - Custom Header Parser (Single Source of Truth via ServerEnvironment)
 
 func parseCustomHeadersText(_ text: String) throws -> [String: String] {
@@ -127,8 +139,8 @@ public extension VaultItemIndex {
     @MainActor
     func tileBadge(size: CGFloat, showWebsiteIcons: Bool = true) -> ItemTileBadge {
         let lower = name.lowercased()
-        let isWifi = lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi")
-        if isWifi {
+        if lower.contains("wi"),
+           lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("wi\u{2011}fi") {
             return ItemTileBadge(
                 symbolName: "wifi",
                 monogram: nil,
@@ -146,26 +158,33 @@ public extension VaultItemIndex {
                 preferSymbol: true
             )
         }
-        let tileColor: Color = switch type {
+        let tileColor: Color
+        let fgOverride: Color?
+        switch type {
         case .login:
-            ItemTileBadge.deterministicBrandColor(for: name, fallback: type.accentColor)
+            if lower.contains("netflix") {
+                tileColor = Color(red: 0.08, green: 0.08, blue: 0.08)
+                fgOverride = Color(red: 1.0, green: 0.30, blue: 0.33)
+            } else {
+                tileColor = ItemTileBadge.deterministicBrandColor(for: lower, fallback: type.accentColor)
+                fgOverride = nil
+            }
         case .card:
-            .green
+            tileColor = .green
+            fgOverride = nil
         case .identity:
-            .purple
+            tileColor = .purple
+            fgOverride = nil
         case .secureNote:
-            .orange
+            tileColor = .orange
+            fgOverride = nil
         case .sshKey:
-            .teal
+            tileColor = .teal
+            fgOverride = nil
         }
-        let glyph: String? = switch type {
-        case .sshKey: nil
-        default: name
-        }
-        let fgOverride: Color? = lower.contains("netflix") ? Color(red: 1.0, green: 0.30, blue: 0.33) : nil
         return ItemTileBadge(
             symbolName: type.symbolName,
-            monogram: glyph,
+            monogram: type == .sshKey ? nil : name,
             accentColor: tileColor,
             foregroundColor: fgOverride,
             size: size,
@@ -260,33 +279,9 @@ extension TwoFactorProvider {
         case .yubikey: "YubiKey"
         case .u2f: "FIDO U2F"
         case .remember: "Remembered Device"
+        case .organizationDuo: "Duo (Organization)"
         case .webAuthn: "WebAuthn Security Key"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension UriMatchType {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .domain: "Base Domain"
-        case .host: "Host"
-        case .startsWith: "Starts With"
-        case .exact: "Exact"
-        case .regex: "Regular Expression"
-        case .never: "Never"
-        }
-    }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension FieldType {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .text: "Text"
-        case .hidden: "Hidden"
-        case .boolean: "Boolean"
-        case .linked: "Linked"
+        case .recoveryCode: "Recovery Code"
         }
     }
     var labelText: Text { Text(localizationKey, bundle: .module) }
@@ -300,11 +295,6 @@ extension GeneratorMode {
         case .username: "Username"
         }
     }
-    var labelText: Text { Text(localizationKey, bundle: .module) }
-}
-
-extension TimeoutAction {
-    var localizationKey: LocalizedStringKey { self == .lock ? "Lock Vault" : "Sign Out" }
     var labelText: Text { Text(localizationKey, bundle: .module) }
 }
 
@@ -323,11 +313,6 @@ extension SSHApprovalPolicyPreference {
 }
 
 extension AutoLockPolicy {
-    static let standardPresets: [AutoLockPolicy] = [
-        .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(30), .minutes(60),
-        .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
-    ]
-
     static let iosPresets: [AutoLockPolicy] = [
         .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(60), .never,
     ]
@@ -374,7 +359,6 @@ extension KdfParameters {
 
 public struct ErrorBannerView: View {
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.locale) private var locale
     public let message: String
     public var onRetry: (() -> Void)?
     private let isInline: Bool
@@ -391,7 +375,7 @@ public struct ErrorBannerView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VaultTokens.Colors.weak)
                 .accessibilityHidden(true)
-            Text(LocalizedStringKey(message), bundle: .module)
+            Text(verbatim: message)
                 .font(VaultTokens.Typography.footnote)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: VaultTokens.Spacing.xs)
@@ -413,7 +397,7 @@ public struct ErrorBannerView: View {
                 shape.stroke(VaultTokens.Colors.weak.opacity(0.6), lineWidth: 1)
             }
         }
-        .onAppear { VaultAccessibility.announce(String.LocalizationValue(message), bundle: .module, locale: locale) }
+        .onAppear { VaultAccessibility.announce(message) }
     }
 }
 
@@ -428,13 +412,12 @@ public struct StatusNoticeBannerView: View {
     }
 
     public var body: some View {
-        let localizedMessage = Bundle.module.localizedString(forKey: message, value: message, table: nil)
         let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "info.circle.fill")
                 .foregroundStyle(VaultTokens.Colors.fair)
                 .accessibilityHidden(true)
-            Text(localizedMessage)
+            Text(verbatim: message)
                 .font(VaultTokens.Typography.footnote)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: VaultTokens.Spacing.xs)
@@ -459,7 +442,7 @@ public struct StatusNoticeBannerView: View {
                 shape.stroke(VaultTokens.Colors.fair.opacity(0.6), lineWidth: 1)
             }
         }
-        .onAppear { VaultAccessibility.announce(localizedMessage) }
+        .onAppear { VaultAccessibility.announce(message) }
     }
 }
 
@@ -538,93 +521,110 @@ struct CopyableFieldRow: View {
 
     #if os(macOS)
     private var macRowBody: some View {
-        let effectiveRevealed = isSecret ? (!disableMacHoverReveal && (isHovering || isRevealed)) : true
-        return Button(action: triggerCopy) {
-            HStack(alignment: .center, spacing: 12) {
-                label
-                    .font(VaultTokens.Typography.macBody)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 88, alignment: .leading)
-                    .lineLimit(1)
+        let effectiveRevealed = isSecret ? (isRevealed || (!disableMacHoverReveal && isHovering)) : true
+        let showMacRevealButton = isSecret && disableMacHoverReveal && onToggleReveal != nil
+        return HStack(alignment: .center, spacing: 8) {
+            Button(action: triggerCopy) {
+                HStack(alignment: .center, spacing: 12) {
+                    label
+                        .font(VaultTokens.Typography.macBody)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+                        .lineLimit(1)
 
-                Group {
-                    if isSecret {
-                        if effectiveRevealed {
-                            ColoredSecretText(
-                                singleLineSecret,
-                                font: VaultTokens.Typography.macMonospacedSecret,
-                                isRevealed: true,
-                                lineLimit: 1
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .mask {
-                                if isLongSecret {
-                                    LinearGradient(
-                                        stops: [
-                                            .init(color: .black, location: 0),
-                                            .init(color: .black, location: 0.82),
-                                            .init(color: .clear, location: 1.0),
-                                        ],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                } else {
-                                    Rectangle()
-                                }
-                            }
-                        } else if let maskedDisplayText {
-                            maskedDisplayText
-                                .font(VaultTokens.Typography.macBody)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                    Group {
+                        if isSecret {
+                            if effectiveRevealed {
+                                ColoredSecretText(
+                                    singleLineSecret,
+                                    font: VaultTokens.Typography.macMonospacedSecret,
+                                    isRevealed: true,
+                                    lineLimit: 1
+                                )
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                        } else if let maskedDisplayOverride {
-                            Text(maskedDisplayOverride)
-                                .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : VaultTokens.Typography.macBody)
+                                .mask {
+                                    if isLongSecret {
+                                        LinearGradient(
+                                            stops: [
+                                                .init(color: .black, location: 0),
+                                                .init(color: .black, location: 0.82),
+                                                .init(color: .clear, location: 1.0),
+                                            ],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    } else {
+                                        Rectangle()
+                                    }
+                                }
+                            } else if let maskedDisplayText {
+                                maskedDisplayText
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else if let maskedDisplayOverride {
+                                Text(maskedDisplayOverride)
+                                    .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                Text("••••••••••••••")
+                                    .font(VaultTokens.Typography.macMonospacedSecret)
+                                    .tracking(1.5)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            Text(value)
+                                .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : .system(size: 14))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        } else {
-                            Text("••••••••••••••")
-                                .font(VaultTokens.Typography.macMonospacedSecret)
-                                .tracking(1.5)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .truncationMode(.tail)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                    } else {
-                        Text(value)
-                            .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : .system(size: 14))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }
-                .animation(.easeInOut(duration: 0.16), value: effectiveRevealed)
+                    .animation(VaultMotion.snappy(reduceMotion: reduceMotion), value: effectiveRevealed)
 
-                if isCopied {
-                    InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
-                } else if isHovering {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11))
-                        Text("Copy", bundle: .module)
-                            .font(.system(size: 12))
+                    if isCopied {
+                        InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+                    } else if isHovering {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11))
+                            Text("Copy", bundle: .module)
+                                .font(.system(size: 12))
+                        }
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .accessibilityHidden(true)
                     }
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                    .accessibilityHidden(true)
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 16)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+
+            if showMacRevealButton, let onToggleReveal {
+                Button(action: onToggleReveal) {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 16)
+        .padding(.trailing, showMacRevealButton ? 10 : 16)
         .background(isHovering ? Color.primary.opacity(0.045) : Color.clear)
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) { isHovering = hovering }
+            withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) { isHovering = hovering }
             if hovering {
                 onBeginHoverReveal?()
                 if isLongSecret {
@@ -645,19 +645,30 @@ struct CopyableFieldRow: View {
         .popover(isPresented: $showLargeTypePopover, arrowEdge: .bottom) {
             LargeTypeSecretPopoverView(secret: singleLineSecret)
         }
-        .accessibilityHint(Text("Copies to clipboard", bundle: .module))
         .onChange(of: detailResetToken) { _, _ in
             isCopied = false
             showLargeTypePopover = false
             hoverPopoverTask?.cancel()
+            hoverPopoverTask = nil
+            if isHovering {
+                isHovering = false
+                onEndHoverReveal?()
+            }
         }
         .onChange(of: value) { _, _ in
             isCopied = false
             showLargeTypePopover = false
+            hoverPopoverTask?.cancel()
+            hoverPopoverTask = nil
         }
         .onDisappear {
             hoverPopoverTask?.cancel()
             hoverPopoverTask = nil
+            showLargeTypePopover = false
+            if isHovering {
+                isHovering = false
+                onEndHoverReveal?()
+            }
         }
     }
     #endif
@@ -828,6 +839,9 @@ public struct MacToolbarSearchField: View {
         }
         .padding(.horizontal, 10)
         .frame(width: 210, height: 28)
+        .onAppear {
+            if isPresented { isFocused = true }
+        }
         .onChange(of: isPresented) { _, presented in
             if presented { isFocused = true }
         }

@@ -9,15 +9,30 @@ import VaultUI
 
 /// Store-First iOS/iPadOS composition root.
 ///
-/// Guarantees zero iOS `0xdead10cc` terminations by stopping the timeout watchdog, pausing
-/// `VaultEngine` background loops, suspending `VaultStore` event consumption, waiting for any
-/// `.immediately` lock to settle, and closing the shared App Group GRDB handle inside an
-/// expiration-guarded `UIApplication.beginBackgroundTask` on both `.background` and
+/// Guarantees zero iOS `0xdead10cc` terminations by acquiring an expiration-guarded
+/// `UIApplication.beginBackgroundTask` synchronously before spawning async teardown, stopping the
+/// timeout watchdog, pausing `VaultEngine` background loops, running system-event auto-lock and
+/// owned-clipboard cleanup, suspending `VaultStore` event consumption, and engaging
+/// `VaultDatabase.suspendForBackground()` on both `.background` and
 /// `protectedDataWillBecomeUnavailableNotification`.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
     private static let deviceIdentifierDefaultsKey = "dev.moooyo.openvault.ios.device-identifier"
+
+    @MainActor
+    private final class BackgroundTeardownAssertion {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        var task: Task<Void, Never>?
+        var expired = false
+
+        func endIfNeeded() {
+            guard taskID != .invalid else { return }
+            let id = taskID
+            taskID = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
 
     private(set) var database: VaultDatabase?
     private(set) var engine: VaultEngine?
@@ -31,6 +46,8 @@ final class IOSCompositionRoot {
 
     @ObservationIgnored private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     @ObservationIgnored private var currentPhase: ScenePhase = .background
+    @ObservationIgnored private var didEnterBackground = false
+    @ObservationIgnored private var didJustBootstrap = false
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var protectedDataObserver: (any NSObjectProtocol)?
@@ -100,11 +117,11 @@ final class IOSCompositionRoot {
     }
 
     private func enqueueEnterBackground() {
-        let previous = lifecycleTask
-        lifecycleTask = Task { @MainActor [weak self] in
-            await previous?.value
-            await self?.handleEnterBackground()
-        }
+        enqueueBackgroundTeardown(
+            name: "OpenVault.SQLiteBackgroundClose",
+            event: .background,
+            requireBackgroundPhase: true
+        )
     }
 
     @discardableResult
@@ -120,39 +137,73 @@ final class IOSCompositionRoot {
 
     private func enqueueProtectedDataUnavailable() {
         foregroundReady = false
+        enqueueBackgroundTeardown(
+            name: "OpenVault.ProtectedDataLock",
+            event: .screenLock,
+            requireBackgroundPhase: false
+        )
+    }
+
+    /// Acquires `UIApplication.beginBackgroundTask` synchronously before spawning async teardown
+    /// so iOS cannot suspend the process before the background assertion is held (`0xdead10cc`).
+    private func enqueueBackgroundTeardown(
+        name: String,
+        event: AutoLockSystemEvent,
+        requireBackgroundPhase: Bool
+    ) {
         let previous = lifecycleTask
-        lifecycleTask = Task { @MainActor [weak self] in
+        let assertion = BackgroundTeardownAssertion()
+
+        assertion.taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            guard assertion.taskID != .invalid else { return }
+            assertion.expired = true
+            assertion.task?.cancel()
+            guard let self, let database = self.database else {
+                assertion.endIfNeeded()
+                return
+            }
+            self.didEnterBackground = true
+            self.timeoutCoordinator?.stop()
+            self.store?.suspendForBackground()
+            Task(priority: .userInitiated) {
+                await database.suspendForBackground()
+                assertion.endIfNeeded()
+            }
+        }
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if !assertion.expired {
+                    assertion.endIfNeeded()
+                }
+            }
             await previous?.value
-            await self?.handleProtectedDataUnavailable()
+            guard !Task.isCancelled, let self else { return }
+            if requireBackgroundPhase, self.currentPhase != .background {
+                return
+            }
+            await self.handleBackgroundTeardown(event: event)
         }
+        assertion.task = task
+        lifecycleTask = task
     }
 
-    private func handleProtectedDataUnavailable() async {
+    private func handleBackgroundTeardown(event: AutoLockSystemEvent) async {
         foregroundReady = false
-        await withBackgroundTask(name: "OpenVault.ProtectedDataLock") {
-            self.timeoutCoordinator?.stop()
-            await self.engine?.pauseBackgroundWork()
-            await self.timeoutCoordinator?.handleSystemEvent(.screenLock)
-            self.store?.suspendForBackground()
-            await self.database?.closeConnection()
+        didEnterBackground = true
+        // Stop every timer/stream BEFORE suspending SQLite so nothing can reopen the file handle
+        // while iOS suspends the process (`0xdead10cc` prevention).
+        timeoutCoordinator?.stop()
+        await engine?.pauseBackgroundWork()
+        await timeoutCoordinator?.handleSystemEvent(event)
+        if store?.isUnlocked != true {
+            VaultClipboard.shared.clearIfOwned()
         }
+        store?.suspendForBackground()
+        await database?.suspendForBackground()
     }
 
-    func handleEnterBackground() async {
-        guard currentPhase == .background else { return }
-        foregroundReady = false
-        await withBackgroundTask(name: "OpenVault.SQLiteBackgroundClose") {
-            // Stop every timer/stream BEFORE closing SQLite so nothing can reopen the file handle
-            // while iOS suspends the process (`0xdead10cc` prevention).
-            self.timeoutCoordinator?.stop()
-            await self.engine?.pauseBackgroundWork()
-            await self.timeoutCoordinator?.handleSystemEvent(.background)
-            self.store?.suspendForBackground()
-            await self.database?.closeConnection()
-        }
-    }
-
-    func prepareForeground() async {
+    private func prepareForeground() async {
         await bootstrapIfNeeded()
 
         guard let store, let engine else {
@@ -162,38 +213,33 @@ final class IOSCompositionRoot {
             return
         }
 
-        await store.resumeFromBackground()
-        timeoutCoordinator?.start()
+        let justBootstrapped = didJustBootstrap
+        didJustBootstrap = false
+        let returningFromBackground = didEnterBackground
+        didEnterBackground = false
+
+        if returningFromBackground {
+            await database?.resumeFromBackground()
+            if !justBootstrapped {
+                await store.resumeFromBackground()
+            }
+        }
+
+        // Evaluate monotonic idle timeout BEFORE starting the watchdog so returning after an
+        // expired background interval locks immediately without resetting `lastActivityAt`.
         await timeoutCoordinator?.evaluateIdleTimeout()
+        timeoutCoordinator?.start()
 
         guard currentPhase == .active else { return }
         foregroundReady = true
 
-        if store.isUnlocked {
-            await engine.resumeBackgroundWork()
-        } else if case .locked = store.phase {
-            await store.refreshSyncStatus()
-        }
-    }
-
-    private func withBackgroundTask(
-        name: String,
-        operation: @MainActor () async -> Void
-    ) async {
-        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: name) {
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
+        if returningFromBackground {
+            if store.isUnlocked {
+                await engine.resumeBackgroundWork()
+            } else if case .locked = store.phase {
+                await store.refreshSyncStatus()
             }
         }
-        defer {
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
-            }
-        }
-        await operation()
     }
 
     // MARK: - Unlocked Session Housekeeping
@@ -232,8 +278,8 @@ final class IOSCompositionRoot {
             self.store = store
             self.timeoutCoordinator = timeout
 
-            timeout.start()
             await store.bootstrap()
+            self.didJustBootstrap = true
             self.bootstrapError = nil
             logger.notice("OpenVault iOS composition root initialized.")
         } catch {

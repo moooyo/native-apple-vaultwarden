@@ -5,34 +5,77 @@ import Security
 
 /// Per-connection OpenSSH `session-bind@openssh.com` verification state.
 ///
-/// Tracks the verified remote host key fingerprint and forwarding flag so SSH approval
-/// caches can scope authorizations by `(key, host)` — matching official Bitwarden Desktop.
+/// Tracks the full ordered chain of cryptographically verified remote host hops and their
+/// session IDs so approval caches scope authorizations by the entire hop chain and
+/// `SIGN_REQUEST` payloads can be bound to the active verified session.
 public struct SSHSessionBindState: Sendable, Equatable {
     public static let extensionName = "session-bind@openssh.com"
+    private static let maxBoundHops = 32
+    private static let sshCertTypeHost: UInt32 = 2
 
-    public private(set) var isForwarding: Bool = false
-    public private(set) var hostFingerprint: String?
+    public struct BoundHop: Sendable, Equatable {
+        public let hostFingerprint: String
+        public let sessionID: Data
+        public let isForwarding: Bool
+
+        public init(hostFingerprint: String, sessionID: Data, isForwarding: Bool) {
+            self.hostFingerprint = hostFingerprint
+            self.sessionID = sessionID
+            self.isForwarding = isForwarding
+        }
+    }
+
+    public private(set) var hops: [BoundHop] = []
+
+    public var isForwarding: Bool {
+        hops.contains { $0.isForwarding }
+    }
+
+    /// Fingerprint of the most recent bound host hop (for UI display).
+    public var hostFingerprint: String? {
+        hops.last?.hostFingerprint
+    }
+
+    /// Session identifier of the most recent bound host hop (for `SIGN_REQUEST` validation).
+    public var activeSessionID: Data? {
+        hops.last?.sessionID
+    }
+
+    public var isBound: Bool {
+        !hops.isEmpty
+    }
 
     public init() {}
 
-    /// Authorization cache scope aligned with Bitwarden's `authorizedHostsCacheKey`:
+    /// Authorization cache scope aligned with OpenSSH hop chains:
     /// - `"local:<SHA256:...>"` for direct SSH connections to a verified host
-    /// - `"forwarded:<SHA256:...>"` for agent-forwarded (`ssh -A`) connections
+    /// - `"forwarded:<SHA256:...>-><SHA256:...>"` for agent-forwarded (`ssh -A`) chains
     /// - `"local"` for hostless local signing (e.g. `SSHSIG` git commit signing)
     public var authorizationScopeKey: String {
-        let prefix = isForwarding ? "forwarded" : "local"
-        if let hostFingerprint, !hostFingerprint.isEmpty {
-            return "\(prefix):\(hostFingerprint)"
+        guard !hops.isEmpty else { return "local" }
+        if isForwarding {
+            let chain = hops.map(\.hostFingerprint).joined(separator: "->")
+            return "forwarded:\(chain)"
         }
-        return "local"
+        return "local:\(hops[0].hostFingerprint)"
     }
 
     /// Parses and cryptographically verifies a `session-bind@openssh.com` extension payload.
-    /// Returns `true` on success; on any parse or signature failure the state is left unchanged.
+    /// Returns `true` on success; on any parse, policy, or signature failure the state is left unchanged.
     public mutating func apply(payload: Data) -> Bool {
+        // OpenSSH PROTOCOL.agent §4.7: once a non-forwarding bind (forwarding == 0) has been
+        // accepted on a connection, any subsequent session-bind request MUST be refused.
+        if let last = hops.last, !last.isForwarding {
+            return false
+        }
+        guard hops.count < Self.maxBoundHops else {
+            return false
+        }
+
         var reader = SSHWireReader(data: payload)
         guard let hostKeyBlob = try? reader.readLengthPrefixedData(maxLength: 16_384),
               let sessionID = try? reader.readLengthPrefixedData(maxLength: 1024),
+              !sessionID.isEmpty,
               let signatureOuter = try? reader.readLengthPrefixedData(maxLength: 4096),
               let forwardingByte = try? reader.readByte(),
               reader.isAtEnd else {
@@ -46,8 +89,15 @@ public struct SSHSessionBindState: Sendable, Equatable {
             return false
         }
 
+        guard let extracted = Self.extractUnderlyingHostKey(from: hostKeyBlob) else {
+            return false
+        }
+        if let requiredSigAlg = extracted.requiredSignatureAlgorithm, sigAlg != requiredSigAlg {
+            return false
+        }
+
         guard Self.verifyHostSignature(
-            hostKeyBlob: hostKeyBlob,
+            hostKeyBlob: extracted.plainKeyBlob,
             signatureAlgorithm: sigAlg,
             sessionID: sessionID,
             rawSignature: rawSig
@@ -55,11 +105,106 @@ public struct SSHSessionBindState: Sendable, Equatable {
             return false
         }
 
-        if forwardingByte != 0 {
-            // Subsequent session-bind messages on a forwarded connection can never clear forwarding.
-            isForwarding = true
+        let fingerprint = SSHPublicKey.sha256Fingerprint(for: extracted.plainKeyBlob)
+        hops.append(BoundHop(
+            hostFingerprint: fingerprint,
+            sessionID: sessionID,
+            isForwarding: forwardingByte != 0
+        ))
+        return true
+    }
+
+    // MARK: - OpenSSH Host Certificate Unwrapping (PROTOCOL.certkeys)
+
+    private struct ExtractedHostKey {
+        let plainKeyBlob: Data
+        let requiredSignatureAlgorithm: String?
+    }
+
+    /// Strips an OpenSSH `*-cert-v01@openssh.com` host certificate wrapper to obtain the
+    /// embedded plain host public key blob, validating the certificate wire structure.
+    /// For plain host keys, returns the blob as-is.
+    private static func extractUnderlyingHostKey(from hostKeyBlob: Data) -> ExtractedHostKey? {
+        var keyReader = SSHWireReader(data: hostKeyBlob)
+        guard let keyType = try? keyReader.readString(maxLength: 128) else { return nil }
+
+        switch keyType {
+        case "ssh-ed25519",
+             "ecdsa-sha2-nistp256",
+             "ecdsa-sha2-nistp384",
+             "ecdsa-sha2-nistp521",
+             "ssh-rsa":
+            return ExtractedHostKey(plainKeyBlob: hostKeyBlob, requiredSignatureAlgorithm: nil)
+
+        case "ssh-ed25519-cert-v01@openssh.com":
+            guard (try? keyReader.readLengthPrefixedData(maxLength: 1024)) != nil, // nonce
+                  let rawPub = try? keyReader.readLengthPrefixedData(maxLength: 64),
+                  consumeHostCertTrailer(&keyReader) else {
+                return nil
+            }
+            var plain = SSHWireWriter()
+            plain.writeString("ssh-ed25519")
+            plain.writeLengthPrefixed(rawPub)
+            return ExtractedHostKey(plainKeyBlob: plain.data, requiredSignatureAlgorithm: "ssh-ed25519")
+
+        case "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+             "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+             "ecdsa-sha2-nistp521-cert-v01@openssh.com":
+            let baseType = String(keyType.dropLast("-cert-v01@openssh.com".count))
+            guard (try? keyReader.readLengthPrefixedData(maxLength: 1024)) != nil, // nonce
+                  let curveName = try? keyReader.readString(maxLength: 64),
+                  let ecPoint = try? keyReader.readLengthPrefixedData(maxLength: 256),
+                  consumeHostCertTrailer(&keyReader) else {
+                return nil
+            }
+            var plain = SSHWireWriter()
+            plain.writeString(baseType)
+            plain.writeString(curveName)
+            plain.writeLengthPrefixed(ecPoint)
+            return ExtractedHostKey(plainKeyBlob: plain.data, requiredSignatureAlgorithm: baseType)
+
+        case "ssh-rsa-cert-v01@openssh.com",
+             "rsa-sha2-256-cert-v01@openssh.com",
+             "rsa-sha2-512-cert-v01@openssh.com":
+            guard (try? keyReader.readLengthPrefixedData(maxLength: 1024)) != nil, // nonce
+                  let eMPInt = try? keyReader.readLengthPrefixedData(maxLength: 64),
+                  let nMPInt = try? keyReader.readLengthPrefixedData(maxLength: 2048),
+                  consumeHostCertTrailer(&keyReader) else {
+                return nil
+            }
+            var plain = SSHWireWriter()
+            plain.writeString("ssh-rsa")
+            plain.writeLengthPrefixed(eMPInt)
+            plain.writeLengthPrefixed(nMPInt)
+            let requiredAlg: String?
+            switch keyType {
+            case "rsa-sha2-256-cert-v01@openssh.com": requiredAlg = "rsa-sha2-256"
+            case "rsa-sha2-512-cert-v01@openssh.com": requiredAlg = "rsa-sha2-512"
+            default: requiredAlg = nil
+            }
+            return ExtractedHostKey(plainKeyBlob: plain.data, requiredSignatureAlgorithm: requiredAlg)
+
+        default:
+            return nil
         }
-        hostFingerprint = SSHPublicKey.sha256Fingerprint(for: hostKeyBlob)
+    }
+
+    private static func consumeHostCertTrailer(_ reader: inout SSHWireReader) -> Bool {
+        guard (try? reader.readUInt64()) != nil,                             // serial
+              let certType = try? reader.readUInt32(),                       // type
+              certType == sshCertTypeHost,
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // key id
+              (try? reader.readLengthPrefixedData(maxLength: 8192)) != nil,  // valid principals
+              (try? reader.readUInt64()) != nil,                             // valid after
+              (try? reader.readUInt64()) != nil,                             // valid before
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // critical options
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // extensions
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // reserved
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // signature key
+              (try? reader.readLengthPrefixedData(maxLength: 4096)) != nil,  // signature
+              reader.isAtEnd else {
+            return false
+        }
         return true
     }
 

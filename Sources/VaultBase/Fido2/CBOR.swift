@@ -59,9 +59,13 @@ public enum CBOR: Sendable, Equatable, Hashable {
             output.append(data)
 
         case .text(let string):
-            let utf8 = Data(string.utf8)
-            Self.encodeHead(majorType: 3, argument: UInt64(utf8.count), into: &output)
-            output.append(utf8)
+            var copy = string
+            copy.withUTF8 { utf8 in
+                Self.encodeHead(majorType: 3, argument: UInt64(utf8.count), into: &output)
+                if let base = utf8.baseAddress, !utf8.isEmpty {
+                    output.append(base, count: utf8.count)
+                }
+            }
 
         case .array(let elements):
             Self.encodeHead(majorType: 4, argument: UInt64(elements.count), into: &output)

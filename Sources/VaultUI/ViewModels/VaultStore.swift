@@ -118,7 +118,8 @@ public final class VaultStore {
     public private(set) var sshAgentStatus: SSHAgentStatus = SSHAgentStatus()
     public private(set) var biometricAvailable: Bool = false
     public private(set) var isSyncing: Bool = false
-    public private(set) var isMutating: Bool = false
+    private var activeMutationCount: Int = 0
+    public var isMutating: Bool { activeMutationCount > 0 }
 
     public private(set) var allItems: [VaultItemIndex] = []
     public private(set) var itemsByID: [String: VaultItemIndex] = [:]
@@ -145,6 +146,7 @@ public final class VaultStore {
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var eventsSuspendedForBackground = false
     @ObservationIgnored private var suppressedSessionChangedEvents = 0
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
     @ObservationIgnored private var isBulkMutating = false
     @ObservationIgnored private var deferredVaultChangedDuringBulk = false
     @ObservationIgnored private var cachedQueryRevision: UInt64 = .max
@@ -213,14 +215,28 @@ public final class VaultStore {
         return tokens.allSatisfy { tok in lowered.contains(where: { $0.contains(tok) }) }
     }
 
+    private static func compareNameAscending(_ a: VaultItemIndex, _ b: VaultItemIndex) -> Bool {
+        let ord = a.name.localizedCaseInsensitiveCompare(b.name)
+        if ord != .orderedSame { return ord == .orderedAscending }
+        return a.id < b.id
+    }
+
+    private static func sortByNameAscending(_ items: [VaultItemIndex]) -> [VaultItemIndex] {
+        items.sorted(by: compareNameAscending)
+    }
+
     /// Evaluates a pure `VaultQuery` against the current in-memory projections with O(1) per-revision caching.
     public func items(matching query: VaultQuery) -> [VaultItemIndex] {
         // Touch `vaultRevision` and `allItems.count` so Observation tracks vault mutations without re-sorting on selection changes.
         let rev = vaultRevision
         let count = allItems.count
-        let isSearchQuery = !query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let tokens = Self.searchTokens(from: query.searchQuery)
+        let normalizedSearch = tokens.joined(separator: " ")
+        var cacheKey = query
+        cacheKey.searchQuery = normalizedSearch
+        let isSearchQuery = !normalizedSearch.isEmpty
         if cachedQueryRevision == rev, cachedQueryItemCount == count {
-            if let cached = isSearchQuery ? cachedSearchQueryResults[query] : cachedBaseQueryResults[query] {
+            if let cached = isSearchQuery ? cachedSearchQueryResults[cacheKey] : cachedBaseQueryResults[cacheKey] {
                 return cached
             }
         }
@@ -231,7 +247,7 @@ public final class VaultStore {
             cachedQueryItemCount = count
         }
 
-        let tokens = Self.searchTokens(from: query.searchQuery)
+        // `allItems` is pre-sorted by `.nameAscending` with deterministic `id` tie-breaking on every projection refresh.
         let matched = allItems.filter { item in
             switch query.scope {
             case .active: guard item.isActive else { return false }
@@ -250,31 +266,52 @@ public final class VaultStore {
             return Self.matchesSearch(item, tokens: tokens)
         }
 
-        let sorted = matched.sorted { a, b in
-            if query.pinnedFirst && a.favorite != b.favorite {
-                return a.favorite
+        let sorted: [VaultItemIndex]
+        switch query.sortOrder {
+        case .nameAscending:
+            if query.pinnedFirst {
+                var favorites: [VaultItemIndex] = []
+                var nonFavorites: [VaultItemIndex] = []
+                nonFavorites.reserveCapacity(matched.count)
+                for item in matched {
+                    if item.favorite {
+                        favorites.append(item)
+                    } else {
+                        nonFavorites.append(item)
+                    }
+                }
+                favorites.append(contentsOf: nonFavorites)
+                sorted = favorites
+            } else {
+                sorted = matched
             }
-            switch query.sortOrder {
-            case .nameAscending:
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-            case .modifiedDescending:
+        case .modifiedDescending:
+            sorted = matched.sorted { a, b in
+                if query.pinnedFirst && a.favorite != b.favorite {
+                    return a.favorite
+                }
                 if a.revisionDate != b.revisionDate { return a.revisionDate > b.revisionDate }
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-            case .type:
+                return Self.compareNameAscending(a, b)
+            }
+        case .type:
+            sorted = matched.sorted { a, b in
+                if query.pinnedFirst && a.favorite != b.favorite {
+                    return a.favorite
+                }
                 if a.type.rawValue != b.type.rawValue { return a.type.rawValue < b.type.rawValue }
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                return Self.compareNameAscending(a, b)
             }
         }
         if isSearchQuery {
             if cachedSearchQueryResults.count >= 16 {
                 cachedSearchQueryResults.removeAll(keepingCapacity: true)
             }
-            cachedSearchQueryResults[query] = sorted
+            cachedSearchQueryResults[cacheKey] = sorted
         } else {
             if cachedBaseQueryResults.count >= 32 {
                 cachedBaseQueryResults.removeAll(keepingCapacity: true)
             }
-            cachedBaseQueryResults[query] = sorted
+            cachedBaseQueryResults[cacheKey] = sorted
         }
         return sorted
     }
@@ -326,6 +363,7 @@ public final class VaultStore {
 
     public func suspendForBackground() {
         eventsSuspendedForBackground = true
+        suppressedSessionChangedEvents = 0
         eventTask?.cancel()
         eventTask = nil
     }
@@ -376,22 +414,32 @@ public final class VaultStore {
     }
 
     public func refreshAll() async {
+        refreshGeneration &+= 1
+        let startGeneration = refreshGeneration
         let wasUnlocked = isUnlocked
-        policy = await engine.policy()
+        let latestPolicy = await engine.policy()
+        let latestBiometric = await engine.isBiometricUnlockAvailable()
+        let latestRecentServers = await engine.recentServers()
+        let latestSyncStatus = await engine.syncStatus()
+        let latestSSHAgentStatus = await engine.sshAgentStatus()
         let acct = await engine.accountInfo()
         let unlocked = await engine.isUnlocked
-        biometricAvailable = await engine.isBiometricUnlockAvailable()
-        recentServers = await engine.recentServers()
-        syncStatus = await engine.syncStatus()
-        isSyncing = syncStatus.isSyncing
-        sshAgentStatus = await engine.sshAgentStatus()
+        guard refreshGeneration == startGeneration else { return }
 
+        policy = latestPolicy
+        biometricAvailable = latestBiometric
+        recentServers = latestRecentServers
+        syncStatus = latestSyncStatus
+        isSyncing = latestSyncStatus.isSyncing
+        sshAgentStatus = latestSSHAgentStatus
         phase = acct.map { unlocked ? .unlocked($0) : .locked($0) } ?? .signedOut
 
         if unlocked {
             await refreshProjections()
+            guard refreshGeneration == startGeneration else { return }
         } else {
             rebuildDerivedCaches(for: [])
+            vaultRevision = 0
             allItems = []
             itemsByID = [:]
             folders = []
@@ -400,6 +448,9 @@ public final class VaultStore {
             selectedCipherIDs.removeAll()
             pendingReprompt = nil
             activeDialog = nil
+            folderNameDraft = ""
+            errorMessage = nil
+            toastCoordinator.dismiss()
         }
 
         if wasUnlocked != unlocked {
@@ -408,12 +459,17 @@ public final class VaultStore {
     }
 
     public func refreshProjections() async {
+        guard isUnlocked else { return }
+        let startGeneration = refreshGeneration
         let snap = await engine.snapshot()
+        guard isUnlocked, refreshGeneration == startGeneration else { return }
+        guard snap.revision >= vaultRevision else { return }
         guard snap.revision != vaultRevision || allItems.count != snap.items.count || sends.count != snap.sends.count else { return }
-        rebuildDerivedCaches(for: snap.items)
+        let sortedItems = Self.sortByNameAscending(snap.items)
+        rebuildDerivedCaches(for: sortedItems)
         vaultRevision = snap.revision
-        allItems = snap.items
-        itemsByID = Dictionary(uniqueKeysWithValues: snap.items.map { ($0.id, $0) })
+        allItems = sortedItems
+        itemsByID = Dictionary(uniqueKeysWithValues: sortedItems.map { ($0.id, $0) })
         folders = snap.folders
         folderNamesByID = Dictionary(uniqueKeysWithValues: snap.folders.map { ($0.id, $0.name) })
         sends = snap.sends
@@ -452,18 +508,34 @@ public final class VaultStore {
     // MARK: - Auth Actions
 
     public func unlockWithPassword(_ password: String) async throws {
-        _ = try await engine.unlockWithPassword(password)
-        if eventTask != nil { suppressedSessionChangedEvents += 1 }
+        let didSuppress = eventTask != nil
+        if didSuppress { suppressedSessionChangedEvents += 1 }
+        do {
+            _ = try await engine.unlockWithPassword(password)
+        } catch {
+            if didSuppress && suppressedSessionChangedEvents > 0 {
+                suppressedSessionChangedEvents -= 1
+            }
+            throw error
+        }
         await refreshAll()
     }
 
     public func unlockWithBiometrics(reason: String? = nil, context: BiometricContextBox? = nil) async throws {
-        _ = try await engine.unlockWithBiometrics(
-            reason: reason ?? String(localized: "Unlock OpenVault", bundle: .module),
-            fallbackTitle: String(localized: "Use Master Password", bundle: .module),
-            context: context
-        )
-        if eventTask != nil { suppressedSessionChangedEvents += 1 }
+        let didSuppress = eventTask != nil
+        if didSuppress { suppressedSessionChangedEvents += 1 }
+        do {
+            _ = try await engine.unlockWithBiometrics(
+                reason: reason ?? String(localized: "Unlock OpenVault", bundle: .module),
+                fallbackTitle: String(localized: "Use Master Password", bundle: .module),
+                context: context
+            )
+        } catch {
+            if didSuppress && suppressedSessionChangedEvents > 0 {
+                suppressedSessionChangedEvents -= 1
+            }
+            throw error
+        }
         await refreshAll()
     }
 
@@ -476,12 +548,14 @@ public final class VaultStore {
     }
 
     public func lock() async {
+        refreshGeneration &+= 1
         if eventTask != nil { suppressedSessionChangedEvents += 1 }
         await engine.lock()
         await refreshAll()
     }
 
     public func signOut() async {
+        refreshGeneration &+= 1
         // signOut() emits .sessionChanged twice (once inside lock() and once at end of signOut()).
         if eventTask != nil { suppressedSessionChangedEvents += 2 }
         await engine.signOut()
@@ -511,6 +585,7 @@ public final class VaultStore {
     public func runWithRepromptIfNeeded(
         reprompt: Int,
         reason: String,
+        deferPresentation: Bool = false,
         operation: @escaping @MainActor (String?) async throws -> Void
     ) {
         if reprompt == 0 {
@@ -519,8 +594,18 @@ public final class VaultStore {
                 catch { self.errorMessage = VaultCoreError.map(error).localizedDescription }
             }
         } else {
-            pendingReprompt = PendingReprompt(reason: reason) { password in
+            let pending = PendingReprompt(reason: reason) { password in
                 try await operation(password)
+            }
+            if deferPresentation {
+                let startGeneration = refreshGeneration
+                Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard let self, self.isUnlocked, self.refreshGeneration == startGeneration else { return }
+                    self.pendingReprompt = pending
+                }
+            } else {
+                pendingReprompt = pending
             }
         }
     }
@@ -528,8 +613,13 @@ public final class VaultStore {
     public func confirmReprompt(password: String) async throws {
         guard let pending = pendingReprompt else { return }
         guard !password.isEmpty else { throw VaultCoreError.invalidCredentials }
+        let pendingID = pending.id
+        guard !Task.isCancelled else { return }
         try await pending.action(password)
-        pendingReprompt = nil
+        guard !Task.isCancelled else { return }
+        if pendingReprompt?.id == pendingID {
+            pendingReprompt = nil
+        }
     }
 
     // MARK: - Unified Copy + Toast
@@ -561,7 +651,7 @@ public final class VaultStore {
     public func copyPassword(for item: VaultItemIndex, showToast: Bool = true) {
         runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to copy password", bundle: .module)) { pw in
             let detail = try await self.engine.cipherDetail(id: item.id, repromptPassword: pw)
-            guard let pass = detail.login?.password, !pass.isEmpty else { return }
+            guard self.isUnlocked, let pass = detail.login?.password, !pass.isEmpty else { return }
             self.copyPlaintext(pass, label: String(localized: "Password", bundle: .module), cipherID: item.id, isSensitive: true, showToast: showToast)
         }
     }
@@ -569,7 +659,8 @@ public final class VaultStore {
     public func copyTOTP(for item: VaultItemIndex, showToast: Bool = true) {
         runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to copy verification code", bundle: .module)) { pw in
             guard let snap = try await self.engine.totpCode(cipherID: item.id, repromptPassword: pw),
-                  let code = snap.code else { return }
+                  let code = snap.code,
+                  self.isUnlocked else { return }
             self.copyPlaintext(code, label: String(localized: "Verification Code", bundle: .module), cipherID: item.id, isSensitive: true, showToast: showToast)
         }
     }
@@ -668,8 +759,13 @@ public final class VaultStore {
     }
 
     public func confirmPermanentDelete(_ item: VaultItemIndex) {
+        let hadActiveDialog = activeDialog != nil
         activeDialog = nil
-        runWithRepromptIfNeeded(reprompt: item.reprompt, reason: String(localized: "Confirm master password to permanently delete item", bundle: .module)) { pw in
+        runWithRepromptIfNeeded(
+            reprompt: item.reprompt,
+            reason: String(localized: "Confirm master password to permanently delete item", bundle: .module),
+            deferPresentation: hadActiveDialog
+        ) { pw in
             try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
             await self.ensureSyncedIfNotStreaming()
             self.toastCoordinator.show(message: String(localized: "Deleted permanently", bundle: .module))
@@ -677,22 +773,32 @@ public final class VaultStore {
     }
 
     public func confirmBulkPermanentDelete(_ items: [VaultItemIndex]) {
+        let hadActiveDialog = activeDialog != nil
         activeDialog = nil
+        performBulkPermanentDelete(items, deferReprompt: hadActiveDialog)
+    }
+
+    public func confirmEmptyTrash() {
+        let hadActiveDialog = activeDialog != nil
+        activeDialog = nil
+        let trashed = allItems.filter(\.isTrashed)
+        guard !trashed.isEmpty else { return }
+        performBulkPermanentDelete(trashed, deferReprompt: hadActiveDialog)
+    }
+
+    private func performBulkPermanentDelete(_ items: [VaultItemIndex], deferReprompt: Bool) {
         let needsReprompt = items.contains { $0.reprompt != 0 } ? 1 : 0
-        runWithRepromptIfNeeded(reprompt: needsReprompt, reason: String(localized: "Confirm master password to permanently delete selected items", bundle: .module)) { pw in
+        runWithRepromptIfNeeded(
+            reprompt: needsReprompt,
+            reason: String(localized: "Confirm master password to permanently delete selected items", bundle: .module),
+            deferPresentation: deferReprompt
+        ) { pw in
             try await self.withCoalescedBulkRefresh {
                 try await self.engine.bulkDeleteCiphersPermanently(ids: items.map(\.id), repromptPassword: pw)
                 self.selectedCipherIDs.removeAll()
             }
             self.toastCoordinator.show(message: String(localized: "Deleted \(items.count) items", bundle: .module))
         }
-    }
-
-    public func confirmEmptyTrash() {
-        activeDialog = nil
-        let trashed = allItems.filter(\.isTrashed)
-        guard !trashed.isEmpty else { return }
-        confirmBulkPermanentDelete(trashed)
     }
 
     public func refreshSyncStatus() async {
@@ -788,34 +894,34 @@ public final class VaultStore {
 
     @discardableResult
     public func createTextSend(_ draft: SendDraft) async throws -> SendSummary {
-        isMutating = true
-        defer { isMutating = false }
-        let created = try await engine.createTextSend(draft)
-        await ensureSyncedIfNotStreaming()
-        VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
-        toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
-        return created
+        try await withMutation {
+            let created = try await engine.createTextSend(draft)
+            await ensureSyncedIfNotStreaming()
+            VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
+            toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
+            return created
+        }
     }
 
     @discardableResult
     public func createFileSend(_ draft: SendDraft, fileURL: URL) async throws -> SendSummary {
-        isMutating = true
-        defer { isMutating = false }
-        let created = try await engine.createFileSend(draft, fileURL: fileURL)
-        await ensureSyncedIfNotStreaming()
-        VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
-        toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
-        return created
+        try await withMutation {
+            let created = try await engine.createFileSend(draft, fileURL: fileURL)
+            await ensureSyncedIfNotStreaming()
+            VaultClipboard.shared.copySecret(created.shareURL, lifetime: clipboardLifetime)
+            toastCoordinator.show(message: String(localized: "Created and link copied", bundle: .module))
+            return created
+        }
     }
 
     @discardableResult
     public func updateSend(id: String, draft: SendDraft) async throws -> SendSummary {
-        isMutating = true
-        defer { isMutating = false }
-        let updated = try await engine.updateSend(id: id, draft: draft)
-        await ensureSyncedIfNotStreaming()
-        toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
-        return updated
+        try await withMutation {
+            let updated = try await engine.updateSend(id: id, draft: draft)
+            await ensureSyncedIfNotStreaming()
+            toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
+            return updated
+        }
     }
 
     public func toggleSendDisabled(_ send: SendSummary) async {
@@ -861,12 +967,12 @@ public final class VaultStore {
         source: VaultImportSource,
         targetFolder: ImportTargetFolder
     ) async throws -> ImportOutcome {
-        isMutating = true
-        defer { isMutating = false }
-        let outcome = try await engine.importVault(from: data, source: source, targetFolder: targetFolder)
-        await ensureSyncedIfNotStreaming(full: true)
-        toastCoordinator.show(message: String(localized: "Imported \(outcome.importedCount) items", bundle: .module))
-        return outcome
+        try await withMutation {
+            let outcome = try await engine.importVault(from: data, source: source, targetFolder: targetFolder)
+            await ensureSyncedIfNotStreaming(full: true)
+            toastCoordinator.show(message: String(localized: "Imported \(outcome.importedCount) items", bundle: .module))
+            return outcome
+        }
     }
 
     public func exportVault(
@@ -874,9 +980,9 @@ public final class VaultStore {
         masterPassword: String,
         filePassword: String?
     ) async throws -> ExportArtifact {
-        isMutating = true
-        defer { isMutating = false }
-        return try await engine.exportVault(format: format, masterPassword: masterPassword, filePassword: filePassword)
+        try await withMutation {
+            try await engine.exportVault(format: format, masterPassword: masterPassword, filePassword: filePassword)
+        }
     }
 
     // MARK: - Settings & Policy Updates
@@ -899,8 +1005,12 @@ public final class VaultStore {
     public func setSSHAgentEnabled(_ enabled: Bool) async {
         do {
             sshAgentStatus = try await engine.setSSHAgentEnabled(enabled)
+            if eventTask == nil {
+                policy = await engine.policy()
+            }
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
+            policy = await engine.policy()
             sshAgentStatus = await engine.sshAgentStatus()
         }
     }
@@ -908,8 +1018,12 @@ public final class VaultStore {
     public func setSSHAgentBitwardenCompatEnabled(_ enabled: Bool) async {
         do {
             sshAgentStatus = try await engine.setSSHAgentBitwardenCompatEnabled(enabled)
+            if eventTask == nil {
+                policy = await engine.policy()
+            }
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
+            policy = await engine.policy()
             sshAgentStatus = await engine.sshAgentStatus()
         }
     }
@@ -922,18 +1036,24 @@ public final class VaultStore {
         }
     }
 
+    private func withMutation<T>(_ work: () async throws -> T) async rethrows -> T {
+        activeMutationCount += 1
+        defer { activeMutationCount -= 1 }
+        return try await work()
+    }
+
     private func performMutation(
         toast: String? = nil,
         _ work: @escaping @MainActor () async throws -> Void
     ) async {
-        isMutating = true
-        defer { isMutating = false }
-        do {
-            try await work()
-            await ensureSyncedIfNotStreaming()
-            if let toast { toastCoordinator.show(message: toast) }
-        } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
+        await withMutation {
+            do {
+                try await work()
+                await ensureSyncedIfNotStreaming()
+                if let toast { toastCoordinator.show(message: toast) }
+            } catch {
+                errorMessage = VaultCoreError.map(error).localizedDescription
+            }
         }
     }
 }

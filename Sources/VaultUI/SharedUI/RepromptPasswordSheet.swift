@@ -16,6 +16,7 @@ public struct RepromptPasswordSheet: View {
     @State private var isVerifying = false
     @State private var errorMessage: String?
     @State private var failCount = 0
+    @State private var verifyTask: Task<Void, Never>?
     @FocusState private var isPasswordFocused: Bool
 
     public init(
@@ -38,10 +39,21 @@ public struct RepromptPasswordSheet: View {
             iosBody
             #endif
         }
+        .interactiveDismissDisabled(isVerifying)
         .sensoryFeedback(.error, trigger: failCount)
         .onAppear { isPasswordFocused = true }
-        .onDisappear { password = "" }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { password = "" } }
+        .onDisappear {
+            verifyTask?.cancel()
+            verifyTask = nil
+            password = ""
+            showPassword = false
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                password = ""
+                showPassword = false
+            }
+        }
     }
 
     #if os(macOS)
@@ -102,13 +114,13 @@ public struct RepromptPasswordSheet: View {
             HStack {
                 Spacer()
                 Button(role: .cancel) {
-                    password = ""
-                    onCancel()
+                    cancelAndDismiss()
                 } label: {
                     Text("Cancel", bundle: .module)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
+                .disabled(isVerifying)
                 .keyboardShortcut(.cancelAction)
 
                 Button { submit() } label: {
@@ -130,8 +142,7 @@ public struct RepromptPasswordSheet: View {
         .frame(width: 420, height: 210)
         .background(VaultTokens.Colors.groupedBackground)
     }
-    #endif
-
+    #else
     private var iosBody: some View {
         NavigationStack {
             Form {
@@ -183,7 +194,8 @@ public struct RepromptPasswordSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .cancel) { password = ""; onCancel() }
+                    Button(role: .cancel) { cancelAndDismiss() }
+                        .disabled(isVerifying)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(role: .confirm) { submit() } label: {
@@ -200,6 +212,15 @@ public struct RepromptPasswordSheet: View {
             }
         }
     }
+    #endif
+
+    private func cancelAndDismiss() {
+        verifyTask?.cancel()
+        verifyTask = nil
+        password = ""
+        showPassword = false
+        onCancel()
+    }
 
     private func submit() {
         let candidate = password
@@ -207,11 +228,16 @@ public struct RepromptPasswordSheet: View {
         password = ""
         isVerifying = true
         errorMessage = nil
-        Task {
-            defer { isVerifying = false }
+        verifyTask?.cancel()
+        verifyTask = Task {
+            defer {
+                isVerifying = false
+                verifyTask = nil
+            }
             do {
                 try await onVerify(candidate)
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = VaultCoreError.map(error).localizedDescription
                 failCount &+= 1
                 isPasswordFocused = true

@@ -100,61 +100,66 @@ public struct VaultItemRow: View, Equatable {
         return Self.defaultSubtitleText(for: summary, showLoginUsername: showUsername)
     }
 
-    public static func defaultSubtitleText(for summary: VaultItemIndex, showLoginUsername: Bool) -> Text? {
-        let typeKey: LocalizedStringKey = switch summary.type {
-        case .login: "Login"
-        case .secureNote: "Secure Note"
-        case .card: "Card"
-        case .identity: "Identity"
-        case .sshKey: "SSH Key"
-        }
+    private enum ResolvedSubtitle {
+        case plain(String)
+        case typeOnly(CipherType)
+        case typeWithDetail(CipherType, String)
+    }
+
+    private static func resolveSubtitle(for summary: VaultItemIndex, showLoginUsername: Bool) -> ResolvedSubtitle? {
         switch summary.type {
         case .login:
-            if showLoginUsername, let sub = summary.subtitle, !sub.isEmpty { return Text(sub) }
+            if showLoginUsername, let sub = summary.subtitle, !sub.isEmpty { return .plain(sub) }
             return nil
         case .card:
-            if let sub = summary.subtitle, !sub.isEmpty { return Text(sub) }
-            return Text(typeKey, bundle: .module)
+            if let sub = summary.subtitle, !sub.isEmpty { return .plain(sub) }
+            return .typeOnly(.card)
         case .identity:
-            if let sub = summary.subtitle, !sub.isEmpty {
-                return Text("\(Text(typeKey, bundle: .module)) · \(Text(sub))")
-            }
-            return Text(typeKey, bundle: .module)
+            if let sub = summary.subtitle, !sub.isEmpty { return .typeWithDetail(.identity, sub) }
+            return .typeOnly(.identity)
         case .sshKey:
             if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
-                return Text("\(Text(typeKey, bundle: .module)) · \(Text(sub))")
+                return .typeWithDetail(.sshKey, sub)
             }
-            return Text(typeKey, bundle: .module)
+            return .typeOnly(.sshKey)
         case .secureNote:
-            return Text(typeKey, bundle: .module)
+            return .typeOnly(.secureNote)
         }
     }
 
-    public static func defaultSubtitle(for summary: VaultItemIndex, showLoginUsername: Bool) -> String? {
-        let typeName: String = switch summary.type {
+    private static func localizedTypeName(for type: CipherType) -> String {
+        switch type {
         case .login: String(localized: "Login", bundle: .module)
         case .secureNote: String(localized: "Secure Note", bundle: .module)
         case .card: String(localized: "Card", bundle: .module)
         case .identity: String(localized: "Identity", bundle: .module)
         case .sshKey: String(localized: "SSH Key", bundle: .module)
         }
-        switch summary.type {
-        case .login:
-            if showLoginUsername, let sub = summary.subtitle, !sub.isEmpty { return sub }
+    }
+
+    public static func defaultSubtitleText(for summary: VaultItemIndex, showLoginUsername: Bool) -> Text? {
+        switch resolveSubtitle(for: summary, showLoginUsername: showLoginUsername) {
+        case nil:
             return nil
-        case .card:
-            if let sub = summary.subtitle, !sub.isEmpty { return sub }
-            return typeName
-        case .identity:
-            if let sub = summary.subtitle, !sub.isEmpty { return "\(typeName) · \(sub)" }
-            return typeName
-        case .sshKey:
-            if let sub = summary.subtitle, !sub.isEmpty, !sub.hasPrefix("SHA256:") {
-                return "\(typeName) · \(sub)"
-            }
-            return typeName
-        case .secureNote:
-            return typeName
+        case .plain(let sub):
+            return Text(verbatim: sub)
+        case .typeOnly(let type):
+            return Text(type.localizationKey, bundle: .module)
+        case .typeWithDetail(let type, let sub):
+            return Text("\(Text(type.localizationKey, bundle: .module)) · \(Text(verbatim: sub))")
+        }
+    }
+
+    public static func defaultSubtitle(for summary: VaultItemIndex, showLoginUsername: Bool) -> String? {
+        switch resolveSubtitle(for: summary, showLoginUsername: showLoginUsername) {
+        case nil:
+            return nil
+        case .plain(let sub):
+            return sub
+        case .typeOnly(let type):
+            return localizedTypeName(for: type)
+        case .typeWithDetail(let type, let sub):
+            return "\(localizedTypeName(for: type)) · \(sub)"
         }
     }
 }

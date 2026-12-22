@@ -194,14 +194,28 @@ public actor VaultEngine {
 
     @discardableResult
     public func updatePolicy(_ update: @Sendable (inout CorePolicySnapshot) -> Void) async throws -> CorePolicySnapshot {
-        var current = await policy()
-        update(&current)
-        try await database.savePolicy(current)
-        emit(.policyChanged(current))
-        if isUnlocked && configuration.mode == .app {
-            restartBackgroundSyncLoopIfEnabled(policy: current)
+        try await withSerialBarrier {
+            let (_, _, expectedEpoch) = try requireUnlocked()
+            var current = try await database.loadPolicy()
+            try requireEpoch(expectedEpoch)
+            update(&current)
+            try await database.savePolicy(current)
+            try requireEpoch(expectedEpoch)
+            emit(.policyChanged(current))
+            if configuration.mode == .app {
+                restartBackgroundSyncLoopIfEnabled(policy: current)
+            }
+            return current
         }
-        return current
+    }
+
+    func resetSSHAgentPolicyForTeardown() async {
+        var current = (try? await database.loadPolicy()) ?? CorePolicySnapshot()
+        guard current.sshAgentEnabled || current.sshAgentBitwardenCompatEnabled else { return }
+        current.sshAgentEnabled = false
+        current.sshAgentBitwardenCompatEnabled = false
+        try? await database.savePolicy(current)
+        emit(.policyChanged(current))
     }
 
     public func syncStatus() async -> SyncStatus {
@@ -220,31 +234,47 @@ public actor VaultEngine {
 
     @discardableResult
     public func setSSHAgentEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
-        let updated = try await updatePolicy { $0.sshAgentEnabled = enabled }
-        return try await sshAgentManager.applyEnabled(
-            enabled,
-            bitwardenCompatEnabled: updated.sshAgentBitwardenCompatEnabled,
-            approvalPolicy: updated.sshApprovalPolicy
-        )
+        try await withSerialBarrier {
+            let (_, _, expectedEpoch) = try requireUnlocked()
+            var next = try await database.loadPolicy()
+            try requireEpoch(expectedEpoch)
+            next.sshAgentEnabled = enabled
+            let status = try await sshAgentManager.applyEnabled(
+                enabled,
+                bitwardenCompatEnabled: next.sshAgentBitwardenCompatEnabled,
+                approvalPolicy: next.sshApprovalPolicy
+            )
+            try requireEpoch(expectedEpoch)
+            try await database.savePolicy(next)
+            try requireEpoch(expectedEpoch)
+            emit(.policyChanged(next))
+            return status
+        }
     }
 
     @discardableResult
     public func setSSHAgentBitwardenCompatEnabled(_ enabled: Bool) async throws -> SSHAgentStatus {
-        let updated = try await updatePolicy { $0.sshAgentBitwardenCompatEnabled = enabled }
-        return try await sshAgentManager.applyEnabled(
-            updated.sshAgentEnabled,
-            bitwardenCompatEnabled: enabled,
-            approvalPolicy: updated.sshApprovalPolicy
-        )
+        try await withSerialBarrier {
+            let (_, _, expectedEpoch) = try requireUnlocked()
+            var next = try await database.loadPolicy()
+            try requireEpoch(expectedEpoch)
+            next.sshAgentBitwardenCompatEnabled = enabled
+            let status = try await sshAgentManager.applyEnabled(
+                next.sshAgentEnabled,
+                bitwardenCompatEnabled: enabled,
+                approvalPolicy: next.sshApprovalPolicy
+            )
+            try requireEpoch(expectedEpoch)
+            try await database.savePolicy(next)
+            try requireEpoch(expectedEpoch)
+            emit(.policyChanged(next))
+            return status
+        }
     }
 
     public func updateSSHApprovalPolicy(_ preference: SSHApprovalPolicyPreference) async throws {
         _ = try await updatePolicy { $0.sshApprovalPolicy = preference }
         await sshAgentManager.updateApprovalPolicy(preference)
-    }
-
-    public func clearSSHApprovals() async {
-        await sshAgentManager.clearApprovals()
     }
 
     public func restoreSSHAgentIfPersisted() async {
@@ -270,30 +300,29 @@ public actor VaultEngine {
     public func resumeBackgroundWork() async {
         guard isUnlocked, configuration.mode == .app else { return }
         await reloadFromDatabaseIfStale()
+        guard isUnlocked else { return }
         restartBackgroundSyncLoopIfEnabled(policy: await policy())
     }
 
     /// Detects cross-process SQLite writes (e.g., passwords or passkeys saved in AutoFill)
     /// and rebuilds in-memory projections only when the shared database revision has advanced.
+    /// Serialized under `withSerialBarrier` so stale DB snapshots cannot overwrite newer mutations.
     @discardableResult
     public func reloadFromDatabaseIfStale() async -> Bool {
-        guard configuration.mode == .app,
-              let (_, userKey, expectedEpoch) = try? requireUnlocked() else {
-            return false
-        }
-        guard let currentRev = try? await database.localMutationRevision(),
-              currentRev != lastLoadedDBRevision else {
-            return false
-        }
-        do {
+        guard configuration.mode == .app else { return false }
+        return (try? await withSerialBarrier {
+            let (_, userKey, expectedEpoch) = try requireUnlocked()
+            let currentRev = try await database.localMutationRevision()
+            try requireEpoch(expectedEpoch)
+            guard currentRev != lastLoadedDBRevision else { return false }
             try await rebuildInMemoryProjections(userKey: userKey, expectedEpoch: expectedEpoch)
+            try requireEpoch(expectedEpoch)
             emit(.vaultChanged)
-            await publishCredentialIdentities()
+            await publishCredentialIdentities(expectedEpoch: expectedEpoch)
+            guard epoch == expectedEpoch, unlockedUserKey != nil else { return false }
             await sshAgentManager.refreshPublicIdentities()
             return true
-        } catch {
-            return false
-        }
+        }) ?? false
     }
 
     // MARK: - Internal Helpers
@@ -404,29 +433,55 @@ public actor VaultEngine {
         }
     }
 
-    func publishCredentialIdentities() async {
+    /// Incrementally updates folder item counts in O(F) when a single item changes folder or active state,
+    /// avoiding an O(N) scan of all cached vault items.
+    func adjustFolderCounts(oldItem: VaultItemIndex?, newItem: VaultItemIndex?) {
+        let oldFolder = (oldItem?.isActive == true) ? oldItem?.folderID : nil
+        let newFolder = (newItem?.isActive == true) ? newItem?.folderID : nil
+        guard oldFolder != newFolder else { return }
+        cachedFolders = cachedFolders.map { folder in
+            var count = folder.itemCount
+            if folder.id == oldFolder { count = max(0, count - 1) }
+            if folder.id == newFolder { count += 1 }
+            guard count != folder.itemCount else { return folder }
+            return FolderSummary(id: folder.id, name: folder.name, itemCount: count, revisionDate: folder.revisionDate)
+        }
+    }
+
+    func publishCredentialIdentities(expectedEpoch: UInt64? = nil) async {
         guard configuration.mode == .app else { return }
-        let local = (try? await database.loadLocalState()) ?? AccountLocalState()
-        recentUseCache = local.recentUse
-        didLoadRecentUse = true
+        let targetEpoch = expectedEpoch ?? epoch
+        guard epoch == targetEpoch, unlockedUserKey != nil else { return }
+        if !didLoadRecentUse {
+            let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+            guard epoch == targetEpoch, unlockedUserKey != nil else { return }
+            recentUseCache = local.recentUse
+            didLoadRecentUse = true
+        }
         let identities = SystemCredentialIdentityPublisher.buildIdentities(
             items: Array(cachedItemsByID.values),
             recentUse: recentUseCache
         )
+        guard epoch == targetEpoch, unlockedUserKey != nil else { return }
         await identityPublisher.replaceAll(identities)
     }
 
     func publishCredentialIdentityDelta(
         oldItem: VaultItemIndex?,
-        newItem: VaultItemIndex?
+        newItem: VaultItemIndex?,
+        expectedEpoch: UInt64? = nil
     ) async {
         guard configuration.mode == .app else { return }
+        let targetEpoch = expectedEpoch ?? epoch
+        guard epoch == targetEpoch, unlockedUserKey != nil else { return }
         let oldPublishable = oldItem.map { $0.isActive && $0.type == .login && $0.reprompt == 0 } ?? false
         let newPublishable = newItem.map { $0.isActive && $0.type == .login && $0.reprompt == 0 } ?? false
         guard oldPublishable || newPublishable else { return }
 
         if !didLoadRecentUse {
-            recentUseCache = (try? await database.loadLocalState())?.recentUse ?? [:]
+            let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+            guard epoch == targetEpoch, unlockedUserKey != nil else { return }
+            recentUseCache = local.recentUse
             didLoadRecentUse = true
         }
 
@@ -443,9 +498,37 @@ public actor VaultEngine {
 
         let removed = oldIdentities.filter { !newSet.contains($0) }
         let added = newIdentities.filter { !oldSet.contains($0) }
+        guard epoch == targetEpoch, unlockedUserKey != nil else { return }
         let applied = await identityPublisher.applyDelta(removing: removed, saving: added)
         if !applied {
-            await publishCredentialIdentities()
+            await publishCredentialIdentities(expectedEpoch: targetEpoch)
+        }
+    }
+
+    func publishCredentialIdentityBatchDelta(
+        oldItems: [VaultItemIndex],
+        newItems: [VaultItemIndex],
+        expectedEpoch: UInt64
+    ) async {
+        guard configuration.mode == .app else { return }
+        guard epoch == expectedEpoch, unlockedUserKey != nil else { return }
+        if !didLoadRecentUse {
+            let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+            guard epoch == expectedEpoch, unlockedUserKey != nil else { return }
+            recentUseCache = local.recentUse
+            didLoadRecentUse = true
+        }
+        let oldIdentities = SystemCredentialIdentityPublisher.buildIdentities(items: oldItems, recentUse: recentUseCache)
+        let newIdentities = SystemCredentialIdentityPublisher.buildIdentities(items: newItems, recentUse: recentUseCache)
+        let oldSet = Set(oldIdentities)
+        let newSet = Set(newIdentities)
+        guard oldSet != newSet else { return }
+        let removed = oldIdentities.filter { !newSet.contains($0) }
+        let added = newIdentities.filter { !oldSet.contains($0) }
+        guard epoch == expectedEpoch, unlockedUserKey != nil else { return }
+        let applied = await identityPublisher.applyDelta(removing: removed, saving: added)
+        if !applied {
+            await publishCredentialIdentities(expectedEpoch: expectedEpoch)
         }
     }
 

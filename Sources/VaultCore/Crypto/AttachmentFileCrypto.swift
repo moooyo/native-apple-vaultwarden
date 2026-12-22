@@ -90,12 +90,16 @@ public enum AttachmentFileCrypto {
         defer { CCCryptorRelease(cryptor) }
 
         // Pass 1: verify HMAC over ciphertext before writing any plaintext.
+        let (sumCap, capOverflow) = maximumBytes.addingReportingOverflow(kCCBlockSizeAES128)
+        let maxCiphertextBytes = capOverflow ? Int.max : sumCap
+
         var authenticator = initialAuth
         authenticator.update(data: iv)
         var ciphertextBytes = 0
         while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
-            ciphertextBytes += chunk.count
-            guard ciphertextBytes <= maximumBytes + kCCBlockSizeAES128 else { throw CocoaError(.fileReadTooLarge) }
+            let (nextBytes, overflow) = ciphertextBytes.addingReportingOverflow(chunk.count)
+            guard !overflow, nextBytes <= maxCiphertextBytes else { throw CocoaError(.fileReadTooLarge) }
+            ciphertextBytes = nextBytes
             authenticator.update(data: chunk)
         }
         guard ciphertextBytes > 0, ciphertextBytes.isMultiple(of: kCCBlockSizeAES128) else {
@@ -107,7 +111,8 @@ public enum AttachmentFileCrypto {
         }
         guard macValid else { throw CryptoError.macMismatch }
 
-        // Pass 2: decrypt verified ciphertext to output.
+        // Pass 2: decrypt verified ciphertext to output while re-verifying HMAC and exact byte count
+        // so concurrent file modification between Pass 1 and Pass 2 (TOCTOU) cannot commit unverified plaintext.
         try input.seek(toOffset: inputStart + UInt64(fileHeaderSize))
         let outStart = try output.offset()
         var didComplete = false
@@ -121,19 +126,38 @@ public enum AttachmentFileCrypto {
         var outBuf = Data(count: chunkSize + kCCBlockSizeAES128)
         defer { outBuf.withUnsafeMutableBytes(SecureBytes.erase) }
 
+        var pass2Auth = initialAuth
+        pass2Auth.update(data: iv)
+        var pass2CiphertextBytes = 0
         var totalWritten = 0
         while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
+            let (nextCipher, overflow) = pass2CiphertextBytes.addingReportingOverflow(chunk.count)
+            guard !overflow, nextCipher <= ciphertextBytes else { throw CryptoError.macMismatch }
+            pass2CiphertextBytes = nextCipher
+            pass2Auth.update(data: chunk)
+
             let written = try updateCryptor(cryptor, input: chunk, into: &outBuf)
             if written > 0 {
-                totalWritten += written
-                guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+                let (nextWritten, writeOverflow) = totalWritten.addingReportingOverflow(written)
+                guard !writeOverflow, nextWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+                totalWritten = nextWritten
                 try output.write(contentsOf: outBuf.prefix(written))
             }
         }
+        guard pass2CiphertextBytes == ciphertextBytes else {
+            throw CryptoError.macMismatch
+        }
+        let pass2MAC = pass2Auth.finalize()
+        let pass2Valid = pass2MAC.withUnsafeBytes { c in
+            expectedMAC.withUnsafeBytes { e in SecureBytes.constantTimeEqual(e, c) }
+        }
+        guard pass2Valid else { throw CryptoError.macMismatch }
+
         let finalWritten = try finalizeCryptor(cryptor, into: &outBuf)
         if finalWritten > 0 {
-            totalWritten += finalWritten
-            guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+            let (nextWritten, writeOverflow) = totalWritten.addingReportingOverflow(finalWritten)
+            guard !writeOverflow, nextWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+            totalWritten = nextWritten
             try output.write(contentsOf: outBuf.prefix(finalWritten))
         }
         didComplete = true

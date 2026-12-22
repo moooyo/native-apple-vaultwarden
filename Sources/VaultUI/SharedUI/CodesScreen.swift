@@ -44,6 +44,12 @@ public struct CodesScreen: View {
         let cipherID: String
     }
 
+    private enum CopyCodeMode {
+        case primary
+        case current
+        case next
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -60,6 +66,8 @@ public struct CodesScreen: View {
     @State private var searchQuery = ""
     @State private var sortOrder: CodesSortOrder = .name
     @State private var entries: [TOTPEntry] = []
+    @State private var loadedVaultRevision: UInt64?
+    @State private var expiringCipherIDs: Set<String> = []
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var copiedCipherID: String?
@@ -105,6 +113,18 @@ public struct CodesScreen: View {
         return next.timeIntervalSinceReferenceDate
     }
 
+    private var nextExpiringTransitionDate: Date? {
+        entries
+            .filter { $0.snapshot.reprompt == 0 && !expiringCipherIDs.contains($0.id) }
+            .map { $0.snapshot.expirationDate.addingTimeInterval(-OTPRingMath.expiringThreshold) }
+            .min()
+    }
+
+    private var expiringTaskID: TimeInterval? {
+        guard isLiveTicking, let next = nextExpiringTransitionDate else { return nil }
+        return next.timeIntervalSinceReferenceDate
+    }
+
     private var standard30SecondEntry: TOTPEntry? {
         entries.first(where: { $0.snapshot.period == 30 })
     }
@@ -137,96 +157,91 @@ public struct CodesScreen: View {
         let displayed = displayedEntries
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        TimelineView(.animation(minimumInterval: 1.0, paused: !isLiveTicking)) { context in
-            Group {
-                if isLoading && entries.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let error = errorMessage, displayed.isEmpty {
-                    ErrorBannerView(message: error) { Task { await loadCodes(at: Date()) } }
-                        .frame(maxWidth: 440)
-                        .padding(VaultTokens.Spacing.lg)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if displayed.isEmpty && trimmedQuery.isEmpty {
-                    ContentUnavailableView {
-                        Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.fill") }
-                    } description: {
-                        Text("Add an authenticator key to any Login item to see live 6-digit codes here.", bundle: .module)
-                    } actions: {
-                        if let onAddCodeLogin {
-                            Button(action: onAddCodeLogin) {
-                                Label { Text("New Login", bundle: .module) } icon: { Image(systemName: "plus") }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .buttonBorderShape(.capsule)
+        Group {
+            if isLoading && entries.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = errorMessage, displayed.isEmpty {
+                ErrorBannerView(message: error) { Task { await loadCodes(at: Date()) } }
+                    .frame(maxWidth: 440)
+                    .padding(VaultTokens.Spacing.lg)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if displayed.isEmpty && trimmedQuery.isEmpty {
+                ContentUnavailableView {
+                    Label { Text("No Verification Codes", bundle: .module) } icon: { Image(systemName: "clock.fill") }
+                } description: {
+                    Text("Add an authenticator key to any Login item to see live 6-digit codes here.", bundle: .module)
+                } actions: {
+                    if let onAddCodeLogin {
+                        Button(action: onAddCodeLogin) {
+                            Label { Text("New Login", bundle: .module) } icon: { Image(systemName: "plus") }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
                     }
-                } else if displayed.isEmpty {
-                    ContentUnavailableView.search(text: trimmedQuery)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    codesWall(displayed: displayed, at: context.date)
                 }
+            } else if displayed.isEmpty {
+                ContentUnavailableView.search(text: trimmedQuery)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                codesWall(displayed: displayed)
             }
-            .navigationTitle(Text("Codes", bundle: .module))
+        }
+        .navigationTitle(Text("Codes", bundle: .module))
+        #if os(macOS)
+        .navigationSubtitle(
+            trimmedQuery.isEmpty
+                ? Text("\(displayed.count) accounts", bundle: .module)
+                : Text("\(displayed.count) results", bundle: .module)
+        )
+        .searchable(
+            text: $searchQuery,
+            placement: .toolbar,
+            prompt: Text("Search name, account, or website", bundle: .module)
+        )
+        #else
+        .navigationBarTitleDisplayMode(isCompactPhone ? .large : .inline)
+        .searchable(
+            text: $searchQuery,
+            prompt: Text("Search name, account, or website", bundle: .module)
+        )
+        #endif
+        .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
+        .toolbar {
             #if os(macOS)
-            .navigationSubtitle(
-                trimmedQuery.isEmpty
-                    ? Text("\(displayed.count) accounts", bundle: .module)
-                    : Text("\(displayed.count) results", bundle: .module)
-            )
-            .searchable(
-                text: $searchQuery,
-                placement: .toolbar,
-                prompt: Text("Search name, account, or website", bundle: .module)
-            )
-            #else
-            .navigationBarTitleDisplayMode(isCompactPhone ? .large : .inline)
-            .searchable(
-                text: $searchQuery,
-                prompt: Text("Search name, account, or website", bundle: .module)
-            )
-            #endif
-            .background(VaultTokens.Colors.codeWallCanvasBackground(colorScheme: colorScheme))
-            .toolbar {
-                #if os(macOS)
-                ToolbarSpacer(.flexible, placement: .primaryAction)
-                if let standardEntry = standard30SecondEntry {
-                    ToolbarItem(placement: .primaryAction) {
-                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
-                    }
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            if let standardEntry = standard30SecondEntry {
+                ToolbarItem(placement: .primaryAction) {
+                    unifiedCountdownCapsule(entry: standardEntry, compact: false, inToolbar: true)
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    sortMenuButton
-                    if let onAddCodeLogin {
-                        addCodeButton(action: onAddCodeLogin)
-                    }
-                }
-                #else
-                if !isCompactPhone, let standardEntry = standard30SecondEntry {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        unifiedCountdownCapsule(entry: standardEntry, at: context.date, compact: false, inToolbar: true)
-                    }
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    sortMenuButton
-                    if let onAddCodeLogin {
-                        addCodeButton(action: onAddCodeLogin)
-                    }
-                }
-                #endif
+                ToolbarSpacer(.fixed, placement: .primaryAction)
             }
+            ToolbarItemGroup(placement: .primaryAction) {
+                sortMenuButton
+                if let onAddCodeLogin {
+                    addCodeButton(action: onAddCodeLogin)
+                }
+            }
+            #else
+            if !isCompactPhone, let standardEntry = standard30SecondEntry {
+                ToolbarItem(placement: .topBarTrailing) {
+                    unifiedCountdownCapsule(entry: standardEntry, compact: false, inToolbar: true)
+                }
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                sortMenuButton
+                if let onAddCodeLogin {
+                    addCodeButton(action: onAddCodeLogin)
+                }
+            }
+            #endif
         }
         .onChange(of: sortOrder) { _, _ in
             entries = sortedEntries(entries)
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
-            guard isActive else { return }
-            #if !os(macOS)
-            guard scenePhase == .active else { return }
-            #endif
+            guard isActive, scenePhase == .active else { return }
             await loadCodes(at: Date())
         }
         .task(id: expirationTaskID) {
@@ -238,49 +253,45 @@ public struct CodesScreen: View {
             guard !Task.isCancelled, isLiveTicking else { return }
             await loadCodes(at: Date())
         }
+        .task(id: expiringTaskID) {
+            guard isLiveTicking, let nextTransition = nextExpiringTransitionDate else { return }
+            let delay = nextTransition.timeIntervalSinceNow + 0.05
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, isLiveTicking else { return }
+            expiringCipherIDs = computeExpiringCipherIDs(at: Date())
+        }
         .onAppear {
-            guard isActive else { return }
-            #if !os(macOS)
-            guard scenePhase == .active else { return }
-            #endif
+            guard isActive, scenePhase == .active else { return }
             let now = Date()
-            if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+            if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
             }
         }
         .onChange(of: isActive) { _, active in
-            guard active else { return }
-            #if !os(macOS)
+            if !active {
+                clearPlaintextEntries()
+                return
+            }
             guard scenePhase == .active else { return }
-            #endif
             let now = Date()
-            if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+            if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            #if os(macOS)
-            if phase == .background {
-                entries = []
-                copiedCipherID = nil
-            } else if phase == .active, isActive {
+            if phase != .active {
+                clearPlaintextEntries()
+            } else if isActive {
                 let now = Date()
-                if entries.isEmpty || entries.contains(where: { now >= $0.snapshot.expirationDate }) {
+                if needsReload(at: now) {
                     Task { await loadCodes(at: now) }
                 }
             }
-            #else
-            if phase != .active {
-                entries = []
-                copiedCipherID = nil
-            } else if isActive {
-                Task { await loadCodes(at: Date()) }
-            }
-            #endif
         }
         .onDisappear {
-            copyBadgeTask?.cancel()
-            copyBadgeTask = nil
+            clearPlaintextEntries()
         }
     }
 
@@ -317,12 +328,27 @@ public struct CodesScreen: View {
     @ViewBuilder
     private func unifiedCountdownCapsule(
         entry: TOTPEntry,
-        at now: Date,
         compact: Bool,
         inToolbar: Bool = false
     ) -> some View {
-        let remaining = liveRemaining(for: entry, at: now)
-        let wholeSeconds = max(0, Int(ceil(remaining)))
+        if isLiveTicking {
+            TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { context in
+                unifiedCountdownCapsuleContent(entry: entry, at: context.date, compact: compact, inToolbar: inToolbar)
+            }
+        } else {
+            unifiedCountdownCapsuleContent(entry: entry, at: Date(), compact: compact, inToolbar: inToolbar)
+        }
+    }
+
+    @ViewBuilder
+    private func unifiedCountdownCapsuleContent(
+        entry: TOTPEntry,
+        at now: Date,
+        compact: Bool,
+        inToolbar: Bool
+    ) -> some View {
+        let remaining = TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now)
+        let wholeSeconds = TOTPRemainingTime.wholeSecondsRemaining(for: entry.snapshot, at: now)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
 
         let content = HStack(spacing: 6) {
@@ -374,7 +400,7 @@ public struct CodesScreen: View {
     // MARK: - Unified Card Wall (`HANDOFF.md §3`)
 
     @ViewBuilder
-    private func codesWall(displayed: [TOTPEntry], at now: Date) -> some View {
+    private func codesWall(displayed: [TOTPEntry]) -> some View {
         let pinned = displayed.filter { $0.item.favorite }
         let unpinned = displayed.filter { !$0.item.favorite }
         let cardStyle: CodeCardStyle = isCompactPhone ? .compact : .regular
@@ -398,7 +424,7 @@ public struct CodesScreen: View {
             LazyVStack(alignment: .leading, spacing: 9) {
                 #if !os(macOS)
                 if isCompactPhone {
-                    phoneSubheader(count: displayed.count, at: now)
+                    phoneSubheader(count: displayed.count)
                         .padding(.bottom, 4)
                 }
                 #endif
@@ -407,7 +433,7 @@ public struct CodesScreen: View {
                     sectionHeader(Text("Pinned", bundle: .module))
                     LazyVGrid(columns: columns, spacing: gridSpacing) {
                         ForEach(pinned) { entry in
-                            cardItem(entry: entry, section: .pinned, style: cardStyle, at: now)
+                            cardItem(entry: entry, section: .pinned, style: cardStyle)
                         }
                     }
                 }
@@ -418,7 +444,7 @@ public struct CodesScreen: View {
 
                     LazyVGrid(columns: columns, spacing: gridSpacing) {
                         ForEach(unpinned) { entry in
-                            cardItem(entry: entry, section: .all, style: cardStyle, at: now)
+                            cardItem(entry: entry, section: .all, style: cardStyle)
                         }
                     }
                 }
@@ -437,7 +463,7 @@ public struct CodesScreen: View {
                 macGridWidth = newWidth
             }
             .onKeyPress { keyPress in
-                handleMacKeyPress(keyPress, pinned: pinned, all: unpinned, at: now)
+                handleMacKeyPress(keyPress, pinned: pinned, all: unpinned)
             }
         #else
         wallScroll
@@ -445,7 +471,7 @@ public struct CodesScreen: View {
     }
 
     #if !os(macOS)
-    private func phoneSubheader(count: Int, at now: Date) -> some View {
+    private func phoneSubheader(count: Int) -> some View {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(alignment: .center) {
             Group {
@@ -461,7 +487,7 @@ public struct CodesScreen: View {
             Spacer(minLength: 8)
 
             if let standardEntry = standard30SecondEntry {
-                unifiedCountdownCapsule(entry: standardEntry, at: now, compact: true)
+                unifiedCountdownCapsule(entry: standardEntry, compact: true)
             }
         }
     }
@@ -478,29 +504,27 @@ public struct CodesScreen: View {
     private func cardItem(
         entry: TOTPEntry,
         section: CardSection,
-        style: CodeCardStyle,
-        at now: Date
+        style: CodeCardStyle
     ) -> some View {
-        let remaining = liveRemaining(for: entry, at: now)
-        let isExpiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-
         let card = CodeCardView(
             entry: entry,
             style: style,
-            now: now,
+            now: nil,
+            isExpiring: expiringCipherIDs.contains(entry.id),
+            isLiveTicking: isLiveTicking,
             isCopied: copiedCipherID == entry.id,
             showWebsiteIcons: store.policy.showWebsiteIcons,
             onCopyPrimary: {
                 // During the final 5 seconds of a time step, copy the upcoming code so the user
                 // does not paste an already-expired token. Most RFC 6238 servers accept ±1 step;
                 // strict current-step-only servers may require waiting for the step rollover.
-                copyEntry(entry, preferNext: isExpiring)
+                copyEntry(entry, mode: .primary)
             },
             onCopyCurrent: {
-                copyEntry(entry, preferNext: false)
+                copyEntry(entry, mode: .current)
             },
             onCopyNext: {
-                copyEntry(entry, preferNext: true)
+                copyEntry(entry, mode: .next)
             },
             onOpenLoginItem: onOpenLoginItem.map { open in { open(entry.item.id) } },
             onTogglePin: {
@@ -527,8 +551,7 @@ public struct CodesScreen: View {
     private func handleMacKeyPress(
         _ keyPress: KeyPress,
         pinned: [TOTPEntry],
-        all: [TOTPEntry],
-        at now: Date
+        all: [TOTPEntry]
     ) -> KeyPress.Result {
         let ordered: [(focus: CardFocusID, entry: TOTPEntry)] =
             pinned.map { (CardFocusID(section: .pinned, cipherID: $0.id), $0) }
@@ -537,8 +560,7 @@ public struct CodesScreen: View {
 
         if keyPress.modifiers == .command, keyPress.characters.lowercased() == "c" {
             if let active = focusedCard, let match = ordered.first(where: { $0.focus == active }) {
-                let isExpiring = OTPRingMath.isExpiring(secondsRemaining: liveRemaining(for: match.entry, at: now))
-                copyEntry(match.entry, preferNext: isExpiring)
+                copyEntry(match.entry, mode: .primary)
                 return .handled
             }
             return .ignored
@@ -566,31 +588,61 @@ public struct CodesScreen: View {
 
     // MARK: - Helpers & Actions
 
-    private func liveRemaining(for entry: TOTPEntry, at now: Date) -> TimeInterval {
-        let period = Double(max(1, entry.snapshot.period))
-        let rem = entry.snapshot.expirationDate.timeIntervalSince(now)
-        if rem > 0 && rem <= period { return rem }
-        let elapsed = now.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
-        return max(0.01, period - (elapsed >= 0 ? elapsed : elapsed + period))
+    private func needsReload(at now: Date) -> Bool {
+        loadedVaultRevision != store.vaultRevision
+            || entries.isEmpty
+            || entries.contains(where: { now >= $0.snapshot.expirationDate })
+    }
+
+    private func clearPlaintextEntries() {
+        copyBadgeTask?.cancel()
+        copyBadgeTask = nil
+        entries = []
+        loadedVaultRevision = nil
+        expiringCipherIDs = []
+        copiedCipherID = nil
+    }
+
+    private func computeExpiringCipherIDs(at now: Date) -> Set<String> {
+        Set(entries.compactMap { entry in
+            guard entry.snapshot.reprompt == 0 else { return nil }
+            let remaining = TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now)
+            return OTPRingMath.isExpiring(secondsRemaining: remaining) ? entry.id : nil
+        })
     }
 
     private func loadCodes(at date: Date) async {
+        let targetRevision = store.vaultRevision
         isLoading = true
         defer { isLoading = false }
         errorMessage = nil
         do {
             let snapshots = try await store.engine.totpCodes(at: date)
-            entries = sortedEntries(snapshots.compactMap { snap in
+            guard !Task.isCancelled, isActive, scenePhase == .active else { return }
+            let loaded = sortedEntries(snapshots.compactMap { snap in
                 guard let item = store.item(for: snap.cipherID) else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
             })
+            entries = loaded
+            loadedVaultRevision = targetRevision
+            expiringCipherIDs = computeExpiringCipherIDs(at: Date())
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = VaultCoreError.map(error).localizedDescription
         }
     }
 
-    private func copyEntry(_ entry: TOTPEntry, preferNext: Bool) {
+    private func copyEntry(_ entry: TOTPEntry, mode: CopyCodeMode) {
         if entry.snapshot.reprompt == 0 {
+            let now = Date()
+            let preferNext: Bool = switch mode {
+            case .primary:
+                OTPRingMath.isExpiring(secondsRemaining: TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now))
+            case .current:
+                false
+            case .next:
+                true
+            }
             let value = preferNext ? (entry.snapshot.nextCode ?? entry.snapshot.code) : entry.snapshot.code
             guard let code = value else { return }
             store.copyPlaintext(
@@ -600,6 +652,7 @@ public struct CodesScreen: View {
                 isSensitive: true,
                 showToast: false
             )
+            markEntryUsed(id: entry.id, at: now)
             flashInlineCopied(for: entry.id)
             return
         }
@@ -607,8 +660,17 @@ public struct CodesScreen: View {
             reprompt: entry.snapshot.reprompt,
             reason: String(localized: "Confirm master password to copy verification code", bundle: .module)
         ) { pw in
-            guard let snap = try await store.engine.totpCode(cipherID: entry.item.id, repromptPassword: pw),
-                  let code = (preferNext ? (snap.nextCode ?? snap.code) : snap.code) else { return }
+            let now = Date()
+            guard let snap = try await store.engine.totpCode(cipherID: entry.item.id, at: now, repromptPassword: pw) else { return }
+            let preferNext: Bool = switch mode {
+            case .primary:
+                OTPRingMath.isExpiring(secondsRemaining: TOTPRemainingTime.secondsRemaining(for: snap, at: now))
+            case .current:
+                false
+            case .next:
+                true
+            }
+            guard let code = (preferNext ? (snap.nextCode ?? snap.code) : snap.code) else { return }
             store.copyPlaintext(
                 code,
                 label: String(localized: "Verification Code", bundle: .module),
@@ -616,7 +678,32 @@ public struct CodesScreen: View {
                 isSensitive: true,
                 showToast: false
             )
+            markEntryUsed(id: entry.id, at: now)
             flashInlineCopied(for: entry.id)
+        }
+    }
+
+    private func markEntryUsed(id: String, at usedDate: Date) {
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        let existing = entries[idx]
+        let snap = existing.snapshot
+        let updatedSnapshot = TOTPCodeSnapshot(
+            cipherID: snap.cipherID,
+            name: snap.name,
+            subtitle: snap.subtitle,
+            primaryWebsiteHost: snap.primaryWebsiteHost,
+            primaryWebsiteURL: snap.primaryWebsiteURL,
+            reprompt: snap.reprompt,
+            code: snap.code,
+            nextCode: snap.nextCode,
+            period: snap.period,
+            remainingSeconds: snap.remainingSeconds,
+            expirationDate: snap.expirationDate,
+            lastUsedDate: usedDate
+        )
+        entries[idx] = TOTPEntry(item: existing.item, snapshot: updatedSnapshot)
+        if sortOrder == .recentlyUsed {
+            entries = sortedEntries(entries)
         }
     }
 

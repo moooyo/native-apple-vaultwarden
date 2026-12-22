@@ -14,6 +14,8 @@ public struct AuthenticatorData: Sendable, Equatable {
         public static let backupState = Flags(rawValue: 0x10)
         public static let attestedCredentialData = Flags(rawValue: 0x40)
         public static let extensionDataIncluded = Flags(rawValue: 0x80)
+        /// Reserved WebAuthn flags bits (RFU1 = 0x02, RFU2 = 0x20) that MUST remain zero.
+        internal static let reservedBitsMask: UInt8 = 0x22
     }
 
     public struct AttestedCredentialData: Sendable, Equatable {
@@ -32,12 +34,19 @@ public struct AuthenticatorData: Sendable, Equatable {
             self.cosePublicKey = cosePublicKey
         }
 
+        internal init(validatedAAGUID aaguid: Data, credentialId: Data, cosePublicKey: COSEKey) {
+            self.aaguid = aaguid
+            self.credentialId = credentialId
+            self.cosePublicKey = cosePublicKey
+        }
+
         public func encoded() throws -> Data {
-            guard aaguid.count == 16 else { throw Fido2Error.invalidAAGUIDLength(aaguid.count) }
-            guard let credIdLength = UInt16(exactly: credentialId.count), credIdLength > 0 else {
-                throw Fido2Error.invalidCredentialIDLength(credentialId.count)
-            }
             let encodedKey = try cosePublicKey.encoded()
+            return encoded(preencodedCOSEKey: encodedKey)
+        }
+
+        internal func encoded(preencodedCOSEKey encodedKey: Data) -> Data {
+            let credIdLength = UInt16(credentialId.count)
             var output = Data()
             output.reserveCapacity(16 + 2 + credentialId.count + encodedKey.count)
             output.append(aaguid)
@@ -55,8 +64,10 @@ public struct AuthenticatorData: Sendable, Equatable {
     public let attestedCredentialData: AttestedCredentialData?
 
     public static func rpIdHash(for rpId: String) throws -> Data {
-        guard !rpId.isEmpty else { throw Fido2Error.invalidRelyingPartyID }
-        return Data(SHA256.hash(data: Data(rpId.utf8)))
+        guard let normalized = DomainNormalizer.normalizeRPID(rpId) else {
+            throw Fido2Error.invalidRelyingPartyID
+        }
+        return Data(SHA256.hash(data: Data(normalized.utf8)))
     }
 
     public init(
@@ -80,6 +91,9 @@ public struct AuthenticatorData: Sendable, Equatable {
         attestedCredentialData: AttestedCredentialData? = nil
     ) throws {
         guard rpIdHash.count == 32 else { throw Fido2Error.invalidAuthenticatorData }
+        guard (flags.rawValue & Flags.reservedBitsMask) == 0 else {
+            throw Fido2Error.invalidFlags
+        }
 
         var effectiveFlags = flags
         if attestedCredentialData != nil {
@@ -101,14 +115,24 @@ public struct AuthenticatorData: Sendable, Equatable {
     }
 
     public func encoded() throws -> Data {
+        let attestedBytes = try attestedCredentialData?.encoded()
+        return encoded(attestedBytes: attestedBytes)
+    }
+
+    internal func encoded(preencodedCOSEKey: Data) -> Data {
+        let attestedBytes = attestedCredentialData?.encoded(preencodedCOSEKey: preencodedCOSEKey)
+        return encoded(attestedBytes: attestedBytes)
+    }
+
+    private func encoded(attestedBytes: Data?) -> Data {
         var output = Data()
-        output.reserveCapacity(37)
+        output.reserveCapacity(37 + (attestedBytes?.count ?? 0))
         output.append(rpIdHash)
         output.append(flags.rawValue)
         var bigEndianCount = signCount.bigEndian
         withUnsafeBytes(of: &bigEndianCount) { output.append(contentsOf: $0) }
-        if let attestedCredentialData {
-            output.append(try attestedCredentialData.encoded())
+        if let attestedBytes {
+            output.append(attestedBytes)
         }
         return output
     }

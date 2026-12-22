@@ -24,10 +24,10 @@ public enum HostContainerBootstrap {
     public static func resolveContainerURL(
         appGroupID: String?,
         failWhenConfiguredAppGroupUnavailable: Bool
-    ) throws -> URL {
+    ) throws -> (url: URL, usesSharedAppGroup: Bool) {
         if let appGroupID, !appGroupID.isEmpty {
             if let shared = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
-                return shared
+                return (shared, true)
             }
             if failWhenConfiguredAppGroupUnavailable {
                 throw BootstrapError.sharedAppGroupUnavailable(appGroupID)
@@ -39,7 +39,7 @@ public enum HostContainerBootstrap {
             appropriateFor: nil,
             create: true
         )
-        return appSupport.appendingPathComponent("OpenVault", isDirectory: true)
+        return (appSupport.appendingPathComponent("OpenVault", isDirectory: true), false)
     }
 
     public static func bootstrap(
@@ -49,13 +49,14 @@ public enum HostContainerBootstrap {
         failWhenConfiguredAppGroupUnavailable: Bool = true,
         identityPublisher: (any CredentialIdentityPublishing)? = nil
     ) throws -> Result {
-        let containerURL = try resolveContainerURL(
+        let resolved = try resolveContainerURL(
             appGroupID: appGroupID,
             failWhenConfiguredAppGroupUnavailable: failWhenConfiguredAppGroupUnavailable
         )
+        let containerURL = resolved.url
         let database = VaultDatabase(directoryURL: containerURL)
 
-        let hasSignedGroup = (appGroupID != nil)
+        let hasSignedGroup = resolved.usesSharedAppGroup
         let keychainConfig: KeychainStore.Configuration = hasSignedGroup
             ? .dataProtection(
                 accessGroup: OpenVaultConstants.keychainAccessGroup,

@@ -5,8 +5,7 @@ import VaultCore
 /// Unified Password, Passphrase, and Username generator workspace aligned with
 /// `iPhone-Generator`, `iPad-Generator` (`CHANGES-2026-12-18.md §6`), and `Mac-Generator`.
 public struct GeneratorScreen: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.locale) private var locale
     #if !os(macOS)
@@ -14,13 +13,12 @@ public struct GeneratorScreen: View {
     #endif
 
     @State private var viewModel: GeneratorViewModel
-    private let clipboardLifetime: TimeInterval?
-    private let accountEmail: String?
+    private let store: VaultStore?
+    private let clipboardLifetimeProvider: () -> TimeInterval?
 
     @State private var showCopied = false
     @State private var copiedHistoryID: String?
     @State private var copyBadgeTask: Task<Void, Never>?
-    @State private var historyBadgeTask: Task<Void, Never>?
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
     @State private var showHistoryPopover = false
@@ -31,8 +29,8 @@ public struct GeneratorScreen: View {
     public init(store: VaultStore) {
         let email = store.activeAccount?.email
         self._viewModel = State(initialValue: GeneratorViewModel(engine: store.engine, defaultEmail: email))
-        self.clipboardLifetime = store.clipboardLifetime
-        self.accountEmail = email
+        self.store = store
+        self.clipboardLifetimeProvider = { store.clipboardLifetime }
     }
 
     public init(
@@ -40,8 +38,12 @@ public struct GeneratorScreen: View {
         clipboardLifetime: TimeInterval?
     ) {
         self._viewModel = State(initialValue: viewModel)
-        self.clipboardLifetime = clipboardLifetime
-        self.accountEmail = nil
+        self.store = nil
+        self.clipboardLifetimeProvider = { clipboardLifetime }
+    }
+
+    private var currentAccountEmail: String? {
+        store?.activeAccount?.email
     }
 
     private var isPadRegular: Bool {
@@ -118,17 +120,40 @@ public struct GeneratorScreen: View {
         .sensoryFeedback(.selection, trigger: modeSwitchTrigger)
         .sensoryFeedback(.selection, trigger: regenerateTrigger)
         .task {
-            viewModel.configureDefaultAlias(fromEmail: accountEmail)
-            if viewModel.generatedValue.isEmpty { _ = viewModel.generate() }
-            await viewModel.loadHistory()
+            await prepareActiveGenerator()
         }
         .onChange(of: viewModel.mode) { _, _ in
             modeSwitchTrigger &+= 1
         }
-        .onDisappear {
-            copyBadgeTask?.cancel()
-            historyBadgeTask?.cancel()
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                clearTransientSecrets()
+            } else if phase == .active, viewModel.generatedValue.isEmpty {
+                Task { await prepareActiveGenerator() }
+            }
         }
+        .onChange(of: store?.isUnlocked ?? true) { _, unlocked in
+            if !unlocked {
+                clearTransientSecrets()
+            }
+        }
+        .onDisappear {
+            clearTransientSecrets()
+        }
+    }
+
+    private func prepareActiveGenerator() async {
+        viewModel.configureDefaultAlias(fromEmail: currentAccountEmail)
+        if viewModel.generatedValue.isEmpty { _ = viewModel.generate() }
+        await viewModel.loadHistory()
+    }
+
+    private func clearTransientSecrets() {
+        copyBadgeTask?.cancel()
+        copyBadgeTask = nil
+        showCopied = false
+        copiedHistoryID = nil
+        viewModel.clear()
     }
 
     // MARK: - iPhone Single-Column Layout (`iPhone-Generator.dc.html`)
@@ -139,6 +164,9 @@ public struct GeneratorScreen: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 modePicker(viewModel: viewModel)
+                if let error = viewModel.errorMessage {
+                    ErrorBannerView(message: error)
+                }
                 outputCard(viewModel: viewModel, fontSize: 22, minHeight: 60, centered: false)
                 iosActionButtons(viewModel: viewModel)
 
@@ -170,6 +198,9 @@ public struct GeneratorScreen: View {
                 HStack(alignment: .top, spacing: 28) {
                     VStack(alignment: .leading, spacing: 16) {
                         modePicker(viewModel: viewModel)
+                        if let error = viewModel.errorMessage {
+                            ErrorBannerView(message: error)
+                        }
                         outputCard(viewModel: viewModel, fontSize: 28, minHeight: 76, centered: false)
                         iosActionButtons(viewModel: viewModel)
                     }
@@ -441,6 +472,10 @@ public struct GeneratorScreen: View {
                 modePicker(viewModel: viewModel)
                     .frame(width: 320)
 
+                if let error = viewModel.errorMessage {
+                    ErrorBannerView(message: error)
+                }
+
                 outputCard(viewModel: viewModel, fontSize: 24, minHeight: 72, centered: true)
 
                 // Centered action buttons below card: left = Regenerate, right = Copy (default)
@@ -686,8 +721,7 @@ public struct GeneratorScreen: View {
                     .foregroundStyle(.secondary)
             } else {
                 let bits = Int(viewModel.entropyBits.rounded())
-                let strengthKey = LocalizedStringKey(strengthLocalizationKeyString(viewModel.strengthLevel))
-                let labelText = Text("\(Text(strengthKey, bundle: .module)) · \(Text("~\(bits) bits of entropy", bundle: .module))")
+                let labelText = Text("\(Text(viewModel.strengthLevel.strengthLabelKey, bundle: .module)) · \(Text("~\(bits) bits of entropy", bundle: .module))")
                 PasswordStrengthBar(
                     segmentsFilled: viewModel.strengthLevel.filledSegments,
                     tint: viewModel.strengthLevel.strengthColor,
@@ -789,15 +823,6 @@ public struct GeneratorScreen: View {
         return Text("\(mode.labelText) · \(Text(timeStr))")
     }
 
-    private func strengthLocalizationKeyString(_ level: PasswordStrengthLevel) -> String {
-        switch level {
-        case .veryWeak, .weak: return "Weak"
-        case .fair: return "Fair"
-        case .strong: return "Strong"
-        case .veryStrong: return "Very Strong"
-        }
-    }
-
     // MARK: - Actions
 
     private func regenerate(_ viewModel: GeneratorViewModel) {
@@ -808,7 +833,7 @@ public struct GeneratorScreen: View {
     private func copyCurrent(_ viewModel: GeneratorViewModel) {
         let value = viewModel.generatedValue
         guard !value.isEmpty else { return }
-        VaultClipboard.shared.copySecret(value, lifetime: clipboardLifetime)
+        VaultClipboard.shared.copySecret(value, lifetime: clipboardLifetimeProvider())
         copyTrigger &+= 1
         showCopied = true
         copyBadgeTask?.cancel()
@@ -821,14 +846,8 @@ public struct GeneratorScreen: View {
     }
 
     private func copyHistory(_ entry: GeneratorHistoryItem) {
-        VaultClipboard.shared.copySecret(entry.value, lifetime: clipboardLifetime)
+        VaultClipboard.shared.copySecret(entry.value, lifetime: clipboardLifetimeProvider())
         copyTrigger &+= 1
         copiedHistoryID = entry.id
-        historyBadgeTask?.cancel()
-        historyBadgeTask = Task {
-            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
-            guard !Task.isCancelled else { return }
-            if copiedHistoryID == entry.id { copiedHistoryID = nil }
-        }
     }
 }

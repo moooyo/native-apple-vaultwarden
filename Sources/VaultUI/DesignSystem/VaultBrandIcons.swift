@@ -174,6 +174,8 @@ public struct AccountInitialsAvatar: View {
         let initials: String
         let size: Int
         let isSelected: Bool
+        let userInterfaceStyle: Int
+        let accessibilityContrast: Int
     }
 
     @MainActor
@@ -181,29 +183,43 @@ public struct AccountInitialsAvatar: View {
 
     /// Renders the circular initials avatar as an original-mode UIImage so UIKit/SwiftUI `Tab`
     /// keeps the circular fill and active ring instead of stripping shapes to bare text.
-    /// Cached by `(initials, size, isSelected)` so `body` re-evaluations never redraw CoreGraphics bitmaps.
+    /// Cached by `(initials, size, isSelected, userInterfaceStyle, accessibilityContrast)` so `body`
+    /// re-evaluations never redraw CoreGraphics bitmaps while respecting light/dark & contrast changes.
     @MainActor
     public static func renderTabImage(
         email: String,
         name: String? = nil,
         size: CGFloat = 32,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        traits: UITraitCollection = .current
     ) -> UIImage {
         let label = initials(from: email, name: name)
-        let key = TabImageCacheKey(initials: label, size: Int((size * 2).rounded()), isSelected: isSelected)
+        let key = TabImageCacheKey(
+            initials: label,
+            size: Int((size * 2).rounded()),
+            isSelected: isSelected,
+            userInterfaceStyle: traits.userInterfaceStyle.rawValue,
+            accessibilityContrast: traits.accessibilityContrast.rawValue
+        )
         if let cached = tabImageCache[key] {
             return cached
         }
+        let colorScheme: ColorScheme = traits.userInterfaceStyle == .dark ? .dark : .light
+        let contrast: ColorSchemeContrast = traits.accessibilityContrast == .high ? .increased : .standard
+        let foregroundColor = UIColor(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
+        let fillColor = UIColor.systemGray.resolvedColor(with: traits)
+        let ringColor = UIColor.tintColor.resolvedColor(with: traits)
+
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
         let image = renderer.image { _ in
             let rect = CGRect(x: 0, y: 0, width: size, height: size)
             let inset: CGFloat = isSelected ? 2 : 0
             let circleRect = rect.insetBy(dx: inset, dy: inset)
-            UIColor.systemGray.setFill()
+            fillColor.setFill()
             UIBezierPath(ovalIn: circleRect).fill()
 
             if isSelected {
-                UIColor.tintColor.setStroke()
+                ringColor.setStroke()
                 let ring = UIBezierPath(ovalIn: rect.insetBy(dx: 1.25, dy: 1.25))
                 ring.lineWidth = 2.5
                 ring.stroke()
@@ -213,7 +229,7 @@ public struct AccountInitialsAvatar: View {
             let font = UIFont.systemFont(ofSize: size * 0.38, weight: .semibold)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: UIColor.white,
+                .foregroundColor: foregroundColor,
             ]
             let textSize = text.size(withAttributes: attrs)
             let textRect = CGRect(
@@ -224,7 +240,7 @@ public struct AccountInitialsAvatar: View {
             )
             text.draw(in: textRect, withAttributes: attrs)
         }.withRenderingMode(.alwaysOriginal)
-        if tabImageCache.count >= 8 {
+        if tabImageCache.count >= 16 {
             tabImageCache.removeAll(keepingCapacity: true)
         }
         tabImageCache[key] = image

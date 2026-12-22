@@ -280,6 +280,17 @@ public struct ItemTileBadge: View {
         return String(first).uppercased()
     }
 
+    nonisolated private static let brandPalette: [Color] = [
+        .blue,
+        .indigo,
+        Color(red: 0.05, green: 0.52, blue: 0.52),
+        Color(red: 0.0, green: 0.50, blue: 0.68),
+        .orange,
+        .pink,
+        .purple,
+        Color(red: 0.14, green: 0.58, blue: 0.28),
+    ]
+
     /// Deterministic system-color palette for brand monogram tiles when an item has no fixed brand color.
     nonisolated public static func deterministicBrandColor(for name: String, fallback: Color) -> Color {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -294,22 +305,12 @@ public struct ItemTileBadge: View {
         if lower.contains("wechat") || lower.contains("微信") { return .green }
         if lower.contains("wi-fi") || lower.contains("wi‑fi") || lower.contains("wifi") { return Color(red: 0.0, green: 0.54, blue: 0.72) }
         if lower.isEmpty { return fallback }
-        let palette: [Color] = [
-            .blue,
-            .indigo,
-            Color(red: 0.05, green: 0.52, blue: 0.52),
-            Color(red: 0.0, green: 0.50, blue: 0.68),
-            .orange,
-            .pink,
-            .purple,
-            Color(red: 0.14, green: 0.58, blue: 0.28),
-        ]
         var hash: UInt64 = 2_166_136_261
         for byte in lower.utf8 {
             hash ^= UInt64(byte)
             hash = hash &* 16_777_619
         }
-        return palette[Int(hash % UInt64(palette.count))]
+        return brandPalette[Int(hash % UInt64(brandPalette.count))]
     }
 
     public var body: some View {
@@ -317,26 +318,19 @@ public struct ItemTileBadge: View {
         let cornerRadius = max(7, round(resolvedSize * VaultTokens.tileCornerFraction))
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let fgColor = foregroundOverride ?? VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: colorSchemeContrast)
+        let resolvedSymbol: String? = (symbolName?.isEmpty == false) ? symbolName : nil
 
         ZStack {
             shape.fill(accentColor)
 
-            if preferSymbol, let symbolName, !symbolName.isEmpty {
-                Image(systemName: symbolName)
-                    .font(.system(size: resolvedSize * 0.46, weight: .semibold))
-                    .foregroundStyle(fgColor)
-            } else if let text = Self.normalizedMonogram(monogram) {
+            if !(preferSymbol && resolvedSymbol != nil), let text = Self.normalizedMonogram(monogram) {
                 Text(text)
                     .font(.system(size: resolvedSize * 0.47, weight: .semibold))
                     .foregroundStyle(fgColor)
                     .minimumScaleFactor(0.65)
                     .lineLimit(1)
-            } else if let symbolName, !symbolName.isEmpty {
-                Image(systemName: symbolName)
-                    .font(.system(size: resolvedSize * 0.46, weight: .semibold))
-                    .foregroundStyle(fgColor)
             } else {
-                Image(systemName: "key.fill")
+                Image(systemName: resolvedSymbol ?? "key.fill")
                     .font(.system(size: resolvedSize * 0.46, weight: .semibold))
                     .foregroundStyle(fgColor)
             }

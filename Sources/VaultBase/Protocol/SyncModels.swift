@@ -14,7 +14,9 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public var droppedFolderErrors: [String] { folderResults.compactMap(\.error) }
     public var sends: [SendResponse] { sendResults.compactMap(\.value) }
     public var droppedSendErrors: [String] { sendResults.compactMap(\.error) }
-    package var hasCompleteCiphers: Bool { droppedCipherErrors.isEmpty }
+    package var hasCompleteCiphers: Bool { cipherResults.allSatisfy { $0.error == nil } }
+    package var hasCompleteFolders: Bool { folderResults.allSatisfy { $0.error == nil } }
+    package var hasCompleteSends: Bool { sendResults.allSatisfy { $0.error == nil } }
 
     public init(
         profile: ProfileResponse,
@@ -146,13 +148,25 @@ public struct FolderResponse: Codable, Sendable, Equatable {
 /// Response from attachment upload step 1 (`POST /api/ciphers/{id}/attachment/v2`).
 public struct AttachmentUploadResponse: Codable, Sendable, Equatable {
     public let attachmentId: String
-    public let url: URL
+    public let url: URL?
     public let fileUploadType: Int
 
-    public init(attachmentId: String, url: URL, fileUploadType: Int) {
+    public init(attachmentId: String, url: URL? = nil, fileUploadType: Int) {
         self.attachmentId = attachmentId
         self.url = url
         self.fileUploadType = fileUploadType
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.attachmentId = try container.decode(String.self, forKey: .attachmentId)
+        self.fileUploadType = try container.decode(Int.self, forKey: .fileUploadType)
+        if let rawURL = try container.decodeIfPresent(String.self, forKey: .url) {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.url = trimmed.isEmpty ? nil : URL(string: trimmed)
+        } else {
+            self.url = nil
+        }
     }
 }
 
@@ -263,6 +277,24 @@ public struct TokenResponse: Codable, Sendable, Equatable {
     }
 }
 
+extension TokenResponse: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "TokenResponse(tokenType: \(tokenType), expiresIn: \(expiresIn), hasRefreshToken: \(refreshToken != nil), hasTwoFactorToken: \(twoFactorToken != nil), accessToken: <redacted>)"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "tokenType": tokenType,
+            "expiresIn": expiresIn,
+            "accessToken": "<redacted>",
+            "refreshToken": refreshToken == nil ? "nil" : "<redacted>",
+            "twoFactorToken": twoFactorToken == nil ? "nil" : "<redacted>",
+        ])
+    }
+}
+
 /// Response from `GET /api/accounts/revision-date`.
 public struct RevisionDateResponse: Codable, Sendable, Equatable {
     public let revisionDate: Date?
@@ -271,8 +303,17 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
 
     public init(revisionDate: Date?, rawMilliseconds: Int64? = nil) {
         self.wireTimestamp = nil
-        self.revisionDate = revisionDate
-        self.rawMilliseconds = rawMilliseconds ?? revisionDate.map { Int64(($0.timeIntervalSince1970 * 1000.0).rounded()) }
+        if let ms = rawMilliseconds {
+            self.rawMilliseconds = ms
+            self.revisionDate = revisionDate.map { _ in Date(timeIntervalSince1970: Double(ms) / 1000.0) }
+        } else if let revisionDate {
+            let ms = Int64((revisionDate.timeIntervalSince1970 * 1000.0).rounded())
+            self.rawMilliseconds = ms
+            self.revisionDate = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+        } else {
+            self.rawMilliseconds = nil
+            self.revisionDate = nil
+        }
     }
 
     public init(milliseconds: Int64) {
@@ -308,16 +349,46 @@ public struct RevisionDateResponse: Codable, Sendable, Equatable {
                     self.init(timestamp: timestamp)
                     return
                 }
-                throw DecodingError.dataCorruptedError(in: single, debugDescription: "Invalid revision date: \(string)")
+                throw DecodingError.dataCorruptedError(
+                    in: single,
+                    debugDescription: "Invalid revision date: \(LogRedaction.redact(string))"
+                )
             }
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        if let ms = try? container.decodeIfPresent(Int64.self, forKey: .revisionDate) {
-            self.init(milliseconds: ms)
-        } else if let ts = try container.decodeIfPresent(RevisionTimestamp.self, forKey: .revisionDate) {
-            self.init(timestamp: ts)
-        } else {
+        guard container.contains(.revisionDate) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.revisionDate,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Missing revisionDate key in RevisionDateResponse object"
+                )
+            )
+        }
+        if (try? container.decodeNil(forKey: .revisionDate)) == true {
             self.init(revisionDate: nil, rawMilliseconds: nil)
+        } else if let ms = try? container.decode(Int64.self, forKey: .revisionDate) {
+            self.init(milliseconds: ms)
+        } else if let string = try? container.decode(String.self, forKey: .revisionDate) {
+            if let ms = Int64(string) {
+                self.init(milliseconds: ms)
+            } else if let ts = RevisionTimestamp(rawValue: string) {
+                self.init(timestamp: ts)
+            } else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .revisionDate,
+                    in: container,
+                    debugDescription: "Invalid revision date: \(LogRedaction.redact(string))"
+                )
+            }
+        } else {
+            throw DecodingError.typeMismatch(
+                String.self,
+                DecodingError.Context(
+                    codingPath: container.codingPath + [CodingKeys.revisionDate],
+                    debugDescription: "Expected Int64, ISO-8601 String, or null for revisionDate"
+                )
+            )
         }
     }
 

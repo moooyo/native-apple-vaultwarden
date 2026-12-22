@@ -103,7 +103,7 @@ struct DetailRowActions {
 
 struct LoginDetailCards: View {
     @Environment(\.openURL) private var openURL
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isHoveringTOTP = false
 
     let login: PlaintextLogin
@@ -335,91 +335,99 @@ struct LoginDetailCards: View {
         }
     }
 
+    @ViewBuilder
     private func totpRow(snapshot: TOTPCodeSnapshot) -> some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
-            let period = Double(max(1, snapshot.period))
-            let elapsed = ctx.date.timeIntervalSince1970.truncatingRemainder(dividingBy: period)
-            let remaining = max(0, period - (elapsed < 0 ? elapsed + period : elapsed))
-            let wholeSeconds = max(0, Int(ceil(remaining)))
+        if scenePhase == .active {
+            TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { ctx in
+                totpRowContent(snapshot: snapshot, at: ctx.date)
+            }
+        } else {
+            totpRowContent(snapshot: snapshot, at: Date())
+        }
+    }
 
-            Button {
-                guard let code = snapshot.code else { return }
-                actions.copy(code, String(localized: "Verification Code", bundle: .module), true, false)
-                totpCopyTrigger &+= 1
-                totpCopied = true
-            } label: {
-                #if os(macOS)
-                HStack(spacing: 12) {
+    private func totpRowContent(snapshot: TOTPCodeSnapshot, at date: Date) -> some View {
+        let period = Double(max(1, snapshot.period))
+        let remaining = TOTPRemainingTime.secondsRemaining(for: snapshot, at: date)
+        let wholeSeconds = TOTPRemainingTime.wholeSecondsRemaining(for: snapshot, at: date)
+
+        return Button {
+            guard let code = snapshot.code else { return }
+            actions.copy(code, String(localized: "Verification Code", bundle: .module), true, false)
+            totpCopyTrigger &+= 1
+            totpCopied = true
+        } label: {
+            #if os(macOS)
+            HStack(spacing: 12) {
+                Text("Verification Code", bundle: .module)
+                    .font(VaultTokens.Typography.macBody)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+
+                TOTPLiveCodeDisplay(
+                    code: snapshot.code ?? "------",
+                    remainingSeconds: remaining,
+                    period: period,
+                    font: .system(size: 18, weight: .semibold, design: .monospaced),
+                    showsRing: false
+                )
+
+                Spacer(minLength: 0)
+
+                if totpCopied {
+                    InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
+                } else if isHoveringTOTP {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.doc").font(.system(size: 11))
+                        Text("Copy", bundle: .module).font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 46)
+            .overlay(alignment: .bottom) {
+                OTPProgressBar(secondsRemaining: remaining, period: period)
+            }
+            .background(isHoveringTOTP ? Color.primary.opacity(0.045) : Color.clear)
+            .contentShape(Rectangle())
+            #else
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Verification Code", bundle: .module)
-                        .font(VaultTokens.Typography.macBody)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .frame(width: 88, alignment: .leading)
-
                     TOTPLiveCodeDisplay(
                         code: snapshot.code ?? "------",
                         remainingSeconds: remaining,
                         period: period,
-                        font: .system(size: 18, weight: .semibold, design: .monospaced),
+                        font: .system(size: 26, weight: .semibold, design: .monospaced),
                         showsRing: false
                     )
-
-                    Spacer(minLength: 0)
-
-                    if totpCopied {
-                        InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
-                    } else if isHoveringTOTP {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.on.doc").font(.system(size: 11))
-                            Text("Copy", bundle: .module).font(.system(size: 12))
-                        }
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    }
                 }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 46)
-                .overlay(alignment: .bottom) {
-                    OTPProgressBar(secondsRemaining: remaining, period: period)
-                }
-                .background(isHoveringTOTP ? Color.primary.opacity(0.045) : Color.clear)
-                .contentShape(Rectangle())
-                #else
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Verification Code", bundle: .module)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        TOTPLiveCodeDisplay(
-                            code: snapshot.code ?? "------",
-                            remainingSeconds: remaining,
-                            period: period,
-                            font: .system(size: 26, weight: .semibold, design: .monospaced),
-                            showsRing: false
-                        )
-                    }
-                    Spacer(minLength: 0)
-                    InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .frame(minHeight: 76)
-                .overlay(alignment: .bottom) {
-                    OTPProgressBar(secondsRemaining: remaining, period: period)
-                }
-                .contentShape(Rectangle())
-                #endif
+                Spacer(minLength: 0)
+                InlineCopyBadge(isPresented: $totpCopied, trigger: totpCopyTrigger)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                Text("Copy verification code \(snapshot.code ?? ""), \(wholeSeconds) seconds remaining", bundle: .module)
-            )
-            #if os(macOS)
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.12)) { isHoveringTOTP = hovering }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(minHeight: 76)
+            .overlay(alignment: .bottom) {
+                OTPProgressBar(secondsRemaining: remaining, period: period)
             }
+            .contentShape(Rectangle())
             #endif
-            .sensoryFeedback(.impact(weight: .light), trigger: totpCopyTrigger)
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            Text("Copy verification code \(snapshot.code ?? ""), \(wholeSeconds) seconds remaining", bundle: .module)
+        )
+        #if os(macOS)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) { isHoveringTOTP = hovering }
+        }
+        #endif
+        .sensoryFeedback(.impact(weight: .light), trigger: totpCopyTrigger)
     }
 
     static func displayHost(from raw: String) -> String {

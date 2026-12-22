@@ -10,19 +10,44 @@ final class AutoFillPickerModel {
 
     var domainLabel: String = ""
     var kind: CredentialKind = .password
-    var candidates: [CredentialCandidate] = []
+    var candidates: [CredentialCandidate] = [] {
+        didSet {
+            mostRecentlyUsedID = Self.computeMostRecentlyUsedID(in: candidates)
+        }
+    }
+    private(set) var mostRecentlyUsedID: String?
     var statusMessage: String?
     var statusKind: StatusKind = .loading
     var searchText: String = ""
     var isSearchingAll: Bool = false
     var canUnlock: Bool = false
-    var passwordFallback: String = ""
+    var isBiometricAvailable: Bool = false
+    var isFilling: Bool = false
+    var fillingCandidateID: String?
 
     var onSelect: (CredentialCandidate) -> Void = { _ in }
     var onSearch: (String, Bool) -> Void = { _, _ in }
     var onUnlock: () -> Void = {}
     var onUnlockWithPassword: (String) -> Void = { _ in }
     var onCancel: () -> Void = {}
+
+    private static func computeMostRecentlyUsedID(in candidates: [CredentialCandidate]) -> String? {
+        var bestID: String?
+        var bestDate: Date?
+        for candidate in candidates {
+            guard let date = candidate.lastUsedDate else { continue }
+            if let current = bestDate {
+                if date > current {
+                    bestDate = date
+                    bestID = candidate.id
+                }
+            } else {
+                bestDate = date
+                bestID = candidate.id
+            }
+        }
+        return bestID
+    }
 }
 
 /// AutoFill credential picker aligned with `iPhone-AutoFill.dc.html`:
@@ -30,132 +55,37 @@ final class AutoFillPickerModel {
 /// - 40pt brand tiles (or subtle-gray tile with blue icon for Passkeys), Line 1 = username, Line 2 = "<title> · Password / Password & Code / Passkey"
 /// - "Recently Used" badge on the most recently used match
 /// - "Search Other Credentials" expands an inline search bar inside the sheet searching all vault logins
-/// - Preserves visible unlock action on iOS (commit bf0b034) plus Master Password fallback
+/// - Preserves visible unlock action on iOS plus Master Password fallback (shown directly when biometrics are unavailable)
 struct AutoFillPickerView: View {
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Bindable var model: AutoFillPickerModel
-    @State private var selectionTrigger = 0
-    @State private var showPasswordUnlock = false
-    @FocusState private var isSearchFocused: Bool
-
-    private var mostRecentlyUsedID: String? {
-        model.candidates
-            .compactMap { c -> (String, Date)? in c.lastUsedDate.map { (c.id, $0) } }
-            .max(by: { $0.1 < $1.1 })?.0
-    }
+    let model: AutoFillPickerModel
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
 
             if model.isSearchingAll {
-                inlineSearchBar
+                AutoFillInlineSearchBar(model: model)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
             }
 
             if model.candidates.isEmpty, let status = model.statusMessage {
-                statusPlaceholder(message: status)
+                AutoFillUnlockPlaceholderView(model: model, message: status)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        if !model.candidates.isEmpty, model.statusKind == .error, let message = model.statusMessage {
-                            ErrorBannerView(message: message)
-                                .padding(.horizontal, 16)
-                        }
-
-                        if model.candidates.isEmpty {
-                            ContentUnavailableView {
-                                Label {
-                                    Text(model.isSearchingAll ? "No Results" : "No Matching Items", bundle: .vaultUI)
-                                } icon: {
-                                    Image(systemName: model.isSearchingAll ? "magnifyingglass" : emptySymbol)
-                                }
-                            } description: {
-                                if model.isSearchingAll {
-                                    Text("Try searching by item name, username, or website.", bundle: .vaultUI)
-                                }
-                            }
-                            .padding(.top, 32)
-                        } else {
-                            let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
-                            let recentID = model.isSearchingAll ? nil : mostRecentlyUsedID
-                            let firstCandidateID = model.candidates.first?.id
-                            LazyVStack(spacing: 0) {
-                                ForEach(model.candidates) { candidate in
-                                    if candidate.id != firstCandidateID { Divider().padding(.leading, 68) }
-                                    Button {
-                                        selectionTrigger &+= 1
-                                        model.onSelect(candidate)
-                                    } label: {
-                                        candidateRow(candidate, isRecentlyUsed: candidate.id == recentID)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-
-                                if !model.isSearchingAll && !model.canUnlock {
-                                    Divider().padding(.leading, 16)
-                                    Button {
-                                        enterSearchAllMode()
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "magnifyingglass")
-                                            Text("Search Other Credentials", bundle: .vaultUI)
-                                                .font(.body)
-                                            Spacer()
-                                        }
-                                        .foregroundStyle(Color.accentColor)
-                                        .padding(.horizontal, 16)
-                                        .frame(minHeight: 52)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .background(VaultTokens.Colors.cardBackground, in: shape)
-                            .overlay {
-                                if contrast == .increased {
-                                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-
-                        if model.candidates.isEmpty && !model.isSearchingAll && !model.canUnlock {
-                            Button {
-                                enterSearchAllMode()
-                            } label: {
-                                Label { Text("Search Other Credentials", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
-                            }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                        }
+                AutoFillCandidateListView(
+                    model: model,
+                    onEnterSearchAll: {
+                        model.isSearchingAll = true
+                        model.searchText = ""
                     }
-                    .padding(.vertical, 8)
-                }
+                )
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .task(id: "\(model.isSearchingAll)-\(model.searchText)") {
-            guard model.isSearchingAll else { return }
-            let trimmed = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-            }
-            model.onSearch(trimmed, true)
-        }
-        .sensoryFeedback(.selection, trigger: selectionTrigger)
         #if os(macOS)
         .frame(minWidth: 380, idealWidth: 420, minHeight: 420, idealHeight: 480)
         #endif
-    }
-
-    private func enterSearchAllMode() {
-        model.isSearchingAll = true
-        model.searchText = ""
-        isSearchFocused = true
     }
 
     private var headerBar: some View {
@@ -194,8 +124,14 @@ struct AutoFillPickerView: View {
         .padding(.top, 16)
         .padding(.bottom, 12)
     }
+}
 
-    private var inlineSearchBar: some View {
+/// Isolated search bar child view so keystrokes in `model.searchText` never invalidate the candidate list.
+private struct AutoFillInlineSearchBar: View {
+    @Bindable var model: AutoFillPickerModel
+    @FocusState private var isSearchFocused: Bool
+
+    var body: some View {
         HStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -235,22 +171,34 @@ struct AutoFillPickerView: View {
             }
             .buttonStyle(.plain)
         }
-    }
-
-    private var emptySymbol: String {
-        switch model.kind {
-        case .password: "key.fill"
-        case .oneTimeCode: "clock.fill"
-        case .passkey: "person.badge.key.fill"
+        .disabled(model.isFilling)
+        .onAppear { isSearchFocused = true }
+        .task(id: model.searchText) {
+            let trimmed = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            model.onSearch(trimmed, true)
         }
     }
+}
 
-    @ViewBuilder
-    private func statusPlaceholder(message: String) -> some View {
+/// Isolated unlock placeholder child view keeping Master Password input strictly in local `@State`.
+private struct AutoFillUnlockPlaceholderView: View {
+    let model: AutoFillPickerModel
+    let message: String
+
+    @State private var showPasswordUnlock = false
+    @State private var passwordFallback = ""
+    @FocusState private var isPasswordFocused: Bool
+
+    var body: some View {
         if model.statusKind == .loading {
             ProgressView(message)
         } else {
             let biometry = VaultBiometryDisplay.current
+            let shouldShowPassword = showPasswordUnlock || !model.isBiometricAvailable
             VStack(spacing: 14) {
                 Image(systemName: model.statusKind == .error ? "exclamationmark.triangle" : "lock.fill")
                     .font(.system(size: 32))
@@ -262,12 +210,14 @@ struct AutoFillPickerView: View {
                     .padding(.horizontal, 24)
 
                 if model.canUnlock {
-                    if showPasswordUnlock {
+                    if shouldShowPassword {
                         VStack(spacing: 10) {
-                            SecureField("", text: $model.passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
+                            SecureField("", text: $passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .disablePasswordAutoFill()
+                                .privacySensitive()
+                                .focused($isPasswordFocused)
                                 .frame(maxWidth: 280)
                                 .onSubmit { submitPasswordFallback() }
                             Button(action: submitPasswordFallback) {
@@ -275,8 +225,24 @@ struct AutoFillPickerView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.capsule)
-                            .disabled(model.passwordFallback.isEmpty)
+                            .disabled(passwordFallback.isEmpty)
+
+                            if model.isBiometricAvailable {
+                                Button {
+                                    passwordFallback = ""
+                                    showPasswordUnlock = false
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: biometry.symbolName)
+                                        biometry.unlockTitle
+                                    }
+                                    .font(.subheadline)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Color.accentColor)
+                            }
                         }
+                        .onAppear { isPasswordFocused = true }
                     } else {
                         Button(action: model.onUnlock) {
                             HStack(spacing: 8) {
@@ -288,7 +254,10 @@ struct AutoFillPickerView: View {
                         .buttonBorderShape(.capsule)
                         .controlSize(.large)
 
-                        Button { showPasswordUnlock = true } label: {
+                        Button {
+                            showPasswordUnlock = true
+                            isPasswordFocused = true
+                        } label: {
                             Text("Use Master Password", bundle: .vaultUI)
                                 .font(.subheadline)
                         }
@@ -298,17 +267,121 @@ struct AutoFillPickerView: View {
                 }
             }
             .padding(24)
+            .onDisappear { passwordFallback = "" }
         }
     }
 
     private func submitPasswordFallback() {
-        let pw = model.passwordFallback
+        let pw = passwordFallback
         guard !pw.isEmpty else { return }
-        model.passwordFallback = ""
+        passwordFallback = ""
         model.onUnlockWithPassword(pw)
     }
+}
 
-    private func candidateRow(_ candidate: CredentialCandidate, isRecentlyUsed: Bool) -> some View {
+/// Isolated candidate list child view observing only candidate/fill state (never `searchText` or password `@State`).
+private struct AutoFillCandidateListView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let model: AutoFillPickerModel
+    let onEnterSearchAll: () -> Void
+    @State private var selectionTrigger = 0
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if !model.candidates.isEmpty, model.statusKind == .error, let message = model.statusMessage {
+                    ErrorBannerView(message: message)
+                        .padding(.horizontal, 16)
+                }
+
+                if model.candidates.isEmpty {
+                    ContentUnavailableView {
+                        Label {
+                            Text(model.isSearchingAll ? "No Results" : "No Matching Items", bundle: .vaultUI)
+                        } icon: {
+                            Image(systemName: model.isSearchingAll ? "magnifyingglass" : emptySymbol)
+                        }
+                    } description: {
+                        if model.isSearchingAll {
+                            Text("Try searching by item name, username, or website.", bundle: .vaultUI)
+                        }
+                    }
+                    .padding(.top, 32)
+                } else {
+                    let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
+                    let recentID = model.isSearchingAll ? nil : model.mostRecentlyUsedID
+                    let firstCandidateID = model.candidates.first?.id
+                    LazyVStack(spacing: 0) {
+                        ForEach(model.candidates) { candidate in
+                            if candidate.id != firstCandidateID { Divider().padding(.leading, 68) }
+                            Button {
+                                selectionTrigger &+= 1
+                                model.onSelect(candidate)
+                            } label: {
+                                candidateRow(
+                                    candidate,
+                                    isRecentlyUsed: candidate.id == recentID,
+                                    isFillingRow: model.fillingCandidateID == candidate.id
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.isFilling)
+                        }
+
+                        if !model.isSearchingAll && !model.canUnlock {
+                            Divider().padding(.leading, 16)
+                            Button(action: onEnterSearchAll) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "magnifyingglass")
+                                    Text("Search Other Credentials", bundle: .vaultUI)
+                                        .font(.body)
+                                    Spacer()
+                                }
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 52)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.isFilling)
+                        }
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: shape)
+                    .overlay {
+                        if contrast == .increased {
+                            shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if model.candidates.isEmpty && !model.isSearchingAll && !model.canUnlock {
+                    Button(action: onEnterSearchAll) {
+                        Label { Text("Search Other Credentials", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .disabled(model.isFilling)
+                }
+            }
+            .padding(.vertical, 8)
+        }
+        .sensoryFeedback(.selection, trigger: selectionTrigger)
+    }
+
+    private var emptySymbol: String {
+        switch model.kind {
+        case .password: "key.fill"
+        case .oneTimeCode: "clock.fill"
+        case .passkey: "person.badge.key.fill"
+        }
+    }
+
+    private func candidateRow(
+        _ candidate: CredentialCandidate,
+        isRecentlyUsed: Bool,
+        isFillingRow: Bool
+    ) -> some View {
         let primaryLine = (candidate.username?.isEmpty == false) ? candidate.username! : candidate.title
         let secondaryLine: String = {
             if model.isSearchingAll {
@@ -361,7 +434,10 @@ struct AutoFillPickerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if isRecentlyUsed {
+            if isFillingRow {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isRecentlyUsed {
                 Text("Recently Used", bundle: .vaultUI)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)

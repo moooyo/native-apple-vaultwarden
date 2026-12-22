@@ -26,7 +26,7 @@ public enum BitwardenJSON {
             guard let date = parseISO8601Date(raw) else {
                 throw DecodingError.dataCorruptedError(
                     in: container,
-                    debugDescription: "Invalid ISO-8601 date: \(raw)"
+                    debugDescription: "Invalid ISO-8601 date: \(LogRedaction.redact(raw))"
                 )
             }
             return date
@@ -70,54 +70,135 @@ public enum BitwardenJSON {
     /// Parses an ISO-8601 timestamp with or without fractional seconds, including
     /// .NET 7-digit and Chrono 6-digit fractional second suffixes.
     public static func parseISO8601Date(_ raw: String) -> Date? {
-        if let date = try? iso8601WithFractional.parse(raw) {
-            return date
+        if let fast = parseFastUTCISO8601(raw) {
+            return fast
         }
-        if let date = try? iso8601WithoutFractional.parse(raw) {
-            return date
+        if raw.utf8.contains(0x2E) {
+            if let date = try? iso8601WithFractional.parse(raw) {
+                return date
+            }
+            if let normalized = normalizeFractionalSeconds(raw),
+               let date = try? iso8601WithFractional.parse(normalized) {
+                return date
+            }
+            return nil
         }
-        if let normalized = normalizeFractionalSeconds(raw),
-           let date = try? iso8601WithFractional.parse(normalized) {
-            return date
+        return try? iso8601WithoutFractional.parse(raw)
+    }
+
+    /// Zero-allocation parser for canonical UTC ISO-8601 timestamps (`YYYY-MM-DDTHH:MM:SS[.f{1,9}]Z`).
+    /// Returns `nil` for non-UTC offsets so callers fall back to Foundation's `ISO8601FormatStyle`.
+    private static func parseFastUTCISO8601(_ raw: String) -> Date? {
+        var copy = raw
+        return copy.withUTF8 { buf -> Date? in
+            let count = buf.count
+            guard count >= 20 else { return nil }
+            guard buf[4] == 0x2D, buf[7] == 0x2D,
+                  (buf[10] == 0x54 || buf[10] == 0x74),
+                  buf[13] == 0x3A, buf[16] == 0x3A else {
+                return nil
+            }
+            let last = buf[count - 1]
+            guard last == 0x5A || last == 0x7A else { return nil }
+
+            func digits2(_ offset: Int) -> Int? {
+                let d0 = buf[offset] &- 0x30
+                let d1 = buf[offset + 1] &- 0x30
+                guard d0 <= 9, d1 <= 9 else { return nil }
+                return Int(d0) * 10 + Int(d1)
+            }
+
+            guard let yHi = digits2(0), let yLo = digits2(2),
+                  let month = digits2(5), (1...12).contains(month),
+                  let day = digits2(8), day >= 1,
+                  let hour = digits2(11), hour <= 23,
+                  let minute = digits2(14), minute <= 59,
+                  let second = digits2(17), second <= 59 else {
+                return nil
+            }
+            let year = yHi * 100 + yLo
+            let isLeap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0))
+            let maxDay: Int
+            switch month {
+            case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+            case 4, 6, 9, 11: maxDay = 30
+            case 2: maxDay = isLeap ? 29 : 28
+            default: return nil
+            }
+            guard day <= maxDay else { return nil }
+
+            var fractionalSeconds = 0.0
+            if count > 20 {
+                guard buf[19] == 0x2E else { return nil }
+                let fracStart = 20
+                let fracEnd = count - 1
+                let fracLen = fracEnd - fracStart
+                guard fracLen >= 1, fracLen <= 9 else { return nil }
+                var nanos: UInt64 = 0
+                var scale: UInt64 = 100_000_000
+                for i in fracStart..<fracEnd {
+                    let d = buf[i] &- 0x30
+                    guard d <= 9 else { return nil }
+                    nanos += UInt64(d) * scale
+                    scale /= 10
+                }
+                fractionalSeconds = Double(nanos) / 1_000_000_000.0
+            }
+
+            // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+            let y = Int64(month <= 2 ? year - 1 : year)
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let mAdj = Int64(month > 2 ? month - 3 : month + 9)
+            let doy = (153 * mAdj + 2) / 5 + Int64(day) - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146_097 + doe - 719_468
+
+            let wholeSeconds = days * 86_400 + Int64(hour) * 3_600 + Int64(minute) * 60 + Int64(second)
+            return Date(timeIntervalSince1970: Double(wholeSeconds) + fractionalSeconds)
         }
-        return nil
     }
 
     /// Converts leading PascalCase prefixes to camelCase while leaving snake_case and
     /// already-camelCase keys untouched.
     static func foldPascalToCamel(_ key: String) -> String {
-        let utf8 = key.utf8
-        guard let first = utf8.first, first >= 0x41, first <= 0x5A else {
+        guard let first = key.utf8.first, first >= 0x41, first <= 0x5A else {
             return key
         }
-        switch key {
-        case "URIs": return "uris"
-        case "RPID": return "rpId"
-        default: break
+        if key == "RPID" {
+            return "rpId"
         }
 
-        var bytes = Array(utf8)
-        var upperRunEnd = 0
-        while upperRunEnd < bytes.count, bytes[upperRunEnd] >= 0x41, bytes[upperRunEnd] <= 0x5A {
-            upperRunEnd += 1
-        }
+        var copy = key
+        return copy.withUTF8 { src in
+            let count = src.count
+            var upperRunEnd = 0
+            while upperRunEnd < count, src[upperRunEnd] >= 0x41, src[upperRunEnd] <= 0x5A {
+                upperRunEnd += 1
+            }
 
-        let lowerCount: Int
-        if upperRunEnd == bytes.count {
-            lowerCount = bytes.count
-        } else if upperRunEnd == 1 {
-            lowerCount = 1
-        } else if upperRunEnd == bytes.count - 1, bytes[upperRunEnd] == 0x73 { // trailing 's'
-            lowerCount = upperRunEnd
-        } else {
-            let nextByte = bytes[upperRunEnd]
-            lowerCount = (nextByte >= 0x61 && nextByte <= 0x7A) ? (upperRunEnd - 1) : upperRunEnd
-        }
+            let lowerCount: Int
+            if upperRunEnd == count {
+                lowerCount = count
+            } else if upperRunEnd == 1 {
+                lowerCount = 1
+            } else if upperRunEnd == count - 1, src[upperRunEnd] == 0x73 { // trailing 's' (e.g. "URIs" -> "uris")
+                lowerCount = upperRunEnd
+            } else {
+                let nextByte = src[upperRunEnd]
+                lowerCount = (nextByte >= 0x61 && nextByte <= 0x7A) ? (upperRunEnd - 1) : upperRunEnd
+            }
 
-        for i in 0..<lowerCount {
-            bytes[i] |= 0x20
+            return String(unsafeUninitializedCapacity: count) { dst in
+                for i in 0..<lowerCount {
+                    dst[i] = src[i] | 0x20
+                }
+                for i in lowerCount..<count {
+                    dst[i] = src[i]
+                }
+                return count
+            }
         }
-        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func normalizeFractionalSeconds(_ raw: String) -> String? {
@@ -179,7 +260,7 @@ public struct Failable<T: Decodable>: Decodable {
             self.error = nil
         } catch {
             self.value = nil
-            self.error = String(describing: error)
+            self.error = LogRedaction.redact(String(describing: error))
         }
     }
 }

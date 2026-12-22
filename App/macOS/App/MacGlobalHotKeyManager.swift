@@ -18,7 +18,8 @@ final class MacGlobalHotKeyManager {
         unregister()
     }
 
-    func registerLockVaultHotKey(handler: @escaping @MainActor () -> Void) {
+    @discardableResult
+    func registerLockVaultHotKey(handler: @escaping @MainActor () -> Void) -> Bool {
         unregister()
         onLockVault = handler
 
@@ -36,20 +37,67 @@ final class MacGlobalHotKeyManager {
             userData,
             &eventHandlerRef
         )
-        guard installStatus == noErr else { return }
+        guard installStatus == noErr else {
+            unregister()
+            return false
+        }
 
+        let keyCode = Self.virtualKeyCodeForLogicalL()
         let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: Self.lockHotKeyID)
         let registerStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_L),
+            keyCode,
             UInt32(cmdKey | shiftKey),
             hotKeyID,
             GetApplicationEventTarget(),
             0,
             &hotKeyRef
         )
-        if registerStatus != noErr {
+        guard registerStatus == noErr else {
             unregister()
+            return false
         }
+        return true
+    }
+
+    /// Resolves the physical virtual keycode producing logical `"l"` under the active keyboard layout
+    /// so `⇧⌘L` maps to the user's actual `L` key on non-QWERTY layouts (Dvorak, Colemak, AZERTY, etc.).
+    private static func virtualKeyCodeForLogicalL() -> UInt32 {
+        let candidates: [TISInputSource?] = [
+            TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+            TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+        ]
+        for case let source? in candidates {
+            guard let rawLayoutData = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+                continue
+            }
+            let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutData).takeUnretainedValue()
+            guard let bytePtr = CFDataGetBytePtr(layoutData) else {
+                continue
+            }
+            let layoutPtr = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+            let keyboardType = UInt32(LMGetKbdType())
+            for keyCode in UInt16(0)..<UInt16(128) {
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var actualLength = 0
+                let status = UCKeyTranslate(
+                    layoutPtr,
+                    keyCode,
+                    UInt16(kUCKeyActionDisplay),
+                    0,
+                    keyboardType,
+                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState,
+                    chars.count,
+                    &actualLength,
+                    &chars
+                )
+                if status == noErr, actualLength == 1, chars[0] == 0x6C || chars[0] == 0x4C {
+                    return UInt32(keyCode)
+                }
+            }
+        }
+        return UInt32(kVK_ANSI_L)
     }
 
     func unregister() {

@@ -254,4 +254,170 @@ struct VaultEngineTests {
         let extracted = try VaultEngine.extractOnePasswordExportData(fromZip: slice)
         #expect(extracted == original)
     }
+
+    @Test("1PUX ZIP extractor verifies CRC-32, EOCD comment bounds, prefers root export.data, and blocks traversal")
+    func onePasswordZipHardeningChecks() throws {
+        func buildZip(entries: [(name: String, data: Data, crcOverride: UInt32?)], trailingGarbage: Data = Data()) -> Data {
+            var zip = Data()
+            func appendLE16(_ v: UInt16) { zip.append(UInt8(v & 0xFF)); zip.append(UInt8(v >> 8)) }
+            func appendLE32(_ v: UInt32) {
+                zip.append(UInt8(v & 0xFF)); zip.append(UInt8((v >> 8) & 0xFF))
+                zip.append(UInt8((v >> 16) & 0xFF)); zip.append(UInt8((v >> 24) & 0xFF))
+            }
+            var locals: [(name: Data, crc: UInt32, size: UInt32, offset: UInt32)] = []
+            for entry in entries {
+                let nameBytes = Data(entry.name.utf8)
+                let crc = entry.crcOverride ?? VaultEngine.ieeeCRC32(entry.data)
+                let offset = UInt32(zip.count)
+                appendLE32(0x04034B50); appendLE16(20); appendLE16(0); appendLE16(0)
+                appendLE16(0); appendLE16(0); appendLE32(crc)
+                appendLE32(UInt32(entry.data.count)); appendLE32(UInt32(entry.data.count))
+                appendLE16(UInt16(nameBytes.count)); appendLE16(0)
+                zip.append(nameBytes); zip.append(entry.data)
+                locals.append((nameBytes, crc, UInt32(entry.data.count), offset))
+            }
+            let cdOffset = UInt32(zip.count)
+            for item in locals {
+                appendLE32(0x02014B50); appendLE16(20); appendLE16(20); appendLE16(0); appendLE16(0)
+                appendLE16(0); appendLE16(0); appendLE32(item.crc)
+                appendLE32(item.size); appendLE32(item.size)
+                appendLE16(UInt16(item.name.count)); appendLE16(0); appendLE16(0)
+                appendLE16(0); appendLE16(0); appendLE32(0); appendLE32(item.offset)
+                zip.append(item.name)
+            }
+            let cdSize = UInt32(zip.count) - cdOffset
+            appendLE32(0x06054B50); appendLE16(0); appendLE16(0)
+            appendLE16(UInt16(locals.count)); appendLE16(UInt16(locals.count))
+            appendLE32(cdSize); appendLE32(cdOffset); appendLE16(0)
+            zip.append(trailingGarbage)
+            return zip
+        }
+
+        let realData = Data(#"{"accounts":["real"]}"#.utf8)
+        let fakeData = Data(#"{"accounts":["evil"]}"#.utf8)
+
+        // 1. Prefers exact root `export.data` even when an earlier nested attachment matches `*/export.data`.
+        let shadowedZip = buildZip(entries: [
+            (name: "files/att/export.data", data: fakeData, crcOverride: nil),
+            (name: "export.data", data: realData, crcOverride: nil),
+        ])
+        #expect(try VaultEngine.extractOnePasswordExportData(fromZip: shadowedZip) == realData)
+
+        // 2. Rejects CRC-32 mismatch.
+        let badCRCZip = buildZip(entries: [
+            (name: "export.data", data: realData, crcOverride: 0xDEAD_BEEF),
+        ])
+        #expect(throws: VaultImportError.self) {
+            _ = try VaultEngine.extractOnePasswordExportData(fromZip: badCRCZip)
+        }
+
+        // 3. Rejects EOCD with unannounced trailing bytes (commentLen mismatch).
+        let trailingZip = buildZip(
+            entries: [(name: "export.data", data: realData, crcOverride: nil)],
+            trailingGarbage: Data([0x01, 0x02, 0x03])
+        )
+        #expect(throws: VaultImportError.self) {
+            _ = try VaultEngine.extractOnePasswordExportData(fromZip: trailingZip)
+        }
+
+        // 4. Rejects path traversal and deeply nested attachment paths when no root export.data exists.
+        let traversalZip = buildZip(entries: [
+            (name: "../export.data", data: fakeData, crcOverride: nil),
+            (name: "files/nested/export.data", data: fakeData, crcOverride: nil),
+        ])
+        #expect(throws: VaultImportError.self) {
+            _ = try VaultEngine.extractOnePasswordExportData(fromZip: traversalZip)
+        }
+    }
+
+    @Test("signIn isolates remembered 2FA device tokens across servers/accounts and invalidates biometrics on UserKey rotation")
+    func signInRememberedTokenIsolationAndUserKeyRotation() async throws {
+        let hostA = "srv-a-\(UUID().uuidString.lowercased()).example.com"
+        let hostB = "srv-b-\(UUID().uuidString.lowercased()).example.com"
+        let (dir, engine, userKey1, protectedKey1) = try makeEngine(host: hostA)
+        let userKey2 = try SymmetricCryptoKey.random()
+        defer {
+            EngineMockURLProtocol.unregister(host: hostA)
+            EngineMockURLProtocol.unregister(host: hostB)
+            TempTestDirectory.remove(dir)
+            userKey1.erase()
+            userKey2.erase()
+        }
+
+        let password = "MasterPassword123!"
+        let mk = try KDF.deriveMasterKey(password: password, email: "alice@example.com", parameters: .pbkdf2(iterations: 5_000))
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let protectedKey2 = try userKey2.withLiveCombinedBytes { try SymmetricCrypto.encrypt(Data($0), using: stretched) }.stringValue
+
+        let seedAccount = StoredAccount(
+            id: "u-1",
+            email: "alice@example.com",
+            serverURL: "https://\(hostA)",
+            kdfConfig: .pbkdf2(iterations: 5_000),
+            protectedUserKey: protectedKey1,
+            biometricUnlockEnabled: true
+        )
+        try await engine.database.saveAccount(seedAccount)
+        try await engine.keychain.enableBiometricUnlock(userKey: userKey1)
+        try await engine.keychain.setRememberedDevice("secret-2fa-token-hostA")
+
+        let captureLock = NSLock()
+        nonisolated(unsafe) var hostBSawRememberedToken = false
+        nonisolated(unsafe) var hostASawRememberedToken = false
+
+        EngineMockURLProtocol.register(host: hostB) { req, body in
+            if req.url?.path.contains("/accounts/prelogin") == true {
+                return (200, Data(#"{"kdf":0,"kdfIterations":5000}"#.utf8))
+            }
+            if req.url?.path.contains("/connect/token") == true {
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("secret-2fa-token-hostA") {
+                    captureLock.withLock { hostBSawRememberedToken = true }
+                }
+                return (400, Data(#"{"TwoFactorProviders":[0]}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        // 1. Attempting signIn to a DIFFERENT server (hostB) must NOT send hostA's remembered 2FA token!
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await engine.signIn(serverURL: "https://\(hostB)", email: "alice@example.com", password: password)
+        }
+        #expect(captureLock.withLock { hostBSawRememberedToken } == false)
+        // And hostA's remembered token must NOT have been wiped by hostB's 2FA challenge!
+        #expect(try await engine.keychain.rememberedDevice() == "secret-2fa-token-hostA")
+
+        // 2. Same-user re-sign-in to hostA DOES send hostA's remembered token, and rotating `protectedUserKey`
+        // disables biometric unlock so the stale SE-wrapped key is purged!
+        EngineMockURLProtocol.register(host: hostA) { req, body in
+            if req.url?.path.contains("/accounts/prelogin") == true {
+                return (200, Data(#"{"kdf":0,"kdfIterations":5000}"#.utf8))
+            }
+            if req.url?.path.contains("/connect/token") == true {
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("secret-2fa-token-hostA") {
+                    captureLock.withLock { hostASawRememberedToken = true }
+                }
+                let json = """
+                {"access_token":"tok-rot","expires_in":3600,"token_type":"Bearer","refresh_token":"ref-rot","Key":"\(protectedKey2)"}
+                """
+                return (200, Data(json.utf8))
+            }
+            if req.url?.path.contains("/accounts/profile") == true {
+                let json = """
+                {"id":"u-1","email":"alice@example.com","name":"Alice","key":"\(protectedKey2)"}
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        let signedIn = try await engine.signIn(serverURL: "https://\(hostA)", email: "alice@example.com", password: password)
+        #expect(captureLock.withLock { hostASawRememberedToken } == true)
+        #expect(signedIn.biometricUnlockEnabled == false)
+        #expect(await engine.isBiometricUnlockAvailable() == false)
+        #expect(await engine.keychain.isBiometricUnlockEnabled() == false)
+    }
 }

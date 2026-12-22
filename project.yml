@@ -3,7 +3,6 @@
 name: OpenVault
 
 options:
-  bundleIdPrefix: dev.moooyo.openvault
   developmentLanguage: en
   deploymentTarget:
     iOS: "26.0"
@@ -17,9 +16,11 @@ packages:
 
 settings:
   base:
+    # Scripts/build.sh passes OPENVAULT_BUNDLE_ID and DEVELOPMENT_TEAM to xcodebuild.
     OPENVAULT_BUNDLE_ID: dev.moooyo.openvault
-    DEVELOPMENT_TEAM: "${OPENVAULT_DEVELOPMENT_TEAM}"
+    DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
     OPENVAULT_MACOS_APP_PROFILE: ""
     OPENVAULT_MACOS_AUTOFILL_PROFILE: ""
     OPENVAULT_IOS_APP_PROFILE: ""
@@ -28,7 +29,14 @@ settings:
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
-    SWIFT_STRICT_CONCURRENCY: complete
+  configs:
+    Release:
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: all
+      STRIP_SWIFT_SYMBOLS: YES
+      COPY_PHASE_STRIP: YES
 
 targetTemplates:
   AutoFillExtensionBase:
@@ -46,7 +54,6 @@ targets:
   OpenVaultAutoFill-macOS:
     templates: [AutoFillExtensionBase]
     platform: macOS
-    deploymentTarget: "26.0"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill
@@ -60,7 +67,6 @@ targets:
   OpenVault:
     type: application
     platform: macOS
-    deploymentTarget: "26.0"
     sources:
       - path: App/macOS/App
         excludes: [Info-macOS.plist]
@@ -73,7 +79,6 @@ targets:
       - target: OpenVaultAutoFill-macOS
         embed: true
         codeSign: true
-        removeHeaders: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)
@@ -89,7 +94,6 @@ targets:
   OpenVaultAutoFill-iOS:
     templates: [AutoFillExtensionBase]
     platform: iOS
-    deploymentTarget: "26.0"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill
@@ -103,7 +107,6 @@ targets:
   OpenVault-iOS:
     type: application
     platform: iOS
-    deploymentTarget: "26.0"
     sources:
       - path: App/iOS/App
         excludes: [Info-iOS.plist]
@@ -118,6 +121,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)
         PRODUCT_NAME: OpenVault
+        CODE_SIGN_IDENTITY: "Apple Development"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/iOS/App/Info-iOS.plist
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-iOS.entitlements
@@ -130,13 +134,11 @@ schemes:
     build:
       targets:
         OpenVault: all
-        OpenVaultAutoFill-macOS: all
     run:
       config: Debug
   OpenVault-iOS:
     build:
       targets:
         OpenVault-iOS: all
-        OpenVaultAutoFill-iOS: all
     run:
       config: Debug

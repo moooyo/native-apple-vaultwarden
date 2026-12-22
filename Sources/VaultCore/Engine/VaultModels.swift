@@ -49,9 +49,15 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
         if let cocoa = error as? CocoaError, cocoa.code == .fileReadTooLarge {
             return .attachmentTooLarge(maximumBytes: maximumAttachmentBytes)
         }
+        if let importError = error as? VaultImportError {
+            return .invalidInput(importError.localizedDescription)
+        }
         if let bridge = error as? SecurityBridgeError { return .securityBridge(bridge) }
         if let storage = error as? VaultStorageError { return .storage(storage.localizedDescription) }
-        if let crypto = error as? CryptoError { return .crypto(crypto.localizedDescription) }
+        if let crypto = error as? CryptoError {
+            if case .keyErased = crypto { return .locked }
+            return .crypto(crypto.localizedDescription)
+        }
         if let net = error as? NetworkingError {
             switch net {
             case .offline: return .offline
@@ -61,10 +67,13 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
                 return .twoFactorRequired(TwoFactorChallenge(providers: providers, webAuthnChallenge: webAuthn))
             case .invalidServerURL, .insecureScheme, .invalidPathComponent:
                 return .invalidInput(net.localizedDescription)
-            case .httpStatus(let code, let message, _):
+            case .responseTooLarge(let maxBytes):
+                return .attachmentTooLarge(maximumBytes: maxBytes)
+            case .httpStatus(let code, let message):
+                let redacted = message.map(LogRedaction.redact)
                 if code == 404 { return .itemNotFound }
-                if code == 409 { return .conflict(message ?? "Item was modified on another device. Sync and retry.") }
-                return .network(message ?? net.localizedDescription)
+                if code == 409 { return .conflict(redacted ?? "Item was modified on another device. Sync and retry.") }
+                return .network(redacted ?? net.localizedDescription)
             default:
                 return .network(net.localizedDescription)
             }

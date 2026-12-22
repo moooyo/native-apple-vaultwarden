@@ -451,4 +451,63 @@ struct SecretBoxAndSymmetricTests {
             #expect(Base64URL.decode(bad) == nil)
         }
     }
+
+    @Test("SymmetricCrypto short plaintexts (0...16 bytes) round-trip via decrypt, decryptToSecretBox, and decryptString")
+    func symmetricCryptoShortPlaintexts() throws {
+        let key = try SymmetricCryptoKey.random()
+        defer { key.erase() }
+
+        for length in 0...16 {
+            let payload = Data((0..<length).map { UInt8(0x61 + ($0 % 26)) })
+            let text = String(decoding: payload, as: UTF8.self)
+            let enc = try SymmetricCrypto.encrypt(text, using: key)
+            #expect(enc.ciphertext.count == ((length / 16) + 1) * 16)
+            #expect(try SymmetricCrypto.decrypt(enc, using: key) == payload)
+            #expect(try SymmetricCrypto.decryptString(enc, using: key) == text)
+            let box = try SymmetricCrypto.decryptToSecretBox(enc, using: key)
+            defer { box.erase() }
+            #expect(box.count == length)
+            let boxMatches = try box.withLiveBytes { Data($0) == payload }
+            #expect(boxMatches)
+        }
+    }
+
+    @Test("KeyStretch, SymmetricCryptoKey(combined:/taking:), and EncString leading-zero hardening")
+    func keyStretchAndEncStringHardening() throws {
+        // KeyStretch enforces 32-byte master key.
+        let shortMK = SecretBox(count: 16)
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try KeyStretch.stretchMasterKey(shortMK)
+        }
+
+        // SymmetricCryptoKey(combined:) throws keyErased on an already-erased SecretBox.
+        let erasedBox = SecretBox(count: 64)
+        erasedBox.erase()
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCryptoKey(combined: erasedBox)
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCryptoKey(taking: erasedBox)
+        }
+
+        // SymmetricCryptoKey(taking:) validates length and takes ownership cleanly.
+        let wrongLenBox = SecretBox(count: 32)
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try SymmetricCryptoKey(taking: wrongLenBox)
+        }
+        let raw64 = try SecureRandom.bytes(64)
+        let owned = SecretBox(copying: raw64)
+        let takenKey = try SymmetricCryptoKey(taking: owned)
+        let copiedKey = try SymmetricCryptoKey(combined: raw64)
+        #expect(takenKey == copiedKey)
+        takenKey.erase()
+        copiedKey.erase()
+
+        // EncString rejects non-canonical leading zeros in encryption type prefix.
+        for nonCanonical in ["02.Zm9v|Zm9v|Zm9v", "000.Zm9v|Zm9v", "00.Zm9v|Zm9v"] {
+            #expect(throws: CryptoError.invalidEncString) {
+                _ = try EncString(parsing: nonCanonical)
+            }
+        }
+    }
 }

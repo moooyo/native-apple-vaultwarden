@@ -184,39 +184,17 @@ public final class ItemEditViewModel {
     }
 
     public func generateStrongPassword() {
-        _ = generateLoginPassword()
-    }
-
-    public func removeURI(at index: Int) {
-        guard loginURIs.indices.contains(index) else { return }
-        loginURIs.remove(at: index)
-    }
-
-    public func removeCustomField(at index: Int) {
-        guard fields.indices.contains(index) else { return }
-        fields.remove(at: index)
-    }
-
-    public func textBinding<Sub>(
-        _ sub: WritableKeyPath<PlaintextCipher, Sub?>,
-        default defaultSub: @autoclosure @escaping () -> Sub,
-        _ field: WritableKeyPath<Sub, String?>
-    ) -> Binding<String> {
-        Binding(
-            get: { self.draft[keyPath: sub]?[keyPath: field] ?? "" },
-            set: { newValue in
-                var current = self.draft[keyPath: sub] ?? defaultSub()
-                current[keyPath: field] = newValue
-                self.draft[keyPath: sub] = current
-            }
-        )
+        let generated = (try? PasswordGenerator.generate(options: PasswordOptions(length: 20))) ?? UUID().uuidString
+        var login = draft.login ?? PlaintextLogin()
+        login.password = generated
+        draft.login = login
     }
 
     public private(set) var isSaving: Bool = false
     public var errorMessage: String?
 
     @ObservationIgnored
-    private let initialSnapshot: PlaintextCipher
+    private var initialSnapshot: PlaintextCipher
     @ObservationIgnored
     private var repromptPassword: String?
     @ObservationIgnored
@@ -305,15 +283,10 @@ public final class ItemEditViewModel {
     public func setType(_ newType: CipherType) {
         guard !isEditing else { return }
         draft.type = newType
-    }
-
-    @discardableResult
-    public func generateLoginPassword() -> String {
-        let generated = (try? PasswordGenerator.generate(options: PasswordOptions(length: 20))) ?? UUID().uuidString
-        var login = draft.login ?? PlaintextLogin()
-        login.password = generated
-        draft.login = login
-        return generated
+        if newType != .login {
+            loginURIs = []
+            cachedTOTPValidation = nil
+        }
     }
 
     public func applyScannedTOTP(_ raw: String) throws {
@@ -343,6 +316,7 @@ public final class ItemEditViewModel {
 
     @discardableResult
     public func save() async throws -> PlaintextCipher {
+        guard !isSaving else { throw VaultCoreError.cancelled }
         if let validationError {
             errorMessage = validationError.localizedDescription
             throw validationError
@@ -355,7 +329,12 @@ public final class ItemEditViewModel {
         let payload = materializedCipher()
         do {
             let result: PlaintextCipher
-            if isEditing, let id = payload.id {
+            if isEditing {
+                guard let id = payload.id else {
+                    let err = VaultCoreError.invalidInput("Cannot update an item without an identifier.")
+                    errorMessage = err.localizedDescription
+                    throw err
+                }
                 result = try await engine.updateCipher(id: id, draft: payload, repromptPassword: repromptPassword)
             } else {
                 result = try await engine.createCipher(payload)
@@ -369,11 +348,14 @@ public final class ItemEditViewModel {
     }
 
     public func clear() {
-        draft = PlaintextCipher(body: .defaultBody(for: draft.type), name: "")
+        let empty = PlaintextCipher(body: .defaultBody(for: draft.type), name: "")
+        draft = empty
         loginURIs = []
         fields = []
         repromptPassword = nil
         errorMessage = nil
+        cachedTOTPValidation = nil
+        initialSnapshot = Self.normalize(empty, uris: [], fields: [])
     }
 
     // MARK: - Normalization

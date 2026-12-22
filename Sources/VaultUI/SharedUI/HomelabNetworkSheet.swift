@@ -9,6 +9,8 @@ struct HomelabNetworkSheet: View {
         case preLogin(LoginViewModel)
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     private let mode: Mode
     private let onDismiss: () -> Void
 
@@ -29,6 +31,14 @@ struct HomelabNetworkSheet: View {
         self.onDismiss = onDismiss
     }
 
+    private var canSave: Bool {
+        guard !isSaving else { return false }
+        if shouldReplaceHeaders {
+            return !replacementHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return true
+    }
+
     var body: some View {
         Group {
             #if os(macOS)
@@ -46,6 +56,11 @@ struct HomelabNetworkSheet: View {
                 if let parsed = try? parseCustomHeadersText(loginVM.customHeadersText) {
                     activeHeaderNames = parsed.keys.sorted()
                 }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                replacementHeadersText = ""
             }
         }
         .onDisappear { replacementHeadersText = "" }
@@ -175,7 +190,7 @@ struct HomelabNetworkSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .disabled(isSaving)
+                .disabled(!canSave)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
@@ -184,8 +199,7 @@ struct HomelabNetworkSheet: View {
         .frame(width: 480, height: 320)
         .background(VaultTokens.Colors.groupedBackground)
     }
-    #endif
-
+    #else
     private var iosBody: some View {
         NavigationStack {
             Form {
@@ -250,11 +264,12 @@ struct HomelabNetworkSheet: View {
                             Text("Save", bundle: .module)
                         }
                     }
-                    .disabled(isSaving)
+                    .disabled(!canSave)
                 }
             }
         }
     }
+    #endif
 
     private func saveChanges() async {
         localError = nil
@@ -262,6 +277,14 @@ struct HomelabNetworkSheet: View {
         if shouldClearHeaders {
             headersPatch = [:]
         } else if shouldReplaceHeaders {
+            let trimmed = replacementHeadersText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                localError = String(
+                    localized: "Enter at least one header or choose Clear Custom Headers.",
+                    bundle: .module
+                )
+                return
+            }
             do {
                 headersPatch = try parseCustomHeadersText(replacementHeadersText)
             } catch {
@@ -272,24 +295,30 @@ struct HomelabNetworkSheet: View {
             headersPatch = nil
         }
 
-        let rawText = replacementHeadersText
-        replacementHeadersText = ""
-
         switch mode {
         case .accountSettings(let store):
-            guard let headersPatch else { onDismiss(); return }
+            guard let headersPatch else {
+                replacementHeadersText = ""
+                onDismiss()
+                return
+            }
             isSaving = true
             defer { isSaving = false }
             do {
                 try await store.engine.updateCustomHeaders(headersPatch)
+                replacementHeadersText = ""
                 onDismiss()
             } catch {
                 localError = VaultCoreError.map(error).localizedDescription
             }
 
         case .preLogin(let loginVM):
-            if shouldClearHeaders { loginVM.customHeadersText = "" }
-            else if shouldReplaceHeaders { loginVM.customHeadersText = rawText }
+            if shouldClearHeaders {
+                loginVM.customHeadersText = ""
+            } else if shouldReplaceHeaders {
+                loginVM.customHeadersText = replacementHeadersText
+            }
+            replacementHeadersText = ""
             onDismiss()
         }
     }

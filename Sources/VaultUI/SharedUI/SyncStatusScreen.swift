@@ -25,7 +25,7 @@ public struct SyncStatusScreen: View {
         Form {
             if let err = store.syncStatus.lastError, !err.isEmpty {
                 Section {
-                    ErrorBannerView(message: err, isInline: true) { Task { await store.refreshAll() } }
+                    ErrorBannerView(message: err, isInline: true) { Task { _ = await store.sync(forceFullSync: false) } }
                 }
             }
 

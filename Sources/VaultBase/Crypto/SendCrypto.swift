@@ -22,16 +22,13 @@ public enum SendCrypto {
                 info: Data("send".utf8),
                 outputByteCount: 64
             )
-            var raw = Data(count: 64)
-            defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
+            let box = SecretBox(count: 64)
             derived.withUnsafeBytes { src in
-                raw.withUnsafeMutableBytes { dst in
-                    if let s = src.baseAddress, let d = dst.baseAddress {
-                        d.copyMemory(from: s, byteCount: 64)
-                    }
+                box.withUnsafeMutableBytes { dst in
+                    dst.copyMemory(from: src)
                 }
             }
-            return try SymmetricCryptoKey(combined: raw)
+            return try SymmetricCryptoKey(taking: box)
         }
     }
 
@@ -39,8 +36,7 @@ public enum SendCrypto {
     public static func hashAccessPassword(_ password: String, sendKey: SecretBox) throws -> String {
         var passwordBytes = Array(password.utf8)
         defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        var output = SecretBox(count: 32)
-        defer { output.erase() }
+        let output = SecretBox(count: 32)
 
         try sendKey.withLiveBytes { saltBytes in
             guard saltBytes.count == rawKeyByteCount else { throw CryptoError.invalidKeyLength }
@@ -49,21 +45,18 @@ public enum SendCrypto {
                     password: pwBuf,
                     salt: saltBytes,
                     iterations: passwordPBKDF2Iterations,
-                    into: &output
+                    into: output
                 )
             }
         }
-        return try output.withLiveBytes { raw in
-            var copy = Data(raw)
-            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
-            return copy.base64EncodedString()
-        }
+        return try output.base64EncodedString()
     }
 
     /// Formats the canonical Bitwarden Send share URL (`<origin>/#/send/<accessID>/<b64urlKey>`).
     public static func shareURL(serverBaseURL: String, accessID: String, sendKey: SecretBox) throws -> String {
         let encodedKey = try sendKey.withLiveBytes { bytes in
-            Base64URL.encode(bytes)
+            guard bytes.count == rawKeyByteCount else { throw CryptoError.invalidKeyLength }
+            return Base64URL.encode(bytes)
         }
         let trimmedBase = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return "\(trimmedBase)/#/send/\(accessID)/\(encodedKey)"

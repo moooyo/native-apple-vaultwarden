@@ -6,6 +6,7 @@ import VaultBase
 public enum VaultStorageError: Error, LocalizedError, Sendable, Equatable {
     case directoryCreationFailed(String)
     case databaseOpenFailed(String)
+    case databaseSuspended
     case queryFailed(String)
     case encodingFailed(String)
     case decodingFailed(String)
@@ -14,6 +15,7 @@ public enum VaultStorageError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .directoryCreationFailed(let detail): return "Unable to prepare storage directory: \(detail)"
         case .databaseOpenFailed(let detail): return "Unable to open vault database: \(detail)"
+        case .databaseSuspended: return "Vault database is suspended while the app is in the background."
         case .queryFailed(let detail): return "Vault database operation failed: \(detail)"
         case .encodingFailed(let detail): return "Unable to encode vault record: \(detail)"
         case .decodingFailed(let detail): return "Unable to decode vault record: \(detail)"
@@ -195,6 +197,23 @@ public struct StoredAccount: Identifiable, Codable, Sendable, Equatable {
         self.lastSyncDate = lastSyncDate
         self.lastRevisionDate = lastRevisionDate
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.email = try c.decode(String.self, forKey: .email)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.serverURL = try c.decode(String.self, forKey: .serverURL)
+        self.kdfConfig = try c.decode(KdfParameters.self, forKey: .kdfConfig)
+        self.kdfSalt = try c.decodeIfPresent(String.self, forKey: .kdfSalt)
+        self.protectedUserKey = try c.decode(String.self, forKey: .protectedUserKey)
+        self.securityStamp = try c.decodeIfPresent(String.self, forKey: .securityStamp)
+        self.biometricUnlockEnabled = try c.decodeIfPresent(Bool.self, forKey: .biometricUnlockEnabled) ?? false
+        self.sessionStatus = try c.decodeIfPresent(AccountSessionStatus.self, forKey: .sessionStatus) ?? .active
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(timeIntervalSince1970: 0)
+        self.lastSyncDate = try c.decodeIfPresent(Date.self, forKey: .lastSyncDate)
+        self.lastRevisionDate = try c.decodeIfPresent(String.self, forKey: .lastRevisionDate)
+    }
 }
 
 /// E2EE encrypted password generator history entry (encrypted under `UserKey`).
@@ -266,5 +285,13 @@ public struct AccountLocalState: Codable, Sendable, Equatable {
         self.recentUse = recentUse
         self.generatorHistory = generatorHistory
         self.sshPublicIdentities = sshPublicIdentities
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.equivalentDomains = try c.decodeIfPresent([[String]].self, forKey: .equivalentDomains) ?? []
+        self.recentUse = try c.decodeIfPresent([String: Date].self, forKey: .recentUse) ?? [:]
+        self.generatorHistory = try c.decodeIfPresent([EncryptedGeneratorHistoryItem].self, forKey: .generatorHistory) ?? []
+        self.sshPublicIdentities = try c.decodeIfPresent([SSHPublicIdentityRecord].self, forKey: .sshPublicIdentities) ?? []
     }
 }

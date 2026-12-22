@@ -1,8 +1,8 @@
 import Foundation
+import os
 import VaultBase
 
 public enum AutoFillError: Error, LocalizedError, Sendable, Equatable {
-    case noAccount
     case locked
     case itemNotFound
     case invalidCredentialMaterial
@@ -16,7 +16,6 @@ public enum AutoFillError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .noAccount: return "Sign in to OpenVault first."
         case .locked: return "Unlock OpenVault to continue."
         case .itemNotFound: return "Matching credential was not found."
         case .invalidCredentialMaterial: return "Stored credential material is invalid or incomplete."
@@ -123,7 +122,14 @@ public struct EquivalentDomainMatcher: Sendable, Equatable {
         var map: [String: Set<Int>] = [:]
         for (idx, group) in groups.enumerated() {
             for raw in group {
-                if let norm = DomainNormalizer.normalizeURI(raw) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let norm = DomainNormalizer.normalizeURI(trimmed) else { continue }
+                if let scheme = AutoFillURIMatcher.explicitScheme(of: trimmed),
+                   AutoFillURIMatcher.isMobileAppScheme(scheme) {
+                    // Store mobile app URIs under their scheme-qualified key so they only bridge
+                    // across the mobile/web boundary when explicitly configured in a group.
+                    map["\(scheme)://\(norm.host)", default: []].insert(idx)
+                } else {
                     map[norm.registrableDomain, default: []].insert(idx)
                 }
             }
@@ -133,6 +139,10 @@ public struct EquivalentDomainMatcher: Sendable, Equatable {
 
     public func areEquivalent(_ a: String, _ b: String) -> Bool {
         if a == b { return true }
+        return areExplicitlyBridged(a, b)
+    }
+
+    func areExplicitlyBridged(_ a: String, _ b: String) -> Bool {
         guard let ga = domainToGroupIDs[a], let gb = domainToGroupIDs[b] else { return false }
         return !ga.isDisjoint(with: gb)
     }
@@ -144,74 +154,293 @@ public struct URIMatchResult: Sendable, Equatable {
 }
 
 public enum AutoFillURIMatcher {
+    private static let maxRegexCacheCount = 128
+    private static let regexCache = OSAllocatedUnfairLock<[String: NSRegularExpression?]>(initialState: [:])
+
     public static func bestMatch(
         in uris: [IndexedURI],
         queryRaw: String,
         queryNormalized: NormalizedDomain,
         equivalentDomains: EquivalentDomainMatcher
     ) -> URIMatchResult? {
-        let queryScheme = explicitScheme(of: queryRaw)
+        let trimmedQuery = queryRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return nil }
+
+        let queryScheme = explicitScheme(of: trimmedQuery)
         let queryHasScheme = queryScheme != nil
+        let queryIsMobile = isMobileAppScheme(queryScheme)
+        let queryPort = explicitNonDefaultPort(of: trimmedQuery, explicitScheme: queryScheme)
+        let normalizedQueryForCompare = normalizeSchemeAndHost(trimmedQuery, explicitScheme: queryScheme)
+        let queryEquivKey = queryIsMobile && queryScheme != nil
+            ? "\(queryScheme!)://\(queryNormalized.host)"
+            : queryNormalized.registrableDomain
+
         var registrableMatch: URIMatchResult?
 
         for entry in uris {
             let matchType = entry.matchType ?? .domain
             if matchType == .never { continue }
-            if queryScheme == "http", explicitScheme(of: entry.rawURI) == "https" { continue }
+
+            let trimmedEntry = entry.rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entryScheme = explicitScheme(of: trimmedEntry)
+            let entryIsMobile = isMobileAppScheme(entryScheme)
+
+            if queryScheme == "http", entryScheme == "https" { continue }
+
+            let crossSchemeMismatch = (entryIsMobile != queryIsMobile)
+                || (entryIsMobile && queryIsMobile && entryScheme != queryScheme)
 
             switch matchType {
             case .never:
                 continue
+
             case .domain:
                 guard let host = entry.host, let reg = entry.registrableDomain else { continue }
-                if host == queryNormalized.host { return URIMatchResult(host: host, isExactHost: true) }
+                if crossSchemeMismatch {
+                    let entryEquivKey = entryIsMobile && entryScheme != nil
+                        ? "\(entryScheme!)://\(host)"
+                        : reg
+                    if equivalentDomains.areExplicitlyBridged(entryEquivKey, queryEquivKey),
+                       registrableMatch == nil {
+                        registrableMatch = URIMatchResult(host: host, isExactHost: false)
+                    }
+                    continue
+                }
+                if host == queryNormalized.host {
+                    return URIMatchResult(host: host, isExactHost: true)
+                }
                 if (reg == queryNormalized.registrableDomain || equivalentDomains.areEquivalent(reg, queryNormalized.registrableDomain)),
                    registrableMatch == nil {
                     registrableMatch = URIMatchResult(host: host, isExactHost: false)
                 }
+
             case .host:
-                guard let host = entry.host, host == queryNormalized.host,
-                      explicitNonDefaultPort(of: entry.rawURI) == explicitNonDefaultPort(of: queryRaw) else { continue }
+                guard !crossSchemeMismatch,
+                      let host = entry.host,
+                      host == queryNormalized.host,
+                      explicitNonDefaultPort(of: trimmedEntry, explicitScheme: entryScheme) == queryPort else {
+                    continue
+                }
                 return URIMatchResult(host: host, isExactHost: true)
+
             case .startsWith:
-                guard let host = entry.host, host == queryNormalized.host else { continue }
+                guard !crossSchemeMismatch,
+                      let host = entry.host,
+                      host == queryNormalized.host else {
+                    continue
+                }
+                let entryPort = explicitNonDefaultPort(of: trimmedEntry, explicitScheme: entryScheme)
                 if queryHasScheme {
-                    if explicitNonDefaultPort(of: entry.rawURI) == explicitNonDefaultPort(of: queryRaw),
-                       !entry.rawURI.isEmpty, queryRaw.hasPrefix(entry.rawURI) {
+                    guard entryPort == queryPort, !trimmedEntry.isEmpty else { continue }
+                    let normalizedEntry = normalizeSchemeAndHost(trimmedEntry, explicitScheme: entryScheme)
+                    if normalizedQueryForCompare.hasPrefix(normalizedEntry) {
                         return URIMatchResult(host: host, isExactHost: true)
                     }
-                } else if explicitNonDefaultPort(of: entry.rawURI) == nil && explicitNonDefaultPort(of: queryRaw) == nil {
+                } else if entryPort == nil && queryPort == nil && !hasPathOrQueryConstraint(trimmedEntry, explicitScheme: entryScheme) {
                     return URIMatchResult(host: host, isExactHost: true)
                 }
+
             case .exact:
-                guard let host = entry.host else { continue }
+                guard !crossSchemeMismatch, let host = entry.host else { continue }
+                let entryPort = explicitNonDefaultPort(of: trimmedEntry, explicitScheme: entryScheme)
                 if queryHasScheme {
-                    if queryRaw == entry.rawURI { return URIMatchResult(host: host, isExactHost: host == queryNormalized.host) }
+                    let normalizedEntry = normalizeSchemeAndHost(trimmedEntry, explicitScheme: entryScheme)
+                    if normalizedQueryForCompare == normalizedEntry {
+                        return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
+                    }
                 } else if host == queryNormalized.host,
-                          explicitNonDefaultPort(of: entry.rawURI) == nil,
-                          explicitNonDefaultPort(of: queryRaw) == nil {
+                          entryPort == nil,
+                          queryPort == nil,
+                          !hasPathOrQueryConstraint(trimmedEntry, explicitScheme: entryScheme) {
                     return URIMatchResult(host: host, isExactHost: true)
                 }
+
             case .regex:
-                guard queryRaw.count <= 2048, !entry.rawURI.isEmpty, entry.rawURI.count <= 128,
-                      let regex = try? Regex(entry.rawURI).ignoresCase(),
-                      (try? regex.firstMatch(in: queryRaw)) != nil else { continue }
-                return URIMatchResult(host: entry.host ?? queryNormalized.host, isExactHost: true)
+                guard !crossSchemeMismatch,
+                      trimmedQuery.count <= 2048,
+                      let regex = compiledSafeRegex(for: trimmedEntry) else {
+                    continue
+                }
+                let range = NSRange(trimmedQuery.startIndex..<trimmedQuery.endIndex, in: trimmedQuery)
+                if regex.firstMatch(in: trimmedQuery, options: [], range: range) != nil {
+                    return URIMatchResult(host: entry.host ?? queryNormalized.host, isExactHost: true)
+                }
             }
         }
         return registrableMatch
     }
 
-    private static func explicitScheme(of raw: String) -> String? {
-        guard let idx = raw.range(of: "://")?.lowerBound else { return nil }
-        return raw[..<idx].lowercased()
+    static func isMobileAppScheme(_ scheme: String?) -> Bool {
+        scheme == "iosapp" || scheme == "androidapp"
     }
 
-    private static func explicitNonDefaultPort(of raw: String) -> Int? {
-        let candidate = raw.contains("://") ? raw : "https://\(raw)"
+    /// Extracts an RFC 3986 scheme only if `://` appears before the first `/`, `?`, or `#`.
+    static func explicitScheme(of raw: String) -> String? {
+        guard let range = raw.range(of: "://") else { return nil }
+        let prefix = raw[..<range.lowerBound]
+        guard let first = prefix.unicodeScalars.first,
+              (first.value >= 0x41 && first.value <= 0x5A) || (first.value >= 0x61 && first.value <= 0x7A) else {
+            return nil
+        }
+        for s in prefix.unicodeScalars {
+            let v = s.value
+            let valid = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || v == 0x2B || v == 0x2D || v == 0x2E // + - .
+            if !valid { return nil }
+        }
+        return prefix.lowercased()
+    }
+
+    private static func explicitNonDefaultPort(of raw: String, explicitScheme: String?) -> Int? {
+        let candidate = explicitScheme != nil ? raw : "https://\(raw)"
         guard let comps = URLComponents(string: candidate), let port = comps.port else { return nil }
         let scheme = comps.scheme?.lowercased()
         if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) { return nil }
         return port
+    }
+
+    /// Lowercases scheme and host while preserving path/query/fragment casing for `.startsWith`/`.exact`.
+    private static func normalizeSchemeAndHost(_ raw: String, explicitScheme: String?) -> String {
+        let candidate = explicitScheme != nil ? raw : "https://\(raw)"
+        guard var comps = URLComponents(string: candidate) else { return raw }
+        if let scheme = comps.scheme { comps.scheme = scheme.lowercased() }
+        if let host = comps.host { comps.host = host.lowercased() }
+        if (comps.scheme == "https" && comps.port == 443) || (comps.scheme == "http" && comps.port == 80) {
+            comps.port = nil
+        }
+        guard let formatted = comps.string else { return raw }
+        if explicitScheme == nil, formatted.hasPrefix("https://") {
+            return String(formatted.dropFirst("https://".count))
+        }
+        return formatted
+    }
+
+    private static func hasPathOrQueryConstraint(_ raw: String, explicitScheme: String?) -> Bool {
+        let candidate = explicitScheme != nil ? raw : "https://\(raw)"
+        guard let comps = URLComponents(string: candidate) else { return false }
+        if comps.percentEncodedQuery != nil || comps.percentEncodedFragment != nil { return true }
+        let path = comps.percentEncodedPath
+        return !path.isEmpty && path != "/"
+    }
+
+    /// Validates that a user-provided Bitwarden regex URI pattern is free of ReDoS-prone constructs
+    /// (backreferences, nested/overlapping quantifiers, repeated alternations, or chained wildcards).
+    public static func isSafeRegexPattern(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.count <= 128 else { return false }
+        let chars = Array(pattern.unicodeScalars)
+        var i = 0
+        var inCharClass = false
+        // Stack tracking whether each open `(` group contains a quantifier or alternation.
+        var groupHasQuantifierOrAlt: [Bool] = []
+        var unboundedWildcardCount = 0
+        var lastTokenWasQuantifier = false
+        var lastTokenWasGroupWithRisk = false
+
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" {
+                i += 1
+                guard i < chars.count else { return false }
+                let escaped = chars[i]
+                if !inCharClass {
+                    // Reject numeric backreferences (\1..\9) and named backreferences (\k<...>).
+                    if (escaped.value >= 0x31 && escaped.value <= 0x39) || escaped == "k" {
+                        return false
+                    }
+                    // Reject lookbehind / lookahead edge features if paired with quantifiers; escaped literals are fine.
+                }
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+                i += 1
+                continue
+            }
+
+            if inCharClass {
+                if c == "]" { inCharClass = false }
+                i += 1
+                continue
+            }
+
+            switch c {
+            case "[":
+                inCharClass = true
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+            case "(":
+                if groupHasQuantifierOrAlt.count >= 8 { return false }
+                groupHasQuantifierOrAlt.append(false)
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+            case ")":
+                guard let hadRisk = groupHasQuantifierOrAlt.popLast() else { return false }
+                if hadRisk && !groupHasQuantifierOrAlt.isEmpty {
+                    groupHasQuantifierOrAlt[groupHasQuantifierOrAlt.count - 1] = true
+                }
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = hadRisk
+            case "|":
+                if !groupHasQuantifierOrAlt.isEmpty {
+                    groupHasQuantifierOrAlt[groupHasQuantifierOrAlt.count - 1] = true
+                }
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+            case "*", "+", "{":
+                // Reject consecutive quantifiers (e.g., `++`, `*+`, `**`) and quantified groups containing
+                // inner quantifiers or alternations (e.g., `(a+)+`, `(a|aa)+`, `([a-z]+)*`).
+                if lastTokenWasQuantifier || lastTokenWasGroupWithRisk {
+                    return false
+                }
+                if c == "{" {
+                    // Validate bounded repetition `{m,n}` without huge upper bounds or unbounded `{m,}` on risky groups.
+                    var j = i + 1
+                    var digits = ""
+                    while j < chars.count && chars[j] != "}" {
+                        digits.unicodeScalars.append(chars[j])
+                        j += 1
+                    }
+                    guard j < chars.count else { return false }
+                    let parts = digits.split(separator: ",", omittingEmptySubsequences: false)
+                    for part in parts where !part.isEmpty {
+                        if let n = Int(part), n > 64 { return false }
+                    }
+                    i = j
+                }
+                if !groupHasQuantifierOrAlt.isEmpty {
+                    groupHasQuantifierOrAlt[groupHasQuantifierOrAlt.count - 1] = true
+                }
+                if i > 0 && chars[i - 1] == "." && (c == "*" || c == "+") {
+                    unboundedWildcardCount += 1
+                    if unboundedWildcardCount > 2 { return false }
+                }
+                lastTokenWasQuantifier = true
+                lastTokenWasGroupWithRisk = false
+            case "?":
+                // Lazy modifier (`*?`, `+?`) is allowed once, not repeated.
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+            default:
+                lastTokenWasQuantifier = false
+                lastTokenWasGroupWithRisk = false
+            }
+            i += 1
+        }
+        return !inCharClass && groupHasQuantifierOrAlt.isEmpty
+    }
+
+    private static func compiledSafeRegex(for pattern: String) -> NSRegularExpression? {
+        guard isSafeRegexPattern(pattern) else { return nil }
+        if let cached = regexCache.withLock({ $0[pattern] }) {
+            return cached
+        }
+        let compiled = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        regexCache.withLock { cache in
+            if cache.count >= maxRegexCacheCount {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[pattern] = compiled
+        }
+        return compiled
     }
 }

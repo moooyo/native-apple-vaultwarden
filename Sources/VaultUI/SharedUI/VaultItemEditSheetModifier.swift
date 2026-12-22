@@ -23,7 +23,9 @@ public extension View {
                 viewModel: active.viewModel,
                 onSaved: { saved in
                     active.viewModel.clear()
-                    token.wrappedValue = nil
+                    if token.wrappedValue?.id == active.id {
+                        token.wrappedValue = nil
+                    }
                     if let savedID = saved.id {
                         store.selectedCipherID = savedID
                     }
@@ -31,9 +33,16 @@ public extension View {
                 },
                 onCancel: {
                     active.viewModel.clear()
-                    token.wrappedValue = nil
+                    if token.wrappedValue?.id == active.id {
+                        token.wrappedValue = nil
+                    }
                 }
             )
+            .onDisappear {
+                if !active.viewModel.isSaving {
+                    active.viewModel.clear()
+                }
+            }
         }
     }
 }

@@ -181,7 +181,7 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
                 }
             }
 
-            for pk in item.passkeys where pk.hasValidPrivateKey {
+            for pk in item.passkeys where pk.hasValidPrivateKey && pk.isDiscoverable {
                 let userHandleBytes: Data
                 if let rawHandle = pk.userHandle,
                    let decoded = Data(base64Encoded: rawHandle) ?? Base64URL.decode(rawHandle) {
@@ -206,12 +206,63 @@ public final class SystemCredentialIdentityPublisher: CredentialIdentityPublishi
         return result
     }
 
+    /// Publishes `.URL` identifiers (preserving scheme, port, and path) for `https://`, `.host`,
+    /// `.startsWith`, and `.exact` URIs, `.domain` identifiers for bare/HTTP `.domain` URIs,
+    /// and excludes `androidapp://` and other non-web schemes from publication.
     private static func extractPublishableServices(from uris: [IndexedURI]) -> [String] {
         var services: [String] = []
         var seen = Set<String>()
-        for entry in uris where entry.matchType != .never {
-            guard let host = entry.host, !host.isEmpty else { continue }
-            if seen.insert(host).inserted { services.append(host) }
+        for entry in uris {
+            let matchType = entry.matchType ?? .domain
+            guard matchType != .never, matchType != .regex else { continue }
+
+            let trimmed = entry.rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let scheme = AutoFillURIMatcher.explicitScheme(of: trimmed)
+            if let scheme, scheme != "https" && scheme != "http" {
+                // Exclude `androidapp://`, `iosapp://`, and other non-web schemes from `.domain` / `.URL` publication.
+                continue
+            }
+
+            let publishAsURL = (scheme == "https")
+                || matchType == .host
+                || matchType == .startsWith
+                || matchType == .exact
+
+            if publishAsURL {
+                let candidate = scheme != nil ? trimmed : "https://\(trimmed)"
+                guard var comps = URLComponents(string: candidate),
+                      let rawScheme = comps.scheme?.lowercased(),
+                      rawScheme == "https" || rawScheme == "http",
+                      var rawHost = comps.host?.lowercased(), !rawHost.isEmpty else {
+                    continue
+                }
+                while rawHost.hasSuffix(".") { rawHost.removeLast() }
+                guard !rawHost.isEmpty else { continue }
+                comps.scheme = rawScheme
+                comps.host = rawHost
+                comps.user = nil
+                comps.password = nil
+                comps.fragment = nil
+                if (rawScheme == "https" && comps.port == 443) || (rawScheme == "http" && comps.port == 80) {
+                    comps.port = nil
+                }
+                if comps.percentEncodedPath == "/" {
+                    comps.percentEncodedPath = ""
+                }
+                if matchType != .exact {
+                    comps.query = nil
+                }
+                if let urlString = comps.string, seen.insert(urlString).inserted {
+                    services.append(urlString)
+                }
+            } else {
+                guard let host = entry.host, !host.isEmpty else { continue }
+                if seen.insert(host).inserted {
+                    services.append(host)
+                }
+            }
         }
         return services
     }

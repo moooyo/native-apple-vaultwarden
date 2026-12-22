@@ -71,7 +71,7 @@ public struct CipherResponse: Codable, Sendable, Equatable {
         self.archivedDate = archivedDate
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable {
+    enum CodingKeys: String, CodingKey {
         case id
         case organizationId
         case folderId
@@ -161,6 +161,17 @@ public struct LoginUriModel: Codable, Sendable, Equatable {
         self.uri = uri
         self.match = match
         self.uriChecksum = uriChecksum
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.uri = try container.decodeIfPresent(EncString.self, forKey: .uri)
+        if let rawMatch = try container.decodeIfPresent(Int.self, forKey: .match) {
+            self.match = UriMatchType(rawValue: rawMatch)
+        } else {
+            self.match = nil
+        }
+        self.uriChecksum = try container.decodeIfPresent(EncString.self, forKey: .uriChecksum)
     }
 }
 
@@ -419,6 +430,16 @@ public struct SecureNoteModel: Codable, Sendable, Equatable, Hashable {
     public init(type: SecureNoteType = .generic) {
         self.type = type
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let raw = try container.decodeIfPresent(Int.self, forKey: .type),
+           let parsed = SecureNoteType(rawValue: raw) {
+            self.type = parsed
+        } else {
+            self.type = .generic
+        }
+    }
 }
 
 /// SSH key sub-payload parameterized by field representation.
@@ -490,7 +511,20 @@ public struct FieldPayload<Field: Sendable & Equatable>: Sendable, Equatable {
     }
 }
 
-extension FieldPayload: Codable where Field == EncString {}
+extension FieldPayload: Codable where Field == EncString {
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let rawType = try container.decodeIfPresent(Int.self, forKey: .type),
+           let parsed = FieldType(rawValue: rawType) {
+            self.type = parsed
+        } else {
+            self.type = .text
+        }
+        self.name = try container.decodeIfPresent(EncString.self, forKey: .name)
+        self.value = try container.decodeIfPresent(EncString.self, forKey: .value)
+        self.linkedID = try container.decodeIfPresent(Int.self, forKey: .linkedID)
+    }
+}
 extension FieldPayload: Hashable where Field: Hashable {}
 public typealias FieldModel = FieldPayload<EncString>
 

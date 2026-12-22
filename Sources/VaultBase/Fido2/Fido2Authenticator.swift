@@ -156,9 +156,9 @@ public enum Fido2Authenticator {
     /// Performs a WebAuthn registration ceremony, generating a fresh key for `request.algorithm`
     /// and returning a `fmt = "none"` CBOR attestation object.
     public static func register(_ request: RegistrationRequest) throws -> RegistrationResult {
-        try validateRegistrationInputs(request)
+        let normalizedRPID = try validateRegistrationInputs(request)
         let key = try CredentialKey.generate(algorithm: request.algorithm)
-        return try register(request, key: key)
+        return try registerValidated(request, normalizedRPID: normalizedRPID, key: key)
     }
 
     /// Performs a WebAuthn registration ceremony using a caller-provided `CredentialKey`.
@@ -166,16 +166,23 @@ public enum Fido2Authenticator {
         _ request: RegistrationRequest,
         key: CredentialKey
     ) throws -> RegistrationResult {
-        try validateRegistrationInputs(request)
+        let normalizedRPID = try validateRegistrationInputs(request)
         guard key.algorithm == request.algorithm else {
             throw Fido2Error.algorithmMismatch(expected: request.algorithm, actual: key.algorithm)
         }
+        return try registerValidated(request, normalizedRPID: normalizedRPID, key: key)
+    }
 
+    private static func registerValidated(
+        _ request: RegistrationRequest,
+        normalizedRPID: String,
+        key: CredentialKey
+    ) throws -> RegistrationResult {
         let coseKey = key.cosePublicKey
         let cosePublicKeyBytes = try coseKey.encoded()
 
-        let attestedCredentialData = try AuthenticatorData.AttestedCredentialData(
-            aaguid: request.aaguid,
+        let attestedCredentialData = AuthenticatorData.AttestedCredentialData(
+            validatedAAGUID: request.aaguid,
             credentialId: request.credentialId,
             cosePublicKey: coseKey
         )
@@ -192,12 +199,12 @@ public enum Fido2Authenticator {
         }
 
         let authData = try AuthenticatorData(
-            rpId: request.rpId,
+            rpId: normalizedRPID,
             flags: flags,
             signCount: request.signCount,
             attestedCredentialData: attestedCredentialData
         )
-        let authDataBytes = try authData.encoded()
+        let authDataBytes = authData.encoded(preencodedCOSEKey: cosePublicKeyBytes)
 
         let attestationObject = CBOR.map([
             .text("fmt"): .text("none"),
@@ -218,7 +225,7 @@ public enum Fido2Authenticator {
     /// Performs a WebAuthn assertion ceremony, computing the next signature counter,
     /// building `authenticatorData`, and signing `authenticatorData || clientDataHash`.
     public static func assert(_ request: AssertionRequest) throws -> AssertionResult {
-        guard !request.rpId.isEmpty else {
+        guard let normalizedRPID = DomainNormalizer.normalizeRPID(request.rpId) else {
             throw Fido2Error.invalidRelyingPartyID
         }
         guard request.clientDataHash.count == 32 else {
@@ -239,7 +246,7 @@ public enum Fido2Authenticator {
         }
 
         let authData = try AuthenticatorData(
-            rpId: request.rpId,
+            rpId: normalizedRPID,
             flags: flags,
             signCount: signCount,
             attestedCredentialData: nil
@@ -260,8 +267,8 @@ public enum Fido2Authenticator {
         )
     }
 
-    private static func validateRegistrationInputs(_ request: RegistrationRequest) throws {
-        guard !request.rpId.isEmpty else {
+    private static func validateRegistrationInputs(_ request: RegistrationRequest) throws -> String {
+        guard let normalizedRPID = DomainNormalizer.normalizeRPID(request.rpId) else {
             throw Fido2Error.invalidRelyingPartyID
         }
         guard request.clientDataHash.count == 32 else {
@@ -276,5 +283,6 @@ public enum Fido2Authenticator {
         if request.backupState && !request.backupEligible {
             throw Fido2Error.invalidFlags
         }
+        return normalizedRPID
     }
 }

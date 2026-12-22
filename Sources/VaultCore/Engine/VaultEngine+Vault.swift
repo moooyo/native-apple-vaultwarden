@@ -58,6 +58,66 @@ extension VaultEngine {
         draft.body = .login(login)
     }
 
+    /// Shared multipart upload staging helper used by both `uploadAttachment` and `createFileSend`.
+    /// Encrypts directly into a single multipart-framed temp file off the serial write barrier.
+    static func stageEncryptedMultipartUpload(
+        from fileURL: URL,
+        using contentKey: SymmetricCryptoKey,
+        maximumBytes: Int,
+        prefix: String
+    ) async throws -> (multipartURL: URL, boundary: String, encryptedByteCount: Int) {
+        let boundary = BitwardenAPIClient.makeMultipartBoundary()
+        let multipartURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).multipart")
+        let keyCopy = contentKey.isolatedCopy()
+        do {
+            let encryptedByteCount: Int = try await offloadBlocking {
+                defer { keyCopy.erase() }
+                let didStartScope = fileURL.startAccessingSecurityScopedResource()
+                defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
+                let input = try FileHandle(forReadingFrom: fileURL)
+                defer { try? input.close() }
+                guard FileManager.default.createFile(
+                    atPath: multipartURL.path,
+                    contents: nil,
+                    attributes: [.posixPermissions: 0o600]
+                ) else {
+                    throw VaultCoreError.storage("Unable to create temporary upload staging file.")
+                }
+                let output = try FileHandle(forWritingTo: multipartURL)
+                defer { try? output.close() }
+                try output.write(contentsOf: BitwardenAPIClient.multipartHeader(boundary: boundary))
+                let byteCount = try AttachmentFileCrypto.writeEncryptedFile(
+                    from: input,
+                    to: output,
+                    using: keyCopy,
+                    maximumBytes: maximumBytes
+                )
+                try output.write(contentsOf: BitwardenAPIClient.multipartTrailer(boundary: boundary))
+                return byteCount
+            }
+            return (multipartURL, boundary, encryptedByteCount)
+        } catch {
+            keyCopy.erase()
+            try? FileManager.default.removeItem(at: multipartURL)
+            throw error
+        }
+    }
+
+    static func sanitizeDownloadFileName(_ raw: String) -> String {
+        let cleaned = String(raw.unicodeScalars.filter { s in
+            let v = s.value
+            return v >= 0x20 && v != 0x7F
+        })
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "\\", with: "_")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "attachment"
+        }
+        return cleaned
+    }
+
     // MARK: - Cipher CRUD
 
     @discardableResult
@@ -67,6 +127,7 @@ extension VaultEngine {
             let created = try await client.createCipher(request)
             try requireEpoch(expectedEpoch)
             try await commitCipherAtomically(created, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            try requireEpoch(expectedEpoch)
             return try VaultCrypto.decryptCipher(created, using: userKey)
         }
     }
@@ -79,6 +140,7 @@ extension VaultEngine {
     ) async throws -> PlaintextCipher {
         try await runSerialized { _, userKey, expectedEpoch, client in
             guard let existing = try await database.cipher(id: id) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
             try requireEpoch(expectedEpoch)
 
@@ -103,6 +165,7 @@ extension VaultEngine {
             let updated = try await client.updateCipher(id: id, request: request)
             try requireEpoch(expectedEpoch)
             try await commitCipherAtomically(updated, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            try requireEpoch(expectedEpoch)
             return try VaultCrypto.decryptCipher(updated, using: userKey)
         }
     }
@@ -138,6 +201,7 @@ extension VaultEngine {
     ) async throws -> VaultItemIndex {
         try await runSerialized { _, userKey, expectedEpoch, client in
             guard let existing = try await database.cipher(id: id) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             var request = CipherRequest(from: existing)
             mutateRequest(&request, existing)
             let updated = try await client.updateCipher(id: id, request: request)
@@ -159,25 +223,55 @@ extension VaultEngine {
             let previousIndex = cachedItemsByID[id]
             lastLoadedDBRevision = dbRev
             cachedItemsByID[id] = nextIndex
-            if recalculateFolders { recalculateFolderCounts() }
+            if recalculateFolders {
+                adjustFolderCounts(oldItem: previousIndex, newItem: nextIndex)
+            }
             projectionRevision &+= 1
             emit(.vaultChanged)
             if publishIdentities {
-                await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nextIndex)
+                await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nextIndex, expectedEpoch: expectedEpoch)
             }
             return nextIndex
         }
     }
 
+    private static func markSoftDeleted(_ existing: CipherResponse, at now: Date) -> CipherResponse {
+        CipherResponse(
+            id: existing.id,
+            organizationId: existing.organizationId,
+            folderId: existing.folderId,
+            type: existing.type,
+            name: existing.name,
+            notes: existing.notes,
+            favorite: existing.favorite,
+            reprompt: existing.reprompt,
+            login: existing.login,
+            card: existing.card,
+            identity: existing.identity,
+            secureNote: existing.secureNote,
+            sshKey: existing.sshKey,
+            fields: existing.fields,
+            attachments: existing.attachments,
+            passwordHistory: existing.passwordHistory,
+            key: existing.key,
+            revisionDate: now,
+            creationDate: existing.creationDate,
+            deletedDate: now,
+            archivedDate: existing.archivedDate
+        )
+    }
+
     public func softDeleteCipher(id: String, repromptPassword: String? = nil) async throws {
         try await runSerialized { _, userKey, expectedEpoch, client in
-            guard var existing = try await database.cipher(id: id) else { throw VaultCoreError.itemNotFound }
+            guard let existing = try await database.cipher(id: id) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+            try requireEpoch(expectedEpoch)
             try await client.softDeleteCipher(id: id)
             try requireEpoch(expectedEpoch)
 
-            existing.deletedDate = Date()
-            try await commitCipherAtomically(existing, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            let updated = Self.markSoftDeleted(existing, at: Date())
+            try await commitCipherAtomically(updated, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
         }
     }
 
@@ -208,7 +302,9 @@ extension VaultEngine {
     public func deleteCipherPermanently(id: String, repromptPassword: String? = nil) async throws {
         try await runSerialized { _, _, expectedEpoch, client in
             if let existing = try await database.cipher(id: id) {
+                try requireEpoch(expectedEpoch)
                 try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+                try requireEpoch(expectedEpoch)
             }
             try await client.deleteCipher(id: id)
             try requireEpoch(expectedEpoch)
@@ -217,11 +313,11 @@ extension VaultEngine {
             try requireEpoch(expectedEpoch)
             lastLoadedDBRevision = dbRev
             let previousIndex = cachedItemsByID.removeValue(forKey: id)
-            recalculateFolderCounts()
+            adjustFolderCounts(oldItem: previousIndex, newItem: nil)
             projectionRevision &+= 1
             emit(.vaultChanged)
-            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nil)
-            if wasSSH { await sshAgentManager.refreshPublicIdentities() }
+            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nil, expectedEpoch: expectedEpoch)
+            if wasSSH, epoch == expectedEpoch { await sshAgentManager.refreshPublicIdentities() }
         }
     }
 
@@ -246,24 +342,59 @@ extension VaultEngine {
     public func bulkSoftDeleteCiphers(ids: [String], repromptPassword: String? = nil) async throws {
         guard !ids.isEmpty else { return }
         try await runSerialized { _, userKey, expectedEpoch, client in
-            var targets: [CipherResponse] = []
-            targets.reserveCapacity(ids.count)
-            var needsReprompt = false
-            for id in ids {
-                if let existing = try await database.cipher(id: id) {
-                    if existing.reprompt != 0 { needsReprompt = true }
-                    targets.append(existing)
-                }
-            }
-            if needsReprompt {
+            let fetched = try await database.ciphers(ids: ids)
+            try requireEpoch(expectedEpoch)
+            let byID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
+            let targets = ids.compactMap { byID[$0] }
+            guard !targets.isEmpty else { return }
+
+            if targets.contains(where: { $0.reprompt != 0 }) {
                 try await requireRepromptIfNeeded(reprompt: 1, password: repromptPassword)
                 try requireEpoch(expectedEpoch)
             }
-            for var existing in targets {
-                try await client.softDeleteCipher(id: existing.id)
-                try requireEpoch(expectedEpoch)
-                existing.deletedDate = Date()
-                try await commitCipherAtomically(existing, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+
+            var succeeded: [CipherResponse] = []
+            succeeded.reserveCapacity(targets.count)
+            var failureError: Error?
+
+            for existing in targets {
+                do {
+                    try await client.softDeleteCipher(id: existing.id)
+                    try requireEpoch(expectedEpoch)
+                    succeeded.append(Self.markSoftDeleted(existing, at: Date()))
+                } catch {
+                    failureError = error
+                    break
+                }
+            }
+
+            if !succeeded.isEmpty {
+                let dbRev = try await database.upsertCiphers(succeeded)
+                if epoch == expectedEpoch, unlockedUserKey != nil {
+                    lastLoadedDBRevision = dbRev
+                    var oldItems: [VaultItemIndex] = []
+                    var newItems: [VaultItemIndex] = []
+                    var hadSSH = false
+                    for cipher in succeeded {
+                        if let prev = cachedItemsByID[cipher.id] { oldItems.append(prev) }
+                        if cipher.type == .sshKey { hadSSH = true }
+                        if let idx = try? VaultCrypto.buildItemIndex(from: cipher, using: userKey) {
+                            cachedItemsByID[cipher.id] = idx
+                            newItems.append(idx)
+                        } else {
+                            cachedItemsByID.removeValue(forKey: cipher.id)
+                        }
+                    }
+                    recalculateFolderCounts()
+                    projectionRevision &+= 1
+                    emit(.vaultChanged)
+                    await publishCredentialIdentityBatchDelta(oldItems: oldItems, newItems: newItems, expectedEpoch: expectedEpoch)
+                    if hadSSH, epoch == expectedEpoch { await sshAgentManager.refreshPublicIdentities() }
+                }
+            }
+
+            if let failureError {
+                throw failureError
             }
         }
     }
@@ -271,32 +402,51 @@ extension VaultEngine {
     public func bulkDeleteCiphersPermanently(ids: [String], repromptPassword: String? = nil) async throws {
         guard !ids.isEmpty else { return }
         try await runSerialized { _, _, expectedEpoch, client in
-            var needsReprompt = false
-            for id in ids {
-                if let existing = try await database.cipher(id: id), existing.reprompt != 0 {
-                    needsReprompt = true
-                    break
-                }
-            }
-            if needsReprompt {
+            let fetched = try await database.ciphers(ids: ids)
+            try requireEpoch(expectedEpoch)
+            if fetched.contains(where: { $0.reprompt != 0 }) {
                 try await requireRepromptIfNeeded(reprompt: 1, password: repromptPassword)
                 try requireEpoch(expectedEpoch)
             }
-            var hadSSH = false
+
+            var deletedIDs: [String] = []
+            deletedIDs.reserveCapacity(ids.count)
+            var failureError: Error?
+
             for id in ids {
-                try await client.deleteCipher(id: id)
-                try requireEpoch(expectedEpoch)
-                if cachedItemsByID[id]?.type == .sshKey { hadSSH = true }
-                let dbRev = try await database.deleteCipher(id: id)
-                try requireEpoch(expectedEpoch)
-                lastLoadedDBRevision = dbRev
-                let previousIndex = cachedItemsByID.removeValue(forKey: id)
-                await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: nil)
+                do {
+                    try await client.deleteCipher(id: id)
+                    try requireEpoch(expectedEpoch)
+                    deletedIDs.append(id)
+                } catch {
+                    failureError = error
+                    break
+                }
             }
-            recalculateFolderCounts()
-            projectionRevision &+= 1
-            emit(.vaultChanged)
-            if hadSSH { await sshAgentManager.refreshPublicIdentities() }
+
+            if !deletedIDs.isEmpty {
+                let dbRev = try await database.deleteCiphers(ids: deletedIDs)
+                if epoch == expectedEpoch, unlockedUserKey != nil {
+                    lastLoadedDBRevision = dbRev
+                    var oldItems: [VaultItemIndex] = []
+                    var hadSSH = false
+                    for id in deletedIDs {
+                        if let prev = cachedItemsByID.removeValue(forKey: id) {
+                            oldItems.append(prev)
+                            if prev.type == .sshKey { hadSSH = true }
+                        }
+                    }
+                    recalculateFolderCounts()
+                    projectionRevision &+= 1
+                    emit(.vaultChanged)
+                    await publishCredentialIdentityBatchDelta(oldItems: oldItems, newItems: [], expectedEpoch: expectedEpoch)
+                    if hadSSH, epoch == expectedEpoch { await sshAgentManager.refreshPublicIdentities() }
+                }
+            }
+
+            if let failureError {
+                throw failureError
+            }
         }
     }
 
@@ -304,6 +454,7 @@ extension VaultEngine {
     public func deletePasskey(cipherID: String, credentialID: String, repromptPassword: String? = nil) async throws -> PlaintextCipher {
         try await runSerialized { _, userKey, expectedEpoch, client in
             guard let existing = try await database.cipher(id: cipherID) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
             try requireEpoch(expectedEpoch)
 
@@ -325,6 +476,7 @@ extension VaultEngine {
             let updated = try await client.updateCipher(id: cipherID, request: request)
             try requireEpoch(expectedEpoch)
             try await commitCipherAtomically(updated, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: true)
+            try requireEpoch(expectedEpoch)
             return try VaultCrypto.decryptCipher(updated, using: userKey)
         }
     }
@@ -338,8 +490,9 @@ extension VaultEngine {
         return try await runSerialized { _, userKey, expectedEpoch, client in
             let created = try await client.createFolder(try VaultCrypto.encryptFolderName(trimmed, using: userKey))
             try requireEpoch(expectedEpoch)
-            try await database.upsertFolder(created)
-            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let dbRev = try await database.upsertFolder(created)
+            try requireEpoch(expectedEpoch)
+            lastLoadedDBRevision = dbRev
             let summary = VaultCrypto.decryptFolder(created, itemCount: 0, using: userKey)
             cachedFolders.append(summary)
             cachedFolders.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -356,8 +509,9 @@ extension VaultEngine {
         return try await runSerialized { _, userKey, expectedEpoch, client in
             let updated = try await client.updateFolder(id: id, request: try VaultCrypto.encryptFolderName(trimmed, using: userKey))
             try requireEpoch(expectedEpoch)
-            try await database.upsertFolder(updated)
-            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let dbRev = try await database.upsertFolder(updated)
+            try requireEpoch(expectedEpoch)
+            lastLoadedDBRevision = dbRev
             let existingCount = cachedFolders.first(where: { $0.id == id })?.itemCount ?? 0
             let summary = VaultCrypto.decryptFolder(updated, itemCount: existingCount, using: userKey)
             cachedFolders.removeAll { $0.id == id }
@@ -373,8 +527,9 @@ extension VaultEngine {
         try await runSerialized { _, _, expectedEpoch, client in
             try await client.deleteFolder(id: id)
             try requireEpoch(expectedEpoch)
-            try await database.deleteFolder(id: id)
-            lastLoadedDBRevision = (try? await database.localMutationRevision()) ?? lastLoadedDBRevision
+            let dbRev = try await database.deleteFolder(id: id)
+            try requireEpoch(expectedEpoch)
+            lastLoadedDBRevision = dbRev
             cachedFolders.removeAll { $0.id == id }
             for (cipherID, var item) in cachedItemsByID where item.folderID == id {
                 item.folderID = nil
@@ -385,7 +540,7 @@ extension VaultEngine {
         }
     }
 
-    // MARK: - Live TOTP Codes (Targeted Batch SQLite Query)
+    // MARK: - Live TOTP Codes (Targeted Batch SQLite Query + Offloaded Decryption)
 
     public func totpCodes(at date: Date = Date()) async throws -> [TOTPCodeSnapshot] {
         let (_, userKey, expectedEpoch) = try requireUnlocked()
@@ -404,38 +559,59 @@ extension VaultEngine {
             loginCiphersByID = [:]
         }
 
-        var results: [TOTPCodeSnapshot] = []
-        results.reserveCapacity(eligible.count)
-        for item in eligible {
-            let primaryHost = item.uris.first?.host ?? item.domains.first
-            let primaryURL = item.uris.first?.rawURI
-            let lastUsed = recentUseCache[item.id]
-            if item.reprompt != 0 {
-                let rem = 30 - (Int(floor(date.timeIntervalSince1970)) % 30)
-                let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
-                results.append(TOTPCodeSnapshot(
-                    cipherID: item.id, name: item.name, subtitle: item.subtitle,
-                    primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
-                    reprompt: item.reprompt, code: nil, nextCode: nil, period: 30,
-                    remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
-                ))
-                continue
+        let recentUseSnapshot = recentUseCache
+        let keyCopy = userKey.isolatedCopy()
+        let results: [TOTPCodeSnapshot]
+        do {
+            results = try await offloadBlocking {
+                defer { keyCopy.erase() }
+                var out: [TOTPCodeSnapshot] = []
+                out.reserveCapacity(eligible.count)
+                for item in eligible {
+                    let primaryHost = item.uris.first?.host ?? item.domains.first
+                    let primaryURL = item.uris.first?.rawURI
+                    let lastUsed = recentUseSnapshot[item.id]
+                    if item.reprompt != 0 {
+                        let rem = 30 - (Int(floor(date.timeIntervalSince1970)) % 30)
+                        let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
+                        out.append(TOTPCodeSnapshot(
+                            cipherID: item.id, name: item.name, subtitle: item.subtitle,
+                            primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
+                            reprompt: item.reprompt, code: nil, nextCode: nil, period: 30,
+                            remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
+                        ))
+                        continue
+                    }
+                    guard let raw = loginCiphersByID[item.id] else { continue }
+                    let secret: String?
+                    do {
+                        secret = try VaultCrypto.decryptLoginTOTP(raw, using: keyCopy)
+                    } catch CryptoError.keyErased {
+                        throw CryptoError.keyErased
+                    } catch {
+                        // Skip a single corrupt cipher rather than failing the entire Authenticator screen.
+                        continue
+                    }
+                    guard let secret, var cfg = try? TOTP.parse(secret) else { continue }
+                    defer { cfg.eraseSecret() }
+                    let code = TOTP.code(for: cfg, at: date)
+                    let rem = TOTP.secondsRemaining(for: cfg, at: date)
+                    let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
+                    let nextCode = TOTP.code(for: cfg, at: exp)
+                    out.append(TOTPCodeSnapshot(
+                        cipherID: item.id, name: item.name, subtitle: item.subtitle,
+                        primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
+                        reprompt: 0, code: code, nextCode: nextCode, period: cfg.period,
+                        remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
+                    ))
+                }
+                return out
             }
-            guard let raw = loginCiphersByID[item.id],
-                  let secret = try VaultCrypto.decryptLoginTOTP(raw, using: userKey),
-                  var cfg = try? TOTP.parse(secret) else { continue }
-            defer { cfg.eraseSecret() }
-            let code = TOTP.code(for: cfg, at: date)
-            let rem = TOTP.secondsRemaining(for: cfg, at: date)
-            let exp = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970) + TimeInterval(rem))
-            let nextCode = TOTP.code(for: cfg, at: exp)
-            results.append(TOTPCodeSnapshot(
-                cipherID: item.id, name: item.name, subtitle: item.subtitle,
-                primaryWebsiteHost: primaryHost, primaryWebsiteURL: primaryURL,
-                reprompt: 0, code: code, nextCode: nextCode, period: cfg.period,
-                remainingSeconds: rem, expirationDate: exp, lastUsedDate: lastUsed
-            ))
+        } catch {
+            keyCopy.erase()
+            throw VaultCoreError.map(error)
         }
+        try requireEpoch(expectedEpoch)
         return results
     }
 
@@ -481,54 +657,60 @@ extension VaultEngine {
 
     @discardableResult
     public func recordGeneratedPassword(_ value: String, mode: String? = nil) async throws -> [GeneratorHistoryItem] {
-        let (_, userKey, expectedEpoch) = try requireUnlocked()
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return try await generatorHistory() }
+        try await withSerialBarrier {
+            let (_, userKey, expectedEpoch) = try requireUnlocked()
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return try await generatorHistory() }
 
-        // Decrypt existing history once outside the SQLite write transaction so crypto never holds the DB lock.
-        let currentState = try await database.loadLocalState()
-        try requireEpoch(expectedEpoch)
-        var duplicateIDs: Set<String> = []
-        var decryptedExisting: [GeneratorHistoryItem] = []
-        decryptedExisting.reserveCapacity(currentState.generatorHistory.count + 1)
-        for entry in currentState.generatorHistory {
-            guard let plain = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey),
-                  !plain.isEmpty else { continue }
-            if plain == trimmed {
-                duplicateIDs.insert(entry.id)
-            } else {
-                decryptedExisting.append(GeneratorHistoryItem(id: entry.id, value: plain, createdAt: entry.createdAt, mode: entry.mode))
+            // Decrypt existing history once outside the SQLite write transaction so crypto never holds the DB lock.
+            let currentState = try await database.loadLocalState()
+            try requireEpoch(expectedEpoch)
+            var duplicateIDs: Set<String> = []
+            var decryptedExisting: [GeneratorHistoryItem] = []
+            decryptedExisting.reserveCapacity(currentState.generatorHistory.count + 1)
+            for entry in currentState.generatorHistory {
+                guard let plain = try? SymmetricCrypto.decryptString(entry.encryptedValue, using: userKey),
+                      !plain.isEmpty else { continue }
+                if plain == trimmed {
+                    duplicateIDs.insert(entry.id)
+                } else {
+                    decryptedExisting.append(GeneratorHistoryItem(id: entry.id, value: plain, createdAt: entry.createdAt, mode: entry.mode))
+                }
             }
-        }
-        let newEntry = EncryptedGeneratorHistoryItem(
-            encryptedValue: try SymmetricCrypto.encrypt(trimmed, using: userKey),
-            mode: mode
-        )
+            let newEntry = EncryptedGeneratorHistoryItem(
+                encryptedValue: try SymmetricCrypto.encrypt(trimmed, using: userKey),
+                mode: mode
+            )
 
-        let idsToRemove = duplicateIDs
-        let updatedState = try await database.mutateLocalState { state in
-            if !idsToRemove.isEmpty {
-                state.generatorHistory.removeAll { idsToRemove.contains($0.id) }
+            let idsToRemove = duplicateIDs
+            let updatedState = try await database.mutateLocalState { state in
+                if !idsToRemove.isEmpty {
+                    state.generatorHistory.removeAll { idsToRemove.contains($0.id) }
+                }
+                state.generatorHistory.insert(newEntry, at: 0)
             }
-            state.generatorHistory.insert(newEntry, at: 0)
+            try requireEpoch(expectedEpoch)
+            let allowedIDs = Set(updatedState.generatorHistory.map(\.id))
+            var result = [GeneratorHistoryItem(id: newEntry.id, value: trimmed, createdAt: newEntry.createdAt, mode: newEntry.mode)]
+            result.append(contentsOf: decryptedExisting.filter { allowedIDs.contains($0.id) })
+            return result
         }
-        try requireEpoch(expectedEpoch)
-        let allowedIDs = Set(updatedState.generatorHistory.map(\.id))
-        var result = [GeneratorHistoryItem(id: newEntry.id, value: trimmed, createdAt: newEntry.createdAt, mode: newEntry.mode)]
-        result.append(contentsOf: decryptedExisting.filter { allowedIDs.contains($0.id) })
-        return result
     }
 
     public func clearGeneratorHistory() async throws {
-        _ = try requireUnlocked()
-        _ = try await database.mutateLocalState { $0.generatorHistory.removeAll() }
+        try await withSerialBarrier {
+            let (_, _, expectedEpoch) = try requireUnlocked()
+            _ = try await database.mutateLocalState { $0.generatorHistory.removeAll() }
+            try requireEpoch(expectedEpoch)
+        }
     }
 
     public func recordItemUse(cipherID: String) async {
-        guard isUnlocked else { return }
+        guard let (_, _, expectedEpoch) = try? requireUnlocked() else { return }
         let now = Date()
         recentUseCache[cipherID] = now
         _ = try? await database.mutateLocalState { $0.recentUse[cipherID] = now }
+        guard epoch == expectedEpoch else { return }
     }
 
     // MARK: - Attachments
@@ -544,6 +726,7 @@ extension VaultEngine {
         do {
             let (account, userKey, expectedEpoch) = try requireUnlocked()
             guard let existing = try await database.cipher(id: cipherID) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             guard existing.deletedDate == nil else {
                 throw VaultCoreError.invalidInput("Restore this item from Trash before adding attachments.")
             }
@@ -561,35 +744,23 @@ extension VaultEngine {
             let prepared = try VaultCrypto.prepareAttachmentUpload(fileName: sanitizedName, encCipherKey: existing.key, using: userKey)
             defer { prepared.contentKey.erase() }
 
-            // Encrypt directly into a single multipart-framed staging file off the serial write barrier
-            // so uploading large attachments halves temp disk I/O and never stalls concurrent edits/syncs.
-            let boundary = BitwardenAPIClient.makeMultipartBoundary()
-            let multipartURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-att-up-\(UUID().uuidString.lowercased()).multipart")
-            defer { try? FileManager.default.removeItem(at: multipartURL) }
-
-            let contentKey = prepared.contentKey
-            let encryptedByteCount: Int = try await offloadBlocking {
-                let didStartScope = fileURL.startAccessingSecurityScopedResource()
-                defer { if didStartScope { fileURL.stopAccessingSecurityScopedResource() } }
-                let input = try FileHandle(forReadingFrom: fileURL)
-                defer { try? input.close() }
-                guard FileManager.default.createFile(atPath: multipartURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                    throw VaultCoreError.storage("Unable to create temporary upload staging file.")
-                }
-                let output = try FileHandle(forWritingTo: multipartURL)
-                defer { try? output.close() }
-                try output.write(contentsOf: BitwardenAPIClient.multipartHeader(boundary: boundary))
-                let byteCount = try AttachmentFileCrypto.writeEncryptedFile(from: input, to: output, using: contentKey, maximumBytes: maxBytes)
-                try output.write(contentsOf: BitwardenAPIClient.multipartTrailer(boundary: boundary))
-                return byteCount
-            }
+            let staged = try await Self.stageEncryptedMultipartUpload(
+                from: fileURL,
+                using: prepared.contentKey,
+                maximumBytes: maxBytes,
+                prefix: "openvault-att-up"
+            )
+            defer { try? FileManager.default.removeItem(at: staged.multipartURL) }
             try requireEpoch(expectedEpoch)
 
             let client = try await apiClient(for: account)
             let reservation = try await client.createAttachment(
                 cipherID: cipherID,
-                request: AttachmentUploadRequest(key: prepared.wrappedKey, fileName: prepared.encryptedFileName, fileSize: encryptedByteCount)
+                request: AttachmentUploadRequest(
+                    key: prepared.wrappedKey,
+                    fileName: prepared.encryptedFileName,
+                    fileSize: staged.encryptedByteCount
+                )
             )
             try requireEpoch(expectedEpoch)
             guard !reservation.attachmentId.isEmpty else {
@@ -599,8 +770,8 @@ extension VaultEngine {
             try await client.uploadAttachment(
                 cipherID: cipherID,
                 attachmentID: reservation.attachmentId,
-                fileURL: multipartURL,
-                preformattedMultipartBoundary: boundary
+                fileURL: staged.multipartURL,
+                preformattedMultipartBoundary: staged.boundary
             )
             try requireEpoch(expectedEpoch)
 
@@ -609,6 +780,7 @@ extension VaultEngine {
                 let refreshed = try await commitClient.fetchCipher(id: cipherID)
                 try requireEpoch(commitEpoch)
                 try await commitCipherAtomically(refreshed, userKey: commitUserKey, expectedEpoch: commitEpoch, publishIdentities: false)
+                try requireEpoch(commitEpoch)
                 return try VaultCrypto.decryptCipher(refreshed, using: commitUserKey)
             }
         } catch {
@@ -621,6 +793,7 @@ extension VaultEngine {
         attachmentID: String,
         repromptPassword: String? = nil
     ) async throws -> DownloadedAttachment {
+        let (_, _, expectedEpoch) = try requireUnlocked()
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-att-mem-\(UUID().uuidString.lowercased()).tmp")
         defer { try? FileManager.default.removeItem(at: staging) }
@@ -630,7 +803,9 @@ extension VaultEngine {
             destinationURL: staging,
             repromptPassword: repromptPassword
         )
+        try requireEpoch(expectedEpoch)
         let data = try await offloadBlocking { try Data(contentsOf: staging) }
+        try requireEpoch(expectedEpoch)
         return DownloadedAttachment(fileName: fileName, data: data)
     }
 
@@ -674,12 +849,12 @@ extension VaultEngine {
             try? FileManager.default.removeItem(at: decryptedTemp)
         }
 
-        do { try await client.downloadAttachment(from: downloadURL, to: encryptedTemp, maximumBytes: configuration.maximumAttachmentBytes + 1024) }
-        catch { throw VaultCoreError.map(error, maximumAttachmentBytes: configuration.maximumAttachmentBytes) }
+        let maxBytes = configuration.maximumAttachmentBytes
+        do { try await client.downloadAttachment(from: downloadURL, to: encryptedTemp, maximumBytes: maxBytes + 1024) }
+        catch { throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes) }
         try requireEpoch(expectedEpoch)
 
         let contentKey = resolved.contentKey
-        let maxBytes = configuration.maximumAttachmentBytes
         do {
             try await offloadBlocking {
                 let input = try FileHandle(forReadingFrom: encryptedTemp)
@@ -695,21 +870,34 @@ extension VaultEngine {
             throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
 
+        // Guard epoch before moving decrypted plaintext to the user's destination path.
+        try requireEpoch(expectedEpoch)
+
         do {
             try await offloadBlocking {
+                let fm = FileManager.default
                 let didStartScope = destinationURL.startAccessingSecurityScopedResource()
                 defer { if didStartScope { destinationURL.stopAccessingSecurityScopedResource() } }
-                try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: destinationURL.path) {
-                    _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: decryptedTemp)
+                let parent = destinationURL.deletingLastPathComponent()
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destinationURL.path) {
+                    do {
+                        _ = try fm.replaceItemAt(destinationURL, withItemAt: decryptedTemp)
+                    } catch {
+                        // Cross-volume EXDEV fallback: stage a sibling on the destination volume first.
+                        let sibling = parent.appendingPathComponent(".openvault-att-\(UUID().uuidString.lowercased()).tmp")
+                        defer { try? fm.removeItem(at: sibling) }
+                        try fm.copyItem(at: decryptedTemp, to: sibling)
+                        _ = try fm.replaceItemAt(destinationURL, withItemAt: sibling)
+                    }
                 } else {
-                    try FileManager.default.moveItem(at: decryptedTemp, to: destinationURL)
+                    try fm.moveItem(at: decryptedTemp, to: destinationURL)
                 }
             }
         } catch {
             throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)
         }
-        return resolved.fileName
+        return Self.sanitizeDownloadFileName(resolved.fileName)
     }
 
     public func deleteAttachment(
@@ -719,11 +907,15 @@ extension VaultEngine {
     ) async throws -> PlaintextCipher {
         try await runSerialized { _, userKey, expectedEpoch, client in
             guard let existing = try await database.cipher(id: cipherID) else { throw VaultCoreError.itemNotFound }
+            try requireEpoch(expectedEpoch)
             try await requireRepromptIfNeeded(reprompt: existing.reprompt, password: repromptPassword)
+            try requireEpoch(expectedEpoch)
             try await client.deleteAttachment(cipherID: cipherID, attachmentID: attachmentID)
+            try requireEpoch(expectedEpoch)
             let refreshed = try await client.fetchCipher(id: cipherID)
             try requireEpoch(expectedEpoch)
             try await commitCipherAtomically(refreshed, userKey: userKey, expectedEpoch: expectedEpoch, publishIdentities: false)
+            try requireEpoch(expectedEpoch)
             return try VaultCrypto.decryptCipher(refreshed, using: userKey)
         }
     }
@@ -745,13 +937,15 @@ extension VaultEngine {
         lastLoadedDBRevision = dbRev
         if let index { cachedItemsByID[cipher.id] = index }
         else { cachedItemsByID.removeValue(forKey: cipher.id) }
-        recalculateFolderCounts()
+        adjustFolderCounts(oldItem: previousIndex, newItem: index)
         projectionRevision &+= 1
         emit(.vaultChanged)
 
         if publishIdentities {
-            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: index)
+            await publishCredentialIdentityDelta(oldItem: previousIndex, newItem: index, expectedEpoch: expectedEpoch)
         }
-        if cipher.type == .sshKey { await sshAgentManager.refreshPublicIdentities() }
+        if cipher.type == .sshKey, epoch == expectedEpoch {
+            await sshAgentManager.refreshPublicIdentities()
+        }
     }
 }

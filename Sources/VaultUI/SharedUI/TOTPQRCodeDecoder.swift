@@ -4,9 +4,7 @@ import Foundation
 import ImageIO
 import SwiftUI
 import VaultBase
-#if canImport(AppKit)
-import AppKit
-#elseif canImport(UIKit)
+#if os(iOS)
 import UIKit
 import VisionKit
 #endif
@@ -32,6 +30,33 @@ public enum TOTPQRCodeError: Error, Equatable, Sendable, LocalizedError {
         case .invalidTOTPURI(let detail):
             return "Invalid authenticator QR code: \(detail)"
         }
+    }
+}
+
+private final class SharedQRDetector: @unchecked Sendable {
+    static let shared = SharedQRDetector()
+
+    private let lock = NSLock()
+    private let context: CIContext
+    private let detector: CIDetector?
+
+    private init() {
+        let context = CIContext(options: [.cacheIntermediates: false])
+        self.context = context
+        self.detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: context,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        )
+    }
+
+    func messageStrings(in ciImage: CIImage) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let detector else { return nil }
+        return detector.features(in: ciImage)
+            .compactMap { $0 as? CIQRCodeFeature }
+            .compactMap(\.messageString)
     }
 }
 
@@ -75,7 +100,8 @@ public enum TOTPQRCodeDecoder: Sendable {
         }
 
         do {
-            let configuration = try validateSeed(trimmed)
+            var configuration = try validateSeed(trimmed)
+            configuration.eraseSecret()
             return (uri: trimmed, configuration: configuration)
         } catch {
             throw TOTPQRCodeError.invalidTOTPURI(error.localizedDescription)
@@ -128,20 +154,20 @@ public enum TOTPQRCodeDecoder: Sendable {
 
     /// Detects QR code(s) in `cgImage` and returns the first validated `otpauth://` or `steam://` URI.
     public static func decodeOTPURI(from cgImage: CGImage) throws -> String {
-        let ciImage = CIImage(cgImage: cgImage)
-        guard let detector = CIDetector(
-            ofType: CIDetectorTypeQRCode,
-            context: nil,
-            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
-        ) else {
-            throw TOTPQRCodeError.noQRCodeFound
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else {
+            throw TOTPQRCodeError.invalidImage
+        }
+        guard width <= maximumSourceDimension,
+              height <= maximumSourceDimension,
+              Int64(width) * Int64(height) <= maximumSourcePixels else {
+            throw TOTPQRCodeError.imageTooLarge
         }
 
-        let features = detector.features(in: ciImage)
-            .compactMap { $0 as? CIQRCodeFeature }
-            .compactMap(\.messageString)
-
-        guard !features.isEmpty else {
+        let ciImage = CIImage(cgImage: cgImage)
+        guard let features = SharedQRDetector.shared.messageStrings(in: ciImage),
+              !features.isEmpty else {
             throw TOTPQRCodeError.noQRCodeFound
         }
 
@@ -158,21 +184,6 @@ public enum TOTPQRCodeDecoder: Sendable {
         }
 
         throw firstValidationError ?? TOTPQRCodeError.unsupportedQRPayload
-    }
-
-    @MainActor
-    public static func readClipboardImageData() -> Data? {
-        #if os(macOS)
-        let pb = NSPasteboard.general
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
-            if let data = pb.data(forType: type), !data.isEmpty { return data }
-        }
-        return nil
-        #elseif os(iOS)
-        return UIPasteboard.general.image?.pngData()
-        #else
-        return nil
-        #endif
     }
 
     @MainActor

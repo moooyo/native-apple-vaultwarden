@@ -2,6 +2,12 @@ import Foundation
 
 /// Cross-target constants shared by the macOS/iOS host apps and AutoFill extension.
 public enum OpenVaultConstants {
+    private static func hasValidTeamIDPrefix(_ value: String) -> Bool {
+        guard let firstDot = value.firstIndex(of: ".") else { return false }
+        let prefix = value[..<firstDot]
+        return prefix.count == 10 && prefix.allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+    }
+
     public static var configuredAppGroupID: String? {
         guard let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
               !configured.isEmpty,
@@ -9,33 +15,43 @@ public enum OpenVaultConstants {
             return nil
         }
         #if os(macOS)
-        guard let firstDot = configured.firstIndex(of: ".") else { return nil }
-        let prefix = configured[..<firstDot]
-        guard prefix.count == 10, prefix.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else {
+        guard hasValidTeamIDPrefix(configured) else {
             return nil
         }
         #endif
         return configured
     }
 
-    public static var appGroupID: String {
-        configuredAppGroupID ?? "group.dev.moooyo.openvault"
-    }
-
     public static var keychainAccessGroup: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainAccessGroup") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            return configured
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainAccessGroup") as? String {
+            let configured = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !configured.isEmpty,
+               !configured.contains("$("),
+               !configured.hasPrefix("."),
+               !configured.hasSuffix("."),
+               !configured.contains(where: \.isWhitespace) {
+                #if os(macOS)
+                if hasValidTeamIDPrefix(configured) || !configured.contains(".") {
+                    return configured
+                }
+                // Preserve non-Team-ID fallback only when no valid Team ID prefix is configured in App Group.
+                if configuredAppGroupID == nil {
+                    return configured
+                }
+                #else
+                return configured
+                #endif
+            }
         }
-        return "dev.moooyo.openvault.shared"
+        return "\(keychainService).shared"
     }
 
     public static var keychainService: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainService") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            return configured
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainService") as? String {
+            let configured = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !configured.isEmpty, !configured.contains("$(") {
+                return configured
+            }
         }
         return "dev.moooyo.openvault"
     }
@@ -52,13 +68,14 @@ public enum OpenVaultConstants {
     }
 
     public enum Preference {
-        public static var defaults: UserDefaults {
+        /// Thread-safe per Apple Foundation documentation (`NSUserDefaults`).
+        public nonisolated(unsafe) static let defaults: UserDefaults = {
             if let groupID = OpenVaultConstants.configuredAppGroupID,
                let suite = UserDefaults(suiteName: groupID) {
                 return suite
             }
             return .standard
-        }
+        }()
     }
 
     public static func persistentDeviceIdentifier(key: String = "openvault.device-identifier") -> String {
