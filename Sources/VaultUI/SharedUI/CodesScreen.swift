@@ -219,7 +219,7 @@ public struct CodesScreen: View {
             ToolbarSpacer(.flexible, placement: .primaryAction)
             if let standardEntry = standard30SecondEntry {
                 ToolbarItem(placement: .primaryAction) {
-                    unifiedCountdownCapsule(entry: standardEntry, compact: false, inToolbar: true)
+                    unifiedCountdownRing(entry: standardEntry, inToolbar: true)
                 }
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
@@ -232,7 +232,7 @@ public struct CodesScreen: View {
             #else
             if !isCompactPhone, let standardEntry = standard30SecondEntry {
                 ToolbarItem(placement: .topBarTrailing) {
-                    unifiedCountdownCapsule(entry: standardEntry, compact: false, inToolbar: true)
+                    unifiedCountdownRing(entry: standardEntry, inToolbar: true)
                 }
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
             }
@@ -336,75 +336,51 @@ public struct CodesScreen: View {
         .help(Text("Add login with verification code", bundle: .module))
     }
 
-    // MARK: - Unified 30s Countdown Capsule
+    // MARK: - Unified 30s Countdown Ring
 
     @ViewBuilder
-    private func unifiedCountdownCapsule(
+    private func unifiedCountdownRing(
         entry: TOTPEntry,
-        compact: Bool,
         inToolbar: Bool = false
     ) -> some View {
         if isLiveTicking {
             TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { context in
-                unifiedCountdownCapsuleContent(entry: entry, at: context.date, compact: compact, inToolbar: inToolbar)
+                unifiedCountdownRingContent(entry: entry, at: context.date, inToolbar: inToolbar)
             }
         } else {
-            unifiedCountdownCapsuleContent(entry: entry, at: Date(), compact: compact, inToolbar: inToolbar)
+            unifiedCountdownRingContent(entry: entry, at: Date(), inToolbar: inToolbar)
         }
     }
 
     @ViewBuilder
-    private func unifiedCountdownCapsuleContent(
+    private func unifiedCountdownRingContent(
         entry: TOTPEntry,
         at now: Date,
-        compact: Bool,
         inToolbar: Bool
     ) -> some View {
         let remaining = TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now)
         let wholeSeconds = TOTPRemainingTime.wholeSecondsRemaining(for: entry.snapshot, at: now)
-        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
 
-        let content = HStack(spacing: 6) {
-            OTPRingCountdown(
-                secondsRemaining: remaining,
-                period: 30,
-                size: 15,
-                lineWidth: 1.8,
-                showsLabel: false
-            )
+        #if os(macOS)
+        let ringSize: CGFloat = 24
+        let ringLineWidth: CGFloat = 2.2
+        #else
+        let ringSize: CGFloat = inToolbar ? 26 : 28
+        let ringLineWidth: CGFloat = inToolbar ? 2.2 : 2.4
+        #endif
 
-            Group {
-                if compact {
-                    Text("\(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 13, weight: expiring ? .semibold : .medium))
-                } else {
-                    Text("Refreshes in \(wholeSeconds)s", bundle: .module)
-                        .font(.system(size: 12, weight: expiring ? .semibold : .medium))
-                }
-            }
-            .monospacedDigit()
-            .foregroundStyle(expiring ? AnyShapeStyle(VaultTokens.Colors.expiring) : AnyShapeStyle(.primary))
-            .fixedSize()
-        }
-        .padding(.leading, compact ? 8 : (inToolbar ? 6 : 9))
-        .padding(.trailing, compact ? 11 : (inToolbar ? 9 : 12))
-        .frame(height: compact ? 28 : (inToolbar ? 26 : 30))
-
-        Group {
-            if inToolbar {
-                content
-                    .background(
-                        expiring ? Color.orange.opacity(0.15) : Color.clear,
-                        in: Capsule()
-                    )
-            } else {
-                content
-                    .glassEffect(
-                        expiring ? .regular.tint(.orange.opacity(0.15)) : .regular,
-                        in: Capsule()
-                    )
-            }
-        }
+        OTPRingCountdown(
+            secondsRemaining: remaining,
+            period: 30,
+            size: ringSize,
+            lineWidth: ringLineWidth,
+            showsLabel: true,
+            primaryLabelColor: true,
+            scalesWithDynamicType: !inToolbar
+        )
+        #if os(macOS)
+        .help(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
+        #endif
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
         .accessibilityAddTraits(.updatesFrequently)
@@ -500,7 +476,7 @@ public struct CodesScreen: View {
             Spacer(minLength: 8)
 
             if let standardEntry = standard30SecondEntry {
-                unifiedCountdownCapsule(entry: standardEntry, compact: true)
+                unifiedCountdownRing(entry: standardEntry)
             }
         }
     }
