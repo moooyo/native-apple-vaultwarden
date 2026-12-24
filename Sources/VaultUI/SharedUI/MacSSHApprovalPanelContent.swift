@@ -113,8 +113,16 @@ public struct MacSSHApprovalPanelContent: View {
         forceActiveAppearance || (isPanelKey ?? (controlActiveState == .key))
     }
 
+    private var isBusy: Bool {
+        isPasswordBusy || biometrics.isRunning
+    }
+
     private var isPasswordFieldVisible: Bool {
         (prompt.isVaultLocked || prompt.requiresReprompt) && showPasswordField
+    }
+
+    private var canReturnToTouchID: Bool {
+        isPasswordFieldVisible && !prompt.requiresReprompt && canUseBiometrics && !isPasswordBusy
     }
 
     private var supportsEmbeddedBiometrics: Bool {
@@ -124,7 +132,7 @@ public struct MacSSHApprovalPanelContent: View {
     private var isShowingEmbeddedTouchID: Bool {
         isWindowForeground
             && supportsEmbeddedBiometrics
-            && !isPasswordBusy
+            && !isPasswordFieldVisible
             && biometrics.contextBox != nil
     }
 
@@ -141,6 +149,12 @@ public struct MacSSHApprovalPanelContent: View {
         .padding(.bottom, 18)
         .frame(width: 400, height: 444)
         .background(VaultTokens.Colors.groupedBackground)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if canReturnToTouchID {
+                returnToTouchID()
+            }
+        }
         .ignoresSafeArea(.container, edges: .top)
         .focusable(!isPasswordFieldVisible)
         .focused($isKeyCaptureFocused)
@@ -150,8 +164,8 @@ public struct MacSSHApprovalPanelContent: View {
                 passwordFocusTrigger &+= 1
             } else {
                 isKeyCaptureFocused = true
+                armBiometricsIfForeground(automatic: true)
             }
-            armBiometricsIfForeground(automatic: true)
         }
         .onDisappear {
             cancelAllAuth()
@@ -159,7 +173,7 @@ public struct MacSSHApprovalPanelContent: View {
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
                 if !isPasswordFieldVisible { isKeyCaptureFocused = true }
-                if supportsEmbeddedBiometrics && !isPasswordBusy {
+                if supportsEmbeddedBiometrics && !isPasswordFieldVisible {
                     biometrics.resetRetries()
                     armBiometricsIfForeground(automatic: true)
                 }
@@ -169,11 +183,15 @@ public struct MacSSHApprovalPanelContent: View {
         }
         .onKeyPress { keyPress in
             if keyPress.key == .escape {
+                if canReturnToTouchID {
+                    returnToTouchID()
+                    return .handled
+                }
                 cancelAllAuth()
                 onCancel()
                 return .handled
             }
-            let isBlockingBusy = isPasswordBusy || (biometrics.isRunning && !isShowingEmbeddedTouchID)
+            let isBlockingBusy = isBusy && !isShowingEmbeddedTouchID
             guard !isPasswordFieldVisible, !isBlockingBusy else { return .ignored }
             if keyPress.key == .return {
                 if !isShowingEmbeddedTouchID {
@@ -187,6 +205,7 @@ public struct MacSSHApprovalPanelContent: View {
                !ch.isEmpty, ch != " ", ch != "\t", ch != "\r", ch != "\n",
                ch.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
                 if prompt.isVaultLocked || prompt.requiresReprompt {
+                    biometrics.cancel()
                     password = ch
                     showPasswordField = true
                 } else if !isShowingEmbeddedTouchID {
@@ -205,18 +224,26 @@ public struct MacSSHApprovalPanelContent: View {
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(.primary)
             Spacer()
-            Button {
-                cancelAllAuth()
-                onCancel()
-            } label: {
-                Text("Cancel", bundle: .module)
-                    .font(.system(size: 13, weight: .medium))
+            if canReturnToTouchID {
+                cancelButton
+            } else {
+                cancelButton
+                    .keyboardShortcut(.cancelAction)
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.regular)
-            .keyboardShortcut(.cancelAction)
         }
+    }
+
+    private var cancelButton: some View {
+        Button {
+            cancelAllAuth()
+            onCancel()
+        } label: {
+            Text("Cancel", bundle: .module)
+                .font(.system(size: 13, weight: .medium))
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .controlSize(.regular)
     }
 
     // Single unified 22pt-radius 3-row opaque card (`Mac-SSHApprove.dc.html:34-56`)
@@ -309,21 +336,23 @@ public struct MacSSHApprovalPanelContent: View {
 
     private var authSection: some View {
         VStack(spacing: 10) {
-            if canUseBiometrics || !isPasswordFieldVisible {
-                touchIDGlyphView
-            }
-
             if isPasswordFieldVisible {
                 passwordFieldCapsule
             } else {
-                Text(
-                    prompt.isVaultLocked
-                        ? "Unlock with Touch ID & Approve"
-                        : "Approve with Touch ID",
-                    bundle: .module
-                )
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
+                VStack(spacing: 10) {
+                    touchIDGlyphView
+
+                    Text(
+                        prompt.isVaultLocked
+                            ? "Unlock with Touch ID & Approve"
+                            : "Approve with Touch ID",
+                        bundle: .module
+                    )
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
             }
 
             if let errorMessage {
@@ -366,7 +395,7 @@ public struct MacSSHApprovalPanelContent: View {
                 }
             } label: {
                 ZStack {
-                    if isPasswordBusy || biometrics.isRunning {
+                    if isBusy {
                         ProgressView().controlSize(.regular)
                     } else {
                         Image(systemName: "touchid")
@@ -387,10 +416,10 @@ public struct MacSSHApprovalPanelContent: View {
                 }
                 .frame(width: 64, height: 64)
                 .contentShape(Rectangle())
-                .vaultShake(trigger: isPasswordFieldVisible ? 0 : shakeTrigger)
+                .vaultShake(trigger: shakeTrigger)
             }
             .buttonStyle(.plain)
-            .disabled(isPasswordBusy || biometrics.isRunning)
+            .disabled(isBusy)
             .accessibilityLabel(
                 Text(
                     prompt.isVaultLocked
@@ -410,7 +439,16 @@ public struct MacSSHApprovalPanelContent: View {
                 autoFocus: true,
                 isDisabled: isPasswordBusy,
                 accessibilityLabel: String(localized: "Master Password", bundle: .module),
-                onSubmit: { triggerPasswordUnlock() }
+                onSubmit: { triggerPasswordUnlock() },
+                onCancel: {
+                    if canReturnToTouchID {
+                        returnToTouchID()
+                        return true
+                    }
+                    cancelAllAuth()
+                    onCancel()
+                    return true
+                }
             )
             .macPlaceholder(when: password.isEmpty) {
                 Text("Master Password", bundle: .module)
@@ -457,14 +495,26 @@ public struct MacSSHApprovalPanelContent: View {
                 .strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture {}
         .vaultShake(trigger: shakeTrigger)
+    }
+
+    private func returnToTouchID() {
+        guard canReturnToTouchID else { return }
+        password = ""
+        errorMessage = nil
+        showPasswordField = false
+        isKeyCaptureFocused = true
+        biometrics.resetRetries()
+        armBiometricsIfForeground(automatic: true)
     }
 
     private func armBiometricsIfForeground(automatic: Bool) {
         guard autoPromptBiometrics,
               isWindowForeground,
-              !isPasswordBusy,
-              !biometrics.isRunning else {
+              !isPasswordFieldVisible,
+              !isBusy else {
             return
         }
         if supportsEmbeddedBiometrics {
@@ -484,14 +534,14 @@ public struct MacSSHApprovalPanelContent: View {
     }
 
     private func startBiometricAuth(automatic: Bool) {
-        guard !isPasswordBusy, !biometrics.isRunning else { return }
+        guard !isBusy else { return }
         errorMessage = nil
-        let useEmbedded = supportsEmbeddedBiometrics && isWindowForeground
+        let useEmbedded = supportsEmbeddedBiometrics && isWindowForeground && !isPasswordFieldVisible
         biometrics.start(
             automatic: automatic,
             useEmbedded: useEmbedded,
             allowAutomaticSystemFallback: true,
-            canRearm: { isWindowForeground && !isPasswordBusy },
+            canRearm: { isWindowForeground && !isPasswordFieldVisible },
             evaluate: { box in
                 let result: MacSSHApprovalAuthResult = prompt.isVaultLocked
                     ? await onUnlockWithBiometrics(box)
@@ -524,7 +574,7 @@ public struct MacSSHApprovalPanelContent: View {
 
     private func triggerPasswordUnlock() {
         let pw = password
-        guard !pw.isEmpty, !isPasswordBusy else { return }
+        guard !pw.isEmpty, !isBusy else { return }
         biometrics.cancel()
         passwordUnlockTask?.cancel()
         isPasswordBusy = true
@@ -539,10 +589,6 @@ public struct MacSSHApprovalPanelContent: View {
                 errorMessage = error
                 shakeTrigger &+= 1
                 passwordFocusTrigger &+= 1
-                if supportsEmbeddedBiometrics {
-                    biometrics.resetRetries()
-                    armBiometricsIfForeground(automatic: true)
-                }
             } else {
                 onApprove(selectedTTL)
             }

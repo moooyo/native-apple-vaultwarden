@@ -345,7 +345,7 @@ public struct UnlockScreen: View {
         isWindowForeground
             && canUseBiometrics
             && !macBiometrics.fallbackActive
-            && !isUnlocking
+            && !showPasswordInput
             && !didUnlock
             && macBiometrics.contextBox != nil
     }
@@ -411,13 +411,8 @@ public struct UnlockScreen: View {
                                 accessibilityLabel: String(localized: "Master Password", bundle: .module),
                                 onSubmit: { submitPassword() },
                                 onCancel: {
-                                    guard canUseBiometrics && password.isEmpty else { return false }
-                                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                                        showPasswordInput = false
-                                        passwordFailed = false
-                                    }
-                                    isMacKeyCaptureFocused = true
-                                    armMacTouchIDIfForeground()
+                                    guard canUseBiometrics && !isUnlocking && !didUnlock else { return false }
+                                    returnToMacTouchID()
                                     return true
                                 }
                             )
@@ -473,6 +468,8 @@ public struct UnlockScreen: View {
                                 lineWidth: isMacPasswordFieldFocused ? 2 : 0.5
                             )
                         )
+                        .contentShape(fieldShape)
+                        .onTapGesture {}
                         .vaultShake(trigger: passwordFailed ? failCount : 0)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                     }
@@ -506,18 +503,19 @@ public struct UnlockScreen: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if showPasswordInput && canUseBiometrics && !isUnlocking && !didUnlock {
+                returnToMacTouchID()
+            }
+        }
         .focusable(canUseBiometrics && !passwordVisible)
         .focused($isMacKeyCaptureFocused)
         .focusEffectDisabled()
         .onKeyPress { press in
             if press.key == .escape {
-                if showPasswordInput && canUseBiometrics && password.isEmpty {
-                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                        showPasswordInput = false
-                        passwordFailed = false
-                    }
-                    isMacKeyCaptureFocused = true
-                    armMacTouchIDIfForeground()
+                if showPasswordInput && canUseBiometrics && !isUnlocking && !didUnlock {
+                    returnToMacTouchID()
                     return .handled
                 }
                 return .ignored
@@ -525,6 +523,7 @@ public struct UnlockScreen: View {
             if !passwordVisible && !press.characters.isEmpty && press.characters != " " && press.modifiers.isDisjoint(with: [.command, .control]) {
                 let scalars = press.characters.unicodeScalars
                 if scalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
+                    cancelBiometricAttempt()
                     password = press.characters
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                         showPasswordInput = true
@@ -635,11 +634,25 @@ public struct UnlockScreen: View {
         }
     }
 
+    private func returnToMacTouchID() {
+        guard showPasswordInput, canUseBiometrics, !isUnlocking, !didUnlock else { return }
+        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+            showPasswordInput = false
+            password = ""
+            passwordFailed = false
+            errorMessage = nil
+        }
+        isMacKeyCaptureFocused = true
+        macBiometrics.resetRetries()
+        armMacTouchIDIfForeground()
+    }
+
     private func armMacTouchIDIfForeground() {
         guard isWindowForeground,
               canUseBiometrics,
               !isBiometricAutoTriggerPaused,
               !macBiometrics.fallbackActive,
+              !showPasswordInput,
               !didUnlock else {
             return
         }
@@ -675,12 +688,12 @@ public struct UnlockScreen: View {
 
         #if os(macOS)
         guard !macBiometrics.isRunning else { return }
-        let useEmbedded = isWindowForeground
+        let useEmbedded = isWindowForeground && !showPasswordInput
         macBiometrics.start(
             automatic: automatic,
             useEmbedded: useEmbedded,
             allowAutomaticSystemFallback: true,
-            canRearm: { isWindowForeground && !isUnlocking && !didUnlock },
+            canRearm: { isWindowForeground && !showPasswordInput && !didUnlock },
             evaluate: { box in
                 do {
                     try await store.unlockWithBiometrics(context: box)
@@ -798,8 +811,6 @@ public struct UnlockScreen: View {
                 guard !Task.isCancelled else { return }
                 #if os(macOS)
                 macPasswordFocusTrigger &+= 1
-                macBiometrics.resetRetries()
-                armMacTouchIDIfForeground()
                 #else
                 isPasswordFieldFocused = true
                 #endif
