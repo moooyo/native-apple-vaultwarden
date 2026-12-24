@@ -28,6 +28,25 @@ enum MacSidebarDestination: Hashable {
         }
     }
 
+    func localizedTitle(locale: Locale) -> String {
+        switch self {
+        case .allItems: String(localized: "All Items", bundle: .vaultUI, locale: locale)
+        case .favorites: String(localized: "Pinned", bundle: .vaultUI, locale: locale)
+        case .codes: String(localized: "Codes", bundle: .vaultUI, locale: locale)
+        case .type(.login): String(localized: "Logins", bundle: .vaultUI, locale: locale)
+        case .type(.secureNote): String(localized: "Secure Notes", bundle: .vaultUI, locale: locale)
+        case .type(.card): String(localized: "Cards", bundle: .vaultUI, locale: locale)
+        case .type(.identity): String(localized: "Identities", bundle: .vaultUI, locale: locale)
+        case .type(.sshKey): String(localized: "SSH Keys", bundle: .vaultUI, locale: locale)
+        case .folder: String(localized: "Folder", bundle: .vaultUI, locale: locale)
+        case .unfiled: String(localized: "No Folder", bundle: .vaultUI, locale: locale)
+        case .generator: String(localized: "Generator", bundle: .vaultUI, locale: locale)
+        case .send: String(localized: "Send", bundle: .vaultUI, locale: locale)
+        case .archive: String(localized: "Archive", bundle: .vaultUI, locale: locale)
+        case .trash: String(localized: "Trash", bundle: .vaultUI, locale: locale)
+        }
+    }
+
     var title: LocalizedStringKey {
         switch self {
         case .allItems: "All Items"

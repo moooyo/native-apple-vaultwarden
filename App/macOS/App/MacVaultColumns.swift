@@ -6,6 +6,7 @@ import VaultUI
 // MARK: - List Column (`Mac-Vault.dc.html`, `Mac-Trash.dc.html`)
 
 struct MacVaultListColumnView: View {
+    @Environment(\.locale) private var locale
     let appState: MacAppState
     @Bindable var store: VaultStore
     var isSidebarCollapsed: Bool = false
@@ -180,15 +181,17 @@ struct MacVaultListColumnView: View {
         }
     }
 
-    private var listColumnTitle: Text {
+    private var listColumnTitle: String {
         switch appState.sidebarSelection {
         case .folder(let folderID):
-            if let name = store.folderNamesByID[folderID] { Text(verbatim: name) }
-            else { Text("Folder", bundle: .vaultUI) }
+            if let name = store.folderNamesByID[folderID] { name }
+            else { String(localized: "Folder", bundle: .vaultUI, locale: locale) }
         case .some(let destination):
-            destination.isWorkspaceOnly ? Text("Vault", bundle: .vaultUI) : Text(destination.title, bundle: .vaultUI)
+            destination.isWorkspaceOnly
+                ? String(localized: "Vault", bundle: .vaultUI, locale: locale)
+                : destination.localizedTitle(locale: locale)
         case .none:
-            Text("All Items", bundle: .vaultUI)
+            String(localized: "All Items", bundle: .vaultUI, locale: locale)
         }
     }
 

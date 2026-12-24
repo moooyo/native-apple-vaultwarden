@@ -87,7 +87,7 @@ public struct SendScreen: View {
             }
             #endif
         }
-        .navigationTitle(Text("Send", bundle: .module))
+        .navigationTitle(String(localized: "Send", bundle: .module, locale: locale))
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .sheet(isPresented: $isPresentingNewSend) {
             SendEditSheet(store: store, existing: nil) { created in
@@ -1462,7 +1462,7 @@ public struct SendEditSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(Text(existing == nil ? "New Send" : "Edit Send", bundle: .module))
+            .navigationTitle(existing == nil ? String(localized: "New Send", bundle: .module) : String(localized: "Edit Send", bundle: .module))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -51,6 +51,7 @@ public struct CodesScreen: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if !os(macOS)
@@ -187,6 +188,7 @@ public struct CodesScreen: View {
                         .buttonBorderShape(.capsule)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if displayed.isEmpty {
                 ContentUnavailableView.search(text: trimmedQuery)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -194,12 +196,12 @@ public struct CodesScreen: View {
                 codesWall(displayed: displayed)
             }
         }
-        .navigationTitle(Text("Codes", bundle: .module))
+        .navigationTitle(String(localized: "Codes", bundle: .module, locale: locale))
         #if os(macOS)
         .navigationSubtitle(
             trimmedQuery.isEmpty
-                ? Text("\(displayed.count) accounts", bundle: .module)
-                : Text("\(displayed.count) results", bundle: .module)
+                ? String(localized: "\(displayed.count) accounts", bundle: .module, locale: locale)
+                : String(localized: "\(displayed.count) results", bundle: .module, locale: locale)
         )
         .searchable(
             text: $searchQuery,
