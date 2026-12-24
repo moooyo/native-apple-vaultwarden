@@ -457,28 +457,32 @@ private struct MacWindowAccessor: NSViewRepresentable {
 private struct MacWindowModeConfigurator: NSViewRepresentable {
     let isCompactLogin: Bool
 
+    final class ProbeView: NSView {
+        var onMoveToWindow: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onMoveToWindow?(window)
+        }
+    }
+
+    @MainActor
     final class Coordinator {
         var lastCompactState: Bool?
         var savedWorkspaceFrame: NSRect?
-    }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSView { NSView() }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            guard let window = nsView.window else { return }
+        func apply(to window: NSWindow?, isCompactLogin: Bool) {
+            guard let window else { return }
             if window.sharingType != .none {
                 window.sharingType = .none
             }
-            guard context.coordinator.lastCompactState != isCompactLogin else { return }
-            let previous = context.coordinator.lastCompactState
-            context.coordinator.lastCompactState = isCompactLogin
+            guard lastCompactState != isCompactLogin else { return }
+            let previous = lastCompactState
+            lastCompactState = isCompactLogin
 
             if isCompactLogin {
                 if previous == false, window.frame.width >= 760 {
-                    context.coordinator.savedWorkspaceFrame = window.frame
+                    savedWorkspaceFrame = window.frame
                 }
                 window.styleMask.remove(.resizable)
                 window.standardWindowButton(.zoomButton)?.isEnabled = false
@@ -496,13 +500,40 @@ private struct MacWindowModeConfigurator: NSViewRepresentable {
                 window.titlebarAppearsTransparent = false
                 window.contentMinSize = NSSize(width: 820, height: 540)
                 window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-                if let saved = context.coordinator.savedWorkspaceFrame {
+                if let saved = savedWorkspaceFrame {
                     window.setFrame(saved, display: true, animate: true)
                 } else if window.frame.width < 820 || window.frame.height < 540 {
                     window.setContentSize(NSSize(width: 1280, height: 800))
                     window.center()
                 }
             }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        let coordinator = context.coordinator
+        let compact = isCompactLogin
+        view.onMoveToWindow = { [weak coordinator] window in
+            DispatchQueue.main.async {
+                coordinator?.apply(to: window, isCompactLogin: compact)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        let coordinator = context.coordinator
+        let compact = isCompactLogin
+        nsView.onMoveToWindow = { [weak coordinator] window in
+            DispatchQueue.main.async {
+                coordinator?.apply(to: window, isCompactLogin: compact)
+            }
+        }
+        DispatchQueue.main.async {
+            coordinator.apply(to: nsView.window, isCompactLogin: compact)
         }
     }
 }

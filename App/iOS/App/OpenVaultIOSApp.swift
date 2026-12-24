@@ -32,8 +32,14 @@ private struct IOSRootView: View {
         root.store?.isUnlocked == true
     }
 
+    private var isLocked: Bool {
+        if case .locked = root.store?.phase { return true }
+        return false
+    }
+
     private var showPrivacyShield: Bool {
-        scenePhase != .active || !root.foregroundReady || (isUnlocked && isScreenCaptured)
+        guard root.store != nil, !isLocked else { return false }
+        return scenePhase != .active || !root.foregroundReady || (isUnlocked && isScreenCaptured)
     }
 
     var body: some View {
@@ -83,6 +89,7 @@ private struct IOSRootView: View {
             VaultSessionRouterView(
                 store: store,
                 isBiometricAutoTriggerPaused: !root.foregroundReady,
+                animatePhaseTransitions: scenePhase == .active && root.foregroundReady,
                 onAuthenticated: { root.recordUserActivity() },
                 onSignOut: { Task { await store.signOut() } }
             ) { _ in

@@ -282,12 +282,15 @@ final class IOSCompositionRoot {
             let store = VaultStore(engine: engine)
             let timeout = SessionTimeoutCoordinator(store: store)
 
+            // Resolve persisted account, policy, and biometric availability before publishing
+            // `store` so the root router mounts directly in its real phase without flashing
+            // `.signedOut` -> `.locked` on launch.
+            await store.bootstrap()
+
             self.database = bootstrapped.database
             self.engine = engine
             self.store = store
             self.timeoutCoordinator = timeout
-
-            await store.bootstrap()
             self.didJustBootstrap = true
             self.bootstrapError = nil
             logger.notice("OpenVault iOS composition root initialized.")

@@ -632,6 +632,7 @@ public struct UnlockScreen: View {
                 .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
             }
         }
+        .transaction { $0.animation = nil }
     }
 
     private func returnToMacTouchID() {
