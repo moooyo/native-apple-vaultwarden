@@ -39,6 +39,8 @@ public struct UnlockScreen: View {
     @State private var macBiometrics = MacEmbeddedBiometricController()
     @State private var macHostWindow: NSWindow?
     @State private var macWindowIsKey: Bool?
+    @State private var isMacPasswordFieldFocused = false
+    @State private var macPasswordFocusTrigger = 0
     #else
     @State private var biometricBox: BiometricContextBox?
     @State private var biometricTask: Task<Void, Never>?
@@ -343,7 +345,7 @@ public struct UnlockScreen: View {
         isWindowForeground
             && canUseBiometrics
             && !macBiometrics.fallbackActive
-            && !showPasswordInput
+            && !isUnlocking
             && !didUnlock
             && macBiometrics.contextBox != nil
     }
@@ -400,29 +402,30 @@ public struct UnlockScreen: View {
                         }
                     } else {
                         HStack(spacing: 6) {
-                            SecureField("", text: $password)
-                                .labelsHidden()
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 14))
-                                .macPlaceholder(when: password.isEmpty) {
-                                    Text("Master Password", bundle: .module)
-                                        .font(.system(size: 14))
-                                }
-                                .accessibilityLabel(Text("Master Password", bundle: .module))
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                            .focused($isPasswordFieldFocused)
-                            .onSubmit { submitPassword() }
-                            .onExitCommand {
-                                if canUseBiometrics && password.isEmpty {
+                            MacSecurePasswordField(
+                                text: $password,
+                                isFocused: $isMacPasswordFieldFocused,
+                                focusTrigger: macPasswordFocusTrigger,
+                                autoFocus: true,
+                                isDisabled: isUnlocking || didUnlock,
+                                accessibilityLabel: String(localized: "Master Password", bundle: .module),
+                                onSubmit: { submitPassword() },
+                                onCancel: {
+                                    guard canUseBiometrics && password.isEmpty else { return false }
                                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                                         showPasswordInput = false
                                         passwordFailed = false
                                     }
                                     isMacKeyCaptureFocused = true
                                     armMacTouchIDIfForeground()
+                                    return true
                                 }
+                            )
+                            .macPlaceholder(when: password.isEmpty) {
+                                Text("Master Password", bundle: .module)
+                                    .font(.system(size: 14))
                             }
+                            .privacySensitive()
                             .onChange(of: password) { _, newValue in
                                 if !newValue.isEmpty {
                                     passwordFailed = false
@@ -466,8 +469,8 @@ public struct UnlockScreen: View {
                         .background(VaultTokens.Colors.cardBackground, in: fieldShape)
                         .overlay(
                             fieldShape.strokeBorder(
-                                isPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                                lineWidth: isPasswordFieldFocused ? 2 : 0.5
+                                isMacPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                                lineWidth: isMacPasswordFieldFocused ? 2 : 0.5
                             )
                         )
                         .vaultShake(trigger: passwordFailed ? failCount : 0)
@@ -522,13 +525,11 @@ public struct UnlockScreen: View {
             if !passwordVisible && !press.characters.isEmpty && press.characters != " " && press.modifiers.isDisjoint(with: [.command, .control]) {
                 let scalars = press.characters.unicodeScalars
                 if scalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
-                    cancelBiometricAttempt()
                     password = press.characters
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                         showPasswordInput = true
                         biometricFailed = false
                     }
-                    isPasswordFieldFocused = true
                     return .handled
                 }
             }
@@ -538,7 +539,7 @@ public struct UnlockScreen: View {
             macBiometrics.resetFallback()
             if !canUseBiometrics {
                 showPasswordInput = true
-                isPasswordFieldFocused = true
+                macPasswordFocusTrigger &+= 1
             } else {
                 isMacKeyCaptureFocused = true
                 armMacTouchIDIfForeground()
@@ -639,7 +640,6 @@ public struct UnlockScreen: View {
               canUseBiometrics,
               !isBiometricAutoTriggerPaused,
               !macBiometrics.fallbackActive,
-              !showPasswordInput,
               !didUnlock else {
             return
         }
@@ -675,12 +675,12 @@ public struct UnlockScreen: View {
 
         #if os(macOS)
         guard !macBiometrics.isRunning else { return }
-        let useEmbedded = isWindowForeground && !showPasswordInput
+        let useEmbedded = isWindowForeground
         macBiometrics.start(
             automatic: automatic,
             useEmbedded: useEmbedded,
             allowAutomaticSystemFallback: true,
-            canRearm: { isWindowForeground && !showPasswordInput && !didUnlock },
+            canRearm: { isWindowForeground && !isUnlocking && !didUnlock },
             evaluate: { box in
                 do {
                     try await store.unlockWithBiometrics(context: box)
@@ -700,6 +700,7 @@ public struct UnlockScreen: View {
                 switch outcome {
                 case .succeeded:
                     guard !didUnlock else { return }
+                    password = ""
                     didUnlock = true
                     successCount &+= 1
                     unlockExitTask?.cancel()
@@ -769,12 +770,10 @@ public struct UnlockScreen: View {
 
         passwordUnlockTask?.cancel()
         passwordUnlockTask = Task {
-            defer {
-                isUnlocking = false
-                passwordUnlockTask = nil
-            }
             do {
                 try await store.unlockWithPassword(candidate)
+                isUnlocking = false
+                passwordUnlockTask = nil
                 guard !Task.isCancelled, !didUnlock else { return }
                 didUnlock = true
                 successCount &+= 1
@@ -782,6 +781,8 @@ public struct UnlockScreen: View {
                 guard !Task.isCancelled else { return }
                 onUnlocked?()
             } catch {
+                isUnlocking = false
+                passwordUnlockTask = nil
                 guard !Task.isCancelled else { return }
                 passwordFailed = true
                 let mapped = VaultCoreError.map(error)
@@ -795,7 +796,13 @@ public struct UnlockScreen: View {
                     try? await Task.sleep(for: .milliseconds(500))
                 }
                 guard !Task.isCancelled else { return }
+                #if os(macOS)
+                macPasswordFocusTrigger &+= 1
+                macBiometrics.resetRetries()
+                armMacTouchIDIfForeground()
+                #else
                 isPasswordFieldFocused = true
+                #endif
             }
         }
     }
