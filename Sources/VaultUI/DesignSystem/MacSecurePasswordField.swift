@@ -1,0 +1,166 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+
+/// AppKit-backed single-line `NSSecureTextField` for macOS unlock and SSH approval prompts.
+///
+/// Unlike SwiftUI's `SecureField` paired with `@FocusState`, becoming first responder with
+/// seeded text (e.g. when the user starts typing while Touch ID is active) places the insertion
+/// caret at the end instead of selecting all text and overwriting the first typed character.
+struct MacSecurePasswordField: NSViewRepresentable {
+    @Binding var text: String
+    var isFocused: Binding<Bool>?
+    var focusTrigger: Int = 0
+    var autoFocus: Bool = true
+    var isDisabled: Bool = false
+    var accessibilityLabel: String
+    var onSubmit: () -> Void
+    var onCancel: (() -> Bool)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> CaretEndSecureTextField {
+        let field = CaretEndSecureTextField()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 14)
+        field.textColor = .labelColor
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.isScrollable = true
+        field.allowsEditingTextAttributes = false
+        field.contentType = NSTextContentType(rawValue: "none")
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        field.setAccessibilityLabel(accessibilityLabel)
+        field.stringValue = text
+        field.isEnabled = !isDisabled
+        field.autoFocusOnAttach = autoFocus
+        field.delegate = context.coordinator
+        context.coordinator.shouldCollapseSelectionOnBeginEditing = !text.isEmpty
+        context.coordinator.lastFocusTrigger = focusTrigger
+        return field
+    }
+
+    func updateNSView(_ field: CaretEndSecureTextField, context: Context) {
+        context.coordinator.parent = self
+        field.autoFocusOnAttach = autoFocus
+        if field.isEnabled != !isDisabled {
+            field.isEnabled = !isDisabled
+        }
+        if field.accessibilityLabel() != accessibilityLabel {
+            field.setAccessibilityLabel(accessibilityLabel)
+        }
+        if field.stringValue != text {
+            field.stringValue = text
+            if let editor = field.currentEditor() as? NSTextView {
+                let end = (text as NSString).length
+                editor.selectedRange = NSRange(location: end, length: 0)
+            } else if !text.isEmpty {
+                context.coordinator.shouldCollapseSelectionOnBeginEditing = true
+            }
+        }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            if !text.isEmpty {
+                context.coordinator.shouldCollapseSelectionOnBeginEditing = true
+            }
+            field.focusAndPlaceCaretAtEnd()
+        }
+    }
+
+    final class CaretEndSecureTextField: NSSecureTextField {
+        var autoFocusOnAttach = true
+        private var didAutoFocus = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, autoFocusOnAttach, !didAutoFocus else { return }
+            didAutoFocus = true
+            focusAndPlaceCaretAtEnd()
+        }
+
+        func focusAndPlaceCaretAtEnd() {
+            guard isEnabled, let window else { return }
+            if window.firstResponder !== currentEditor() {
+                window.makeFirstResponder(self)
+            }
+            collapseSelectionToEnd()
+            if window.firstResponder !== currentEditor() {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isEnabled, let window = self.window else { return }
+                    if window.firstResponder !== self.currentEditor() {
+                        window.makeFirstResponder(self)
+                    }
+                    self.collapseSelectionToEnd()
+                }
+            }
+        }
+
+        func collapseSelectionToEnd() {
+            guard let editor = currentEditor() as? NSTextView else { return }
+            let end = (stringValue as NSString).length
+            editor.selectedRange = NSRange(location: end, length: 0)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: MacSecurePasswordField
+        var shouldCollapseSelectionOnBeginEditing = false
+        var lastFocusTrigger = 0
+
+        init(_ parent: MacSecurePasswordField) {
+            self.parent = parent
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            if shouldCollapseSelectionOnBeginEditing,
+               let field = obj.object as? CaretEndSecureTextField {
+                shouldCollapseSelectionOnBeginEditing = false
+                field.collapseSelectionToEnd()
+            }
+            if let isFocused = parent.isFocused {
+                DispatchQueue.main.async {
+                    if !isFocused.wrappedValue {
+                        isFocused.wrappedValue = true
+                    }
+                }
+            }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            if let isFocused = parent.isFocused {
+                DispatchQueue.main.async {
+                    if isFocused.wrappedValue {
+                        isFocused.wrappedValue = false
+                    }
+                }
+            }
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            shouldCollapseSelectionOnBeginEditing = false
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSResponder.insertNewline(_:)):
+                parent.onSubmit()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                return parent.onCancel?() ?? false
+            default:
+                return false
+            }
+        }
+    }
+}
+#endif

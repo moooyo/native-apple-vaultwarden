@@ -503,6 +503,32 @@ struct VaultUIScreenTests {
         controller.resetFallback()
         #expect(controller.fallbackActive == false)
     }
+
+    @Test("MacSecurePasswordField places caret at end of seeded text instead of selecting all")
+    func macSecurePasswordFieldCaretAtEnd() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 320, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let field = MacSecurePasswordField.CaretEndSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = "a"
+        window.contentView?.addSubview(field)
+        field.focusAndPlaceCaretAtEnd()
+
+        let editor = field.currentEditor() as? NSTextView
+        #expect(editor != nil)
+        #expect(editor?.selectedRange == NSRange(location: 1, length: 0))
+
+        editor?.insertText("b", replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(field.stringValue == "ab")
+        window.close()
+    }
     #endif
 
     @Test("SessionTimeoutCoordinator start() after stop() preserves lastActivityAt while unlocked")
