@@ -115,7 +115,7 @@ public struct GeneratorScreen: View {
             }
             #endif
         }
-        .navigationTitle(Text("Generator", bundle: .module))
+        .navigationTitle(String(localized: "Generator", bundle: .module, locale: locale))
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .sensoryFeedback(.selection, trigger: modeSwitchTrigger)
         .sensoryFeedback(.selection, trigger: regenerateTrigger)

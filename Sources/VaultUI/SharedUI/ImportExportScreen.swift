@@ -138,7 +138,7 @@ public struct ImportExportScreen: View {
                 #if !os(macOS)
                 .background(VaultTokens.Colors.groupedBackground)
                 #endif
-                .navigationTitle(Text("Import & Export", bundle: .module))
+                .navigationTitle(String(localized: "Import & Export", bundle: .module))
             }
         }
         .fileImporter(isPresented: $isPickingImportFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in

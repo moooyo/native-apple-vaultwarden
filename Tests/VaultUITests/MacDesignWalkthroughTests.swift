@@ -730,6 +730,7 @@ struct MacDesignWalkthroughTests {
 
 #if os(macOS)
 private struct WalkthroughMacWorkspaceHarness: View {
+    @Environment(\.locale) private var locale
     let store: VaultStore
     let account: AccountInfo
     let selectedID: String?
@@ -754,7 +755,7 @@ private struct WalkthroughMacWorkspaceHarness: View {
                 }
             }
             .listStyle(.inset)
-            .navigationTitle(Text("All Items", bundle: .vaultUI))
+            .navigationTitle(String(localized: "All Items", bundle: .vaultUI, locale: locale))
             .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {

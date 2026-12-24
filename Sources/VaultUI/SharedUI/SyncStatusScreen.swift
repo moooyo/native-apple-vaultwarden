@@ -15,7 +15,7 @@ public struct SyncStatusScreen: View {
 
     public var body: some View {
         if showsNavigationTitle {
-            syncForm.navigationTitle(Text("Sync Status", bundle: .module))
+            syncForm.navigationTitle(String(localized: "Sync Status", bundle: .module))
         } else {
             syncForm
         }

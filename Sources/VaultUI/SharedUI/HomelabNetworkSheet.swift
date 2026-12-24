@@ -246,7 +246,7 @@ struct HomelabNetworkSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(Text("Homelab Networking", bundle: .module))
+            .navigationTitle(String(localized: "Homelab Networking", bundle: .module))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

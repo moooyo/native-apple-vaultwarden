@@ -1084,7 +1084,7 @@ public struct ManageFoldersScreen: View {
         #if !os(macOS)
         .listStyle(.insetGrouped)
         #endif
-        .navigationTitle(Text("Folders", bundle: .module))
+        .navigationTitle(String(localized: "Folders", bundle: .module))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { store.beginCreateFolder() } label: {
