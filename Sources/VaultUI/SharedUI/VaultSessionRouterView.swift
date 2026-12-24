@@ -14,6 +14,7 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
 
     private let store: VaultStore
     private let isBiometricAutoTriggerPaused: Bool
+    private let animatePhaseTransitions: Bool
     private let onAuthenticated: () -> Void
     private let onSignOut: () -> Void
     @ViewBuilder private let unlockedContent: (AccountInfo) -> UnlockedContent
@@ -26,12 +27,14 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
     public init(
         store: VaultStore,
         isBiometricAutoTriggerPaused: Bool = false,
+        animatePhaseTransitions: Bool = true,
         onAuthenticated: @escaping () -> Void = {},
         onSignOut: @escaping () -> Void,
         @ViewBuilder unlockedContent: @escaping (AccountInfo) -> UnlockedContent
     ) {
         self.store = store
         self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
+        self.animatePhaseTransitions = animatePhaseTransitions
         self.onAuthenticated = onAuthenticated
         self.onSignOut = onSignOut
         self.unlockedContent = unlockedContent
@@ -94,7 +97,10 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
                 reauthenticationBanner(for: account)
             }
         }
-        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30), value: phaseKind)
+        .animation(
+            animatePhaseTransitions ? VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30) : nil,
+            value: phaseKind
+        )
         .sheet(isPresented: isReauthSheetPresented, onDismiss: dismissReauthentication) {
             if let vm = reauthViewModel {
                 reauthenticationSheet(viewModel: vm)

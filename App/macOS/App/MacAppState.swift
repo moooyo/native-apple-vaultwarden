@@ -189,6 +189,11 @@ final class MacAppState {
             )
             let activity = MacSystemActivityAdapter(coordinator: timeout)
 
+            // Resolve persisted account, policy, and biometric availability before exposing
+            // `store` to SwiftUI so the root router mounts directly in its real phase without
+            // flashing `.signedOut` (LoginScreen) or bouncing the window size on launch.
+            await store.bootstrap()
+
             self.database = result.database
             self.engine = result.engine
             self.store = store
@@ -203,7 +208,6 @@ final class MacAppState {
             }
 
             activity.start()
-            await store.bootstrap()
             startObservingStoreLifecycle()
             handlePhaseChanged()
             Self.logger.notice("OpenVault macOS composition root initialized.")
