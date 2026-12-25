@@ -21,6 +21,31 @@ public struct MacMenuBarPopoverContent: View {
         let code: String
     }
 
+    internal enum InlineRepromptAction: Sendable, Equatable {
+        case copyPassword
+        case copyTOTP
+
+        var reasonKey: LocalizedStringKey {
+            switch self {
+            case .copyPassword: "Confirm master password to copy password"
+            case .copyTOTP: "Confirm master password to copy verification code"
+            }
+        }
+
+        var copiedBadgeSuffix: String {
+            switch self {
+            case .copyPassword: "p"
+            case .copyTOTP: "c"
+            }
+        }
+    }
+
+    private struct InlineRepromptRequest {
+        let id = UUID()
+        let item: VaultItemIndex
+        let action: InlineRepromptAction
+    }
+
     @State private var quickQuery = ""
     @State private var selectedRowID: String?
     @State private var copiedKey: String?
@@ -32,6 +57,13 @@ public struct MacMenuBarPopoverContent: View {
     @State private var shakeTrigger = 0
     @State private var hostWindow: NSWindow?
     @State private var hostWindowIsKey: Bool?
+    @State private var pendingReprompt: InlineRepromptRequest?
+    @State private var repromptPassword = ""
+    @State private var isVerifyingReprompt = false
+    @State private var repromptError: String?
+    @State private var repromptShakeTrigger = 0
+    @State private var repromptFocusTrigger = 0
+    @State private var repromptTask: Task<Void, Never>?
 
     public init(
         store: VaultStore,
@@ -67,6 +99,10 @@ public struct MacMenuBarPopoverContent: View {
                     Text(store.phase == .signedOut ? "Signed Out" : "Locked", bundle: .module)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
+                } else if pendingReprompt != nil {
+                    Text("Master Password Required", bundle: .module)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 14)
@@ -75,7 +111,11 @@ public struct MacMenuBarPopoverContent: View {
 
             switch store.phase {
             case .unlocked:
-                unlockedMenuContent
+                if let pendingReprompt {
+                    inlineRepromptContent(for: pendingReprompt)
+                } else {
+                    unlockedMenuContent
+                }
 
             case .locked(let account):
                 lockedMenuContent(account: account)
@@ -116,8 +156,11 @@ public struct MacMenuBarPopoverContent: View {
                     biometrics.resetRetries()
                     armBiometricsIfForeground()
                 }
-            } else if !biometrics.fallbackActive {
-                biometrics.cancel(onlyIfEmbedded: true)
+            } else {
+                repromptPassword = ""
+                if !biometrics.fallbackActive {
+                    biometrics.cancel(onlyIfEmbedded: true)
+                }
             }
         }
         .onChange(of: store.phase) { _, newPhase in
@@ -155,6 +198,7 @@ public struct MacMenuBarPopoverContent: View {
         selectedRowID = nil
         liveTOTPCodes = [:]
         unlockError = nil
+        cancelReprompt()
     }
 
     private func armBiometricsIfForeground() {
@@ -573,11 +617,212 @@ public struct MacMenuBarPopoverContent: View {
         flashCopied("\(cipherID)-u")
     }
 
+    private func inlineRepromptContent(for pending: InlineRepromptRequest) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                pending.item.tileBadge(size: 32, showWebsiteIcons: store.policy.showWebsiteIcons)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pending.item.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(pending.action.reasonKey, bundle: .module)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(VaultTokens.Colors.cardBackground, in: cardShape)
+            .overlay(
+                cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
+            )
+
+            if let repromptError {
+                ErrorBannerView(message: repromptError, isInline: true)
+            }
+
+            HStack(spacing: 8) {
+                MacSecurePasswordField(
+                    text: $repromptPassword,
+                    focusTrigger: repromptFocusTrigger,
+                    autoFocus: true,
+                    isDisabled: isVerifyingReprompt,
+                    accessibilityLabel: String(localized: "Master Password", bundle: .module),
+                    onSubmit: { submitReprompt() },
+                    onCancel: {
+                        guard !isVerifyingReprompt else { return true }
+                        cancelReprompt()
+                        return true
+                    }
+                )
+                .macPlaceholder(when: repromptPassword.isEmpty) {
+                    Text("Enter master password", bundle: .module)
+                        .font(.system(size: 14))
+                }
+                .privacySensitive()
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(VaultTokens.Colors.cardBackground, in: cardShape)
+            .overlay(
+                cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
+            )
+            .vaultShake(trigger: repromptShakeTrigger)
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button(role: .cancel) {
+                    cancelReprompt()
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .disabled(isVerifyingReprompt)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    submitReprompt()
+                } label: {
+                    if isVerifyingReprompt {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel(Text("Verifying…", bundle: .module))
+                    } else {
+                        Text("Verify", bundle: .module)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .disabled(repromptPassword.isEmpty || isVerifyingReprompt)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+    }
+
+    private func beginInlineReprompt(for item: VaultItemIndex, action: InlineRepromptAction) {
+        repromptTask?.cancel()
+        repromptTask = nil
+        selectedRowID = item.id
+        repromptPassword = ""
+        repromptError = nil
+        isVerifyingReprompt = false
+        pendingReprompt = InlineRepromptRequest(item: item, action: action)
+        repromptFocusTrigger &+= 1
+    }
+
+    private func cancelReprompt() {
+        repromptTask?.cancel()
+        repromptTask = nil
+        pendingReprompt = nil
+        repromptPassword = ""
+        isVerifyingReprompt = false
+        repromptError = nil
+    }
+
+    private func submitReprompt() {
+        guard let pending = pendingReprompt, !isVerifyingReprompt else { return }
+        let candidate = repromptPassword
+        guard !candidate.isEmpty else { return }
+        repromptPassword = ""
+        repromptError = nil
+        isVerifyingReprompt = true
+        let startGeneration = store.contentGeneration
+        repromptTask?.cancel()
+        repromptTask = Task {
+            defer {
+                if pendingReprompt?.id == pending.id {
+                    isVerifyingReprompt = false
+                    repromptTask = nil
+                }
+            }
+            do {
+                let didCopy = try await Self.executeInlineRepromptCopy(
+                    item: pending.item,
+                    action: pending.action,
+                    password: candidate,
+                    store: store,
+                    expectedContentGeneration: startGeneration
+                )
+                guard !Task.isCancelled,
+                      store.isUnlocked,
+                      store.contentGeneration == startGeneration,
+                      pendingReprompt?.id == pending.id else { return }
+                pendingReprompt = nil
+                isVerifyingReprompt = false
+                repromptTask = nil
+                repromptError = nil
+                if didCopy {
+                    flashCopied("\(pending.item.id)-\(pending.action.copiedBadgeSuffix)")
+                }
+            } catch {
+                guard !Task.isCancelled,
+                      store.contentGeneration == startGeneration,
+                      pendingReprompt?.id == pending.id else { return }
+                isVerifyingReprompt = false
+                let mapped = VaultCoreError.map(error)
+                repromptError = mapped == .invalidCredentials
+                    ? String(localized: "Incorrect master password.", bundle: .module)
+                    : mapped.localizedDescription
+                repromptShakeTrigger &+= 1
+                repromptFocusTrigger &+= 1
+            }
+        }
+    }
+
+    @MainActor
+    internal static func executeInlineRepromptCopy(
+        item: VaultItemIndex,
+        action: InlineRepromptAction,
+        password: String,
+        store: VaultStore,
+        expectedContentGeneration: UInt64? = nil,
+        copySecret: (@MainActor (_ value: String, _ label: String, _ cipherID: String) -> Void)? = nil
+    ) async throws -> Bool {
+        let generation = expectedContentGeneration ?? store.contentGeneration
+        let deliverCopy: @MainActor (String, String, String) -> Void = copySecret ?? { value, label, cipherID in
+            store.copyPlaintext(
+                value,
+                label: label,
+                cipherID: cipherID,
+                isSensitive: true,
+                showToast: false
+            )
+        }
+        switch action {
+        case .copyPassword:
+            let detail = try await store.engine.cipherDetail(id: item.id, repromptPassword: password)
+            guard !Task.isCancelled,
+                  store.isUnlocked,
+                  store.contentGeneration == generation,
+                  let value = detail.login?.password,
+                  !value.isEmpty else { return false }
+            deliverCopy(value, String(localized: "Password", bundle: .module), item.id)
+            return true
+
+        case .copyTOTP:
+            let snapshot = try await store.engine.totpCode(cipherID: item.id, at: Date(), repromptPassword: password)
+            guard !Task.isCancelled,
+                  store.isUnlocked,
+                  store.contentGeneration == generation,
+                  let code = snapshot?.code,
+                  !code.isEmpty else { return false }
+            deliverCopy(code, String(localized: "Verification Code", bundle: .module), item.id)
+            return true
+        }
+    }
+
     private func copyQuickPassword(item: VaultItemIndex) {
         if item.reprompt != 0 {
-            onNavigateToCipher(item.id)
-            onOpenMainWindow()
-            store.copyPassword(for: item)
+            beginInlineReprompt(for: item, action: .copyPassword)
             return
         }
         Task {
@@ -597,9 +842,7 @@ public struct MacMenuBarPopoverContent: View {
 
     private func copyQuickTOTP(item: VaultItemIndex) {
         if item.reprompt != 0 {
-            onNavigateToCipher(item.id)
-            onOpenMainWindow()
-            store.copyTOTP(for: item)
+            beginInlineReprompt(for: item, action: .copyTOTP)
             return
         }
         Task {
