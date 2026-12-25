@@ -529,6 +529,93 @@ struct VaultUIScreenTests {
         #expect(field.stringValue == "ab")
         window.close()
     }
+
+    @Test("Menu bar inline reprompt verifies master password and copies secret without routing to main window")
+    func menuBarInlineRepromptCopiesPasswordAndTOTP() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-mb-reprompt-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        let key = try UIStubVaultURLProtocol.fixtureKey()
+        defer { key.erase() }
+        let totpCipher = CipherResponse(
+            id: "reprompt-totp",
+            type: .login,
+            name: try SymmetricCrypto.encrypt("Protected Login", using: key),
+            reprompt: 1,
+            login: LoginModel(
+                password: try SymmetricCrypto.encrypt("top-secret-pw", using: key),
+                totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: key)
+            ),
+            revisionDate: Date()
+        )
+        try await store.engine.database.upsertCipher(totpCipher)
+        await store.lock()
+        try await store.unlockWithPassword(Self.fixturePassword)
+
+        let item = try #require(store.item(for: "reprompt-totp"))
+        #expect(item.reprompt == 1)
+
+        var copied: [(value: String, label: String, cipherID: String)] = []
+        let capture: @MainActor (String, String, String) -> Void = { value, label, cipherID in
+            copied.append((value, label, cipherID))
+        }
+
+        // Wrong master password fails without touching clipboard or delegating to store.pendingReprompt.
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await MacMenuBarPopoverContent.executeInlineRepromptCopy(
+                item: item,
+                action: .copyPassword,
+                password: "WrongPassword!",
+                store: store,
+                copySecret: capture
+            )
+        }
+        #expect(copied.isEmpty)
+        #expect(store.pendingReprompt == nil)
+
+        // Correct master password decrypts and copies password inline.
+        let copiedPw = try await MacMenuBarPopoverContent.executeInlineRepromptCopy(
+            item: item,
+            action: .copyPassword,
+            password: Self.fixturePassword,
+            store: store,
+            copySecret: capture
+        )
+        #expect(copiedPw == true)
+        #expect(copied.count == 1)
+        #expect(copied[0].value == "top-secret-pw")
+        #expect(copied[0].cipherID == "reprompt-totp")
+        #expect(store.pendingReprompt == nil)
+
+        // Correct master password decrypts and copies TOTP inline.
+        let copiedTOTP = try await MacMenuBarPopoverContent.executeInlineRepromptCopy(
+            item: item,
+            action: .copyTOTP,
+            password: Self.fixturePassword,
+            store: store,
+            copySecret: capture
+        )
+        #expect(copiedTOTP == true)
+        #expect(copied.count == 2)
+        #expect(copied[1].value.count == 6)
+        let isAllDigits = copied[1].value.allSatisfy(\.isNumber)
+        #expect(isAllDigits)
+        #expect(store.pendingReprompt == nil)
+
+        // Stale contentGeneration aborts without copying.
+        let staleResult = try await MacMenuBarPopoverContent.executeInlineRepromptCopy(
+            item: item,
+            action: .copyPassword,
+            password: Self.fixturePassword,
+            store: store,
+            expectedContentGeneration: store.contentGeneration &+ 1,
+            copySecret: capture
+        )
+        #expect(staleResult == false)
+        #expect(copied.count == 2)
+    }
     #endif
 
     @Test("SessionTimeoutCoordinator start() after stop() preserves lastActivityAt while unlocked")
