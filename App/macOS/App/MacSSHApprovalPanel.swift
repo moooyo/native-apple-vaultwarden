@@ -166,7 +166,7 @@ final class MacSSHApprovalCoordinator {
 
                 let panel = NSPanel(
                     contentRect: NSRect(x: 0, y: 0, width: 400, height: 444),
-                    styleMask: [.titled, .fullSizeContentView],
+                    styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
                     backing: .buffered,
                     defer: false
                 )
@@ -178,13 +178,15 @@ final class MacSSHApprovalCoordinator {
                 panel.level = .modalPanel
                 panel.isFloatingPanel = true
                 panel.hidesOnDeactivate = false
+                panel.becomesKeyOnlyIfNeeded = false
+                panel.canHide = false
                 panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
                 let focusState = SSHApprovalPanelFocusState()
                 let bringPanelToFront: @MainActor () -> Void = { [weak panel, weak focusState] in
                     guard let panel, !hasResumed else { return }
-                    NSApp.activate(ignoringOtherApps: true)
-                    panel.makeKeyAndOrderFront(nil)
+                    panel.orderFrontRegardless()
+                    panel.makeKey()
                     focusState?.isKey = panel.isKeyWindow && NSApp.isActive
                 }
 
@@ -304,7 +306,8 @@ final class MacSSHApprovalCoordinator {
                 ) { [weak panel, weak focusState] _ in
                     MainActor.assumeIsolated {
                         guard let panel, panel.isVisible else { return }
-                        panel.makeKeyAndOrderFront(nil)
+                        panel.orderFrontRegardless()
+                        panel.makeKey()
                         focusState?.isKey = panel.isKeyWindow && NSApp.isActive
                     }
                 }
