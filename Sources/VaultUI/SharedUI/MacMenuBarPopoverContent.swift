@@ -243,8 +243,8 @@ public struct MacMenuBarPopoverContent: View {
                         Button {
                             biometrics.resetRetries()
                             if !isWindowForeground, let window = hostWindow {
-                                NSApp.activate(ignoringOtherApps: true)
-                                window.makeKeyAndOrderFront(nil)
+                                window.orderFrontRegardless()
+                                window.makeKey()
                                 if biometrics.fallbackActive || !autoPromptBiometrics {
                                     startBiometricUnlock(for: account, automatic: false)
                                 }
