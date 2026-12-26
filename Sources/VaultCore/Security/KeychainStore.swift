@@ -10,6 +10,7 @@ public enum SecurityBridgeError: Error, LocalizedError, Sendable, Equatable {
     case notFound
     case biometricInvalidated
     case userCancelled
+    case userFallback
     case authenticationFailed
     case embeddedPresentationUnavailable
     case invalidUserKey
@@ -26,6 +27,8 @@ public enum SecurityBridgeError: Error, LocalizedError, Sendable, Equatable {
             return "Biometric unlock was invalidated and must be re-enabled with your master password."
         case .userCancelled:
             return "Biometric authentication was cancelled."
+        case .userFallback:
+            return "Master password unlock was requested."
         case .authenticationFailed:
             return "Biometric authentication failed."
         case .embeddedPresentationUnavailable:
@@ -431,7 +434,9 @@ public final class DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore, S
             }
             #endif
             switch laError.code {
-            case .userCancel, .appCancel, .systemCancel, .userFallback:
+            case .userFallback:
+                throw SecurityBridgeError.userFallback
+            case .userCancel, .appCancel, .systemCancel:
                 throw SecurityBridgeError.userCancelled
             case .biometryNotAvailable, .biometryNotEnrolled, .passcodeNotSet:
                 throw SecurityBridgeError.unavailable

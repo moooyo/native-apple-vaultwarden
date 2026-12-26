@@ -38,7 +38,11 @@ struct DividedDetailCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                     if idx > 0 {
-                        Divider().padding(.leading, row.dividerInset)
+                        #if os(macOS)
+                        Divider().padding(.horizontal, row.dividerInset)
+                        #else
+                        Divider().padding(.leading, row.dividerInset).padding(.trailing, 16)
+                        #endif
                     }
                     row.content
                 }
@@ -73,7 +77,8 @@ struct DetailRowActions {
         field: DetailSecretFieldKind,
         maskedDisplayOverride: String? = nil,
         maskedDisplayText: Text? = nil,
-        disableMacHoverReveal: Bool = false
+        disableMacHoverReveal: Bool = false,
+        allowsMultiline: Bool = false
     ) -> some View {
         CopyableFieldRow(
             label: label,
@@ -81,6 +86,7 @@ struct DetailRowActions {
             isSecret: true,
             isRevealed: isRevealed(field),
             monospaced: true,
+            allowsMultiline: allowsMultiline,
             maskedDisplayOverride: maskedDisplayOverride,
             maskedDisplayText: maskedDisplayText,
             disableMacHoverReveal: disableMacHoverReveal || defaultDisableMacHoverReveal,
@@ -89,11 +95,18 @@ struct DetailRowActions {
         )
     }
 
-    func plainRow(label: Text, copyLabel: String, value: String, monospaced: Bool = false) -> some View {
+    func plainRow(
+        label: Text,
+        copyLabel: String,
+        value: String,
+        monospaced: Bool = false,
+        allowsMultiline: Bool = false
+    ) -> some View {
         CopyableFieldRow(
             label: label,
             value: value,
             monospaced: monospaced,
+            allowsMultiline: allowsMultiline,
             onCopy: { copy(value, copyLabel, false, false) }
         )
     }
@@ -157,23 +170,54 @@ struct LoginDetailCards: View {
         #if os(macOS)
         // On macOS, Passkeys and Websites sit inside the SAME primary card (`Mac-Vault.dc.html:52-82`).
         for (idx, pk) in login.passkeys.enumerated() {
+            let primaryTitle = Self.passkeyPrimaryTitle(pk)
             rows.append(DetailCardRow(id: "pk-\(idx)") {
                 HStack(spacing: 12) {
                     Text("Passkey", bundle: .module)
                         .font(VaultTokens.Typography.macBody)
                         .foregroundStyle(.secondary)
                         .frame(width: 88, alignment: .leading)
-                    Self.passkeyCreatedText(pk.creationDate)
-                        .font(VaultTokens.Typography.macBody)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let primaryTitle {
+                            Text(primaryTitle)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Self.passkeyCreatedText(pk.creationDate)
+                                .font(VaultTokens.Typography.macFootnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Self.passkeyCreatedText(pk.creationDate)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer(minLength: 0)
+                    if cipher.deletedDate == nil {
+                        Button(role: .destructive) {
+                            passkeyPendingDeletion = pk
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(Text("Remove Passkey", bundle: .module))
+                        .accessibilityLabel(Text("Remove Passkey", bundle: .module))
+                    }
                 }
                 .padding(.horizontal, 16)
+                .padding(.vertical, primaryTitle == nil ? 0 : 6)
                 .frame(minHeight: 44)
                 .contextMenu {
-                    Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
-                        Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                    if cipher.deletedDate == nil {
+                        Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
+                            Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                        }
                     }
                 }
             })
@@ -274,6 +318,7 @@ struct LoginDetailCards: View {
         }
 
         for (idx, pk) in login.passkeys.enumerated() {
+            let primaryTitle = Self.passkeyPrimaryTitle(pk)
             rows.append(DetailCardRow(id: "pk-\(idx)", dividerInset: 58) {
                 HStack(spacing: 12) {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -285,21 +330,45 @@ struct LoginDetailCards: View {
                                 .foregroundStyle(Color.accentColor)
                         }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Passkey", bundle: .module)
-                            .font(.body)
-                            .foregroundStyle(.primary)
+                        if let primaryTitle {
+                            Text(primaryTitle)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                        } else {
+                            Text("Passkey", bundle: .module)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                        }
                         Self.passkeyCreatedText(pk.creationDate)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 0)
+                    if cipher.deletedDate == nil {
+                        Button(role: .destructive) {
+                            passkeyPendingDeletion = pk
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Remove Passkey", bundle: .module))
+                    }
                 }
-                .padding(.horizontal, 16)
+                .padding(.leading, 16)
+                .padding(.trailing, cipher.deletedDate == nil ? 6 : 16)
                 .padding(.vertical, 8)
                 .frame(minHeight: 60)
                 .contextMenu {
-                    Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
-                        Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                    if cipher.deletedDate == nil {
+                        Button(role: .destructive) { passkeyPendingDeletion = pk } label: {
+                            Label { Text("Remove Passkey", bundle: .module) } icon: { Image(systemName: "trash") }
+                        }
                     }
                 }
             })
@@ -313,7 +382,7 @@ struct LoginDetailCards: View {
             DisclosureGroup(isExpanded: $showPasswordHistory) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(cipher.passwordHistory.enumerated()), id: \.offset) { idx, entry in
-                        if idx > 0 { Divider().padding(.leading, 16) }
+                        if idx > 0 { Divider().padding(.horizontal, 16) }
                         actions.secretRow(
                             label: Text(entry.lastUsedDate, format: .dateTime.year().month().day()),
                             copyLabel: String(localized: "Previous Password", bundle: .module),
@@ -389,6 +458,7 @@ struct LoginDetailCards: View {
             .frame(minHeight: 46)
             .overlay(alignment: .bottom) {
                 OTPProgressBar(secondsRemaining: remaining, period: period)
+                    .padding(.horizontal, 16)
             }
             .background(isHoveringTOTP ? Color.primary.opacity(0.045) : Color.clear)
             .contentShape(Rectangle())
@@ -448,14 +518,24 @@ struct LoginDetailCards: View {
         return url
     }
 
+    static func passkeyPrimaryTitle(_ pk: PlaintextPasskey) -> String? {
+        let user = [pk.userName, pk.userDisplayName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let rp = [pk.rpName, pk.rpID]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        switch (user, rp) {
+        case let (u?, r?): return "\(u) · \(r)"
+        case let (u?, nil): return u
+        case let (nil, r?): return r
+        case (nil, nil): return nil
+        }
+    }
+
     static func passkeyCreatedText(_ date: Date?) -> Text {
         guard let date else { return Text("Passkey", bundle: .module) }
-        let cal = Calendar.current
-        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-        let formatted = String(
-            format: "%d/%d/%d %02d:%02d",
-            comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1, comps.hour ?? 0, comps.minute ?? 0
-        )
+        let formatted = date.formatted(date: .abbreviated, time: .shortened)
         return Text("Created \(formatted)", bundle: .module)
     }
 }
@@ -545,7 +625,8 @@ struct IdentityDetailCard: View {
                     actions.plainRow(
                         label: Text(LocalizedStringKey(key), bundle: .module),
                         copyLabel: Bundle.module.localizedString(forKey: key, value: key, table: nil),
-                        value: val
+                        value: val,
+                        allowsMultiline: id == "address"
                     )
                 })
             }
@@ -584,12 +665,24 @@ struct SSHKeyDetailCard: View {
         var list: [DetailCardRow] = []
         if let pub = ssh.publicKey, !pub.isEmpty {
             list.append(DetailCardRow(id: "pub") {
-                actions.plainRow(label: Text("Public Key", bundle: .module), copyLabel: String(localized: "Public Key", bundle: .module), value: pub, monospaced: true)
+                actions.plainRow(
+                    label: Text("Public Key", bundle: .module),
+                    copyLabel: String(localized: "Public Key", bundle: .module),
+                    value: pub,
+                    monospaced: true,
+                    allowsMultiline: true
+                )
             })
         }
         if let fp = ssh.keyFingerprint, !fp.isEmpty {
             list.append(DetailCardRow(id: "fp") {
-                actions.plainRow(label: Text("Fingerprint", bundle: .module), copyLabel: String(localized: "Fingerprint", bundle: .module), value: fp, monospaced: true)
+                actions.plainRow(
+                    label: Text("Fingerprint", bundle: .module),
+                    copyLabel: String(localized: "Fingerprint", bundle: .module),
+                    value: fp,
+                    monospaced: true,
+                    allowsMultiline: true
+                )
             })
         }
         if let priv = ssh.privateKey, !priv.isEmpty {
@@ -600,15 +693,17 @@ struct SSHKeyDetailCard: View {
                     copyLabel: String(localized: "Private Key", bundle: .module),
                     value: priv,
                     field: .sshPrivateKey,
-                    maskedDisplayText: Text("Hidden; decrypted only when copied", bundle: .module),
-                    disableMacHoverReveal: true
+                    maskedDisplayText: Text("Hidden — click to view or copy", bundle: .module),
+                    disableMacHoverReveal: true,
+                    allowsMultiline: true
                 )
                 #else
                 actions.secretRow(
                     label: Text("Private Key", bundle: .module),
                     copyLabel: String(localized: "Private Key", bundle: .module),
                     value: priv,
-                    field: .sshPrivateKey
+                    field: .sshPrivateKey,
+                    allowsMultiline: true
                 )
                 #endif
             })

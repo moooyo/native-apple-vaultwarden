@@ -26,6 +26,7 @@ public final class LoginViewModel {
     public private(set) var passwordHintMessage: String?
     public private(set) var hasPendingTwoFactorPassword: Bool = false
     public private(set) var hasPendingCustomHeaders: Bool = false
+    public private(set) var hasSentInitialEmailCode: Bool = false
 
     @ObservationIgnored private let store: VaultStore
     @ObservationIgnored private let preferences: UserDefaults
@@ -33,6 +34,8 @@ public final class LoginViewModel {
     @ObservationIgnored private let now: @Sendable () -> ContinuousClock.Instant
     @ObservationIgnored private var twoFactorBackgroundGraceTask: Task<Void, Never>?
     @ObservationIgnored private var twoFactorBackgroundDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var preLoginBackgroundGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var preLoginBackgroundDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var pendingTwoFactorPassword: String? {
         didSet { hasPendingTwoFactorPassword = pendingTwoFactorPassword != nil }
     }
@@ -48,23 +51,46 @@ public final class LoginViewModel {
     }
 
     public var serverHostDisplay: String {
-        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.displayAddress(for: serverURL)
+    }
+
+    public static func displayAddress(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
-            if let port = comps.port { return "\(host):\(port)" }
-            return host
+            var base = host
+            if let port = comps.port { base += ":\(port)" }
+            let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !path.isEmpty { base += "/\(path)" }
+            return base
         }
         return trimmed.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
     }
 
+    private static func normalizedServerKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        return withScheme.lowercased()
+    }
+
     public var recentServers: [RecentServerRecord] {
-        var items = store.recentServers
+        var items: [RecentServerRecord] = []
+        var seen = Set<String>()
+        for rec in store.recentServers {
+            let key = Self.normalizedServerKey(rec.url)
+            if seen.insert(key).inserted {
+                items.append(RecentServerRecord(url: rec.url, host: Self.displayAddress(for: rec.url)))
+            }
+        }
         let currentURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentHost = serverHostDisplay
-        if !currentHost.isEmpty && !items.contains(where: { $0.host.caseInsensitiveCompare(currentHost) == .orderedSame }) {
-            let normalized = currentURL.contains("://") ? currentURL : "https://\(currentURL)"
-            items.insert(RecentServerRecord(url: normalized, host: currentHost), at: 0)
+        let currentDisplay = serverHostDisplay
+        if !currentDisplay.isEmpty {
+            let key = Self.normalizedServerKey(currentURL)
+            if !seen.contains(key) {
+                let normalized = currentURL.contains("://") ? currentURL : "https://\(currentURL)"
+                items.insert(RecentServerRecord(url: normalized, host: currentDisplay), at: 0)
+            }
         }
         return items
     }
@@ -77,13 +103,25 @@ public final class LoginViewModel {
         }
     }
 
-    public func selectServer(url raw: String) {
+    @discardableResult
+    public func selectServer(url raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty else { return }
-        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        serverURL = normalized
-        preferences.set(normalized, forKey: Self.lastServerURLKey)
-        Task { await store.recordRecentServer(url: normalized) }
+        guard !trimmed.isEmpty else { return false }
+        guard let parsed = ServerEnvironment.parseServerURL(trimmed) else {
+            errorMessage = NetworkingError.invalidServerURL.localizedDescription
+            return false
+        }
+        do {
+            let env = try ServerEnvironment(baseURL: parsed)
+            let normalized = env.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            serverURL = normalized
+            errorMessage = nil
+            preferences.set(normalized, forKey: Self.lastServerURLKey)
+            return true
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+            return false
+        }
     }
 
     public var hasHomelabOverrides: Bool {
@@ -131,12 +169,14 @@ public final class LoginViewModel {
 
     isolated deinit {
         twoFactorBackgroundGraceTask?.cancel()
+        preLoginBackgroundGraceTask?.cancel()
     }
 
     /// Immediately clears all transient authentication secrets and exits any active 2FA step
     /// so the form never remains on a deadlocked 2FA screen without a pending password.
     public func clearSecretsOnBackground() {
         cancelTwoFactorBackgroundGracePeriod()
+        cancelPreLoginBackgroundGracePeriod()
         password = ""
         pendingTwoFactorPassword = nil
         twoFactorChallenge = nil
@@ -145,10 +185,12 @@ public final class LoginViewModel {
         customHeadersText = ""
         pendingCustomHeaders = [:]
         emailCodeSentMessage = nil
+        hasSentInitialEmailCode = false
     }
 
-    /// Scene-phase-aware secret hygiene supporting a 2-minute background grace period during 2FA
-    /// so users can briefly switch to an authenticator/mail app or present a system WebAuthn sheet.
+    /// Scene-phase-aware secret hygiene supporting a 2-minute background grace period during both
+    /// pre-login credential/header entry and 2FA so users can briefly switch apps to copy Homelab
+    /// headers, passwords, or authenticator/email codes.
     public func handleScenePhaseChange(isActive: Bool, isBackground: Bool) {
         if isActive {
             if twoFactorChallenge != nil,
@@ -157,14 +199,20 @@ public final class LoginViewModel {
                 expireTwoFactorBackgroundGracePeriod()
                 return
             }
+            if twoFactorChallenge == nil,
+               let deadline = preLoginBackgroundDeadline,
+               now() >= deadline {
+                expirePreLoginBackgroundGracePeriod()
+                return
+            }
             cancelTwoFactorBackgroundGracePeriod()
+            cancelPreLoginBackgroundGracePeriod()
             return
         }
         if twoFactorChallenge == nil {
-            password = ""
-            pendingTwoFactorPassword = nil
-            customHeadersText = ""
-            pendingCustomHeaders = [:]
+            if isBackground {
+                beginPreLoginBackgroundGracePeriod()
+            }
             return
         }
         password = ""
@@ -175,6 +223,36 @@ public final class LoginViewModel {
             beginTwoFactorBackgroundGracePeriod()
         }
         #endif
+    }
+
+    private func beginPreLoginBackgroundGracePeriod() {
+        let hasSensitiveDraft = !password.isEmpty || !customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasSensitiveDraft, preLoginBackgroundDeadline == nil else { return }
+        let grace = twoFactorBackgroundGraceDuration
+        preLoginBackgroundDeadline = now().advanced(by: grace)
+        preLoginBackgroundGraceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: grace)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.twoFactorChallenge == nil else { return }
+            self.expirePreLoginBackgroundGracePeriod()
+        }
+    }
+
+    private func cancelPreLoginBackgroundGracePeriod() {
+        preLoginBackgroundGraceTask?.cancel()
+        preLoginBackgroundGraceTask = nil
+        preLoginBackgroundDeadline = nil
+    }
+
+    private func expirePreLoginBackgroundGracePeriod() {
+        cancelPreLoginBackgroundGracePeriod()
+        password = ""
+        pendingTwoFactorPassword = nil
+        customHeadersText = ""
+        pendingCustomHeaders = [:]
     }
 
     public func beginTwoFactorBackgroundGracePeriod() {
@@ -208,12 +286,20 @@ public final class LoginViewModel {
 
     public func cancelTwoFactor() {
         cancelTwoFactorBackgroundGracePeriod()
+        if customHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !pendingCustomHeaders.isEmpty {
+            customHeadersText = pendingCustomHeaders
+                .sorted(by: { $0.key < $1.key })
+                .map { "\($0.key): \($0.value)" }
+                .joined(separator: "\n")
+        }
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""
         pendingTwoFactorPassword = nil
         pendingCustomHeaders = [:]
         emailCodeSentMessage = nil
+        hasSentInitialEmailCode = false
         errorMessage = nil
     }
 
@@ -282,6 +368,7 @@ public final class LoginViewModel {
                 twoFactor: twoFactorRequest
             )
             cancelTwoFactorBackgroundGracePeriod()
+            cancelPreLoginBackgroundGracePeriod()
             serverURL = account.serverURL
             preferences.set(account.serverURL, forKey: Self.lastServerURLKey)
             customHeadersText = ""
@@ -290,8 +377,9 @@ public final class LoginViewModel {
             twoFactorChallenge = nil
             twoFactorProvider = nil
             twoFactorCode = ""
+            hasSentInitialEmailCode = false
             await store.refreshAll()
-            _ = await store.sync(forceFullSync: true)
+            _ = await store.sync(forceFullSync: true, isUserInitiated: false)
             return account
         } catch VaultCoreError.twoFactorRequired(let challenge) {
             pendingTwoFactorPassword = capturedPassword
@@ -304,13 +392,30 @@ public final class LoginViewModel {
                 twoFactorProvider = Self.preferredProvider(from: challenge.providers)
             }
             twoFactorCode = ""
+            if is2FA {
+                errorMessage = String(localized: "Invalid verification code. Please try again.", bundle: .module)
+            }
             return nil
         } catch {
-            if !is2FA {
+            if is2FA {
+                twoFactorCode = ""
+            } else {
                 pendingTwoFactorPassword = nil
             }
             errorMessage = VaultCoreError.map(error).localizedDescription
             return nil
+        }
+    }
+
+    public func requestInitialEmailCodeIfNeeded() async {
+        guard twoFactorChallenge != nil,
+              twoFactorProvider == .email,
+              !hasSentInitialEmailCode,
+              !isRequestingEmailCode else { return }
+        hasSentInitialEmailCode = true
+        await requestEmailCode()
+        if emailCodeSentMessage == nil {
+            hasSentInitialEmailCode = false
         }
     }
 

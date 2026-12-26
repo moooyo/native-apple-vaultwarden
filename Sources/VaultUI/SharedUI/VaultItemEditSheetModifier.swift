@@ -29,6 +29,7 @@ public extension View {
                     if let savedID = saved.id {
                         store.selectedCipherID = savedID
                     }
+                    store.toastCoordinator.show(message: String(localized: "Saved", bundle: .module))
                     onSaved(saved)
                 },
                 onCancel: {

@@ -10,7 +10,10 @@ final class MacGlobalHotKeyManager {
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRef: EventHotKeyRef?
+    private var registeredKeyCode: UInt32?
+    private var inputSourceObserver: NSObjectProtocol?
     private var onLockVault: (@MainActor () -> Void)?
+    private var onRegistrationChanged: (@MainActor (Bool) -> Void)?
 
     var isRegistered: Bool { hotKeyRef != nil }
 
@@ -19,9 +22,13 @@ final class MacGlobalHotKeyManager {
     }
 
     @discardableResult
-    func registerLockVaultHotKey(handler: @escaping @MainActor () -> Void) -> Bool {
+    func registerLockVaultHotKey(
+        handler: @escaping @MainActor () -> Void,
+        onRegistrationChanged: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
         unregister()
         onLockVault = handler
+        self.onRegistrationChanged = onRegistrationChanged
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -56,7 +63,52 @@ final class MacGlobalHotKeyManager {
             unregister()
             return false
         }
+        registeredKeyCode = keyCode
+        startObservingKeyboardInputSourceChanges()
         return true
+    }
+
+    private func startObservingKeyboardInputSourceChanges() {
+        guard inputSourceObserver == nil else { return }
+        let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: name,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reregisterForCurrentInputSourceIfNeeded()
+            }
+        }
+    }
+
+    private func reregisterForCurrentInputSourceIfNeeded() {
+        guard onLockVault != nil, eventHandlerRef != nil else { return }
+        let newKeyCode = Self.virtualKeyCodeForLogicalL()
+        if hotKeyRef != nil && registeredKeyCode == newKeyCode {
+            return
+        }
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
+            registeredKeyCode = nil
+        }
+        let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: Self.lockHotKeyID)
+        let registerStatus = RegisterEventHotKey(
+            newKeyCode,
+            UInt32(cmdKey | shiftKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+        if registerStatus == noErr {
+            registeredKeyCode = newKeyCode
+        } else {
+            hotKeyRef = nil
+            registeredKeyCode = nil
+        }
+        onRegistrationChanged?(hotKeyRef != nil)
     }
 
     /// Resolves the physical virtual keycode producing logical `"l"` under the active keyboard layout
@@ -101,15 +153,21 @@ final class MacGlobalHotKeyManager {
     }
 
     func unregister() {
+        if let inputSourceObserver {
+            DistributedNotificationCenter.default().removeObserver(inputSourceObserver)
+            self.inputSourceObserver = nil
+        }
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
         }
+        registeredKeyCode = nil
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
         onLockVault = nil
+        onRegistrationChanged = nil
     }
 
     private func handleHotKey(signature: OSType, id: UInt32) {

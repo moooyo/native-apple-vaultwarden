@@ -92,6 +92,7 @@ public enum SecretCharacterKind: Sendable, Equatable, Hashable {
 /// and marks the content `.privacySensitive()`.
 public struct ColoredSecretText: View {
     private let secret: String
+    @Environment(\.colorScheme) private var colorScheme
     private let font: Font
     private let isRevealed: Bool
     private let lineLimit: Int?
@@ -121,7 +122,7 @@ public struct ColoredSecretText: View {
 
     /// Builds a color-coded `AttributedString` distinguishing digits and symbols,
     /// batching consecutive characters of the same class into runs to avoid per-character allocations.
-    nonisolated public static func attributedSecret(_ secret: String) -> AttributedString {
+    nonisolated public static func attributedSecret(_ secret: String, colorScheme: ColorScheme = .light) -> AttributedString {
         var result = AttributedString()
         var currentKind: SecretCharacterKind?
         var runStart = secret.startIndex
@@ -132,7 +133,7 @@ public struct ColoredSecretText: View {
             var segment = AttributedString(secret[runStart..<end])
             switch kind {
             case .digit:
-                segment.foregroundColor = VaultTokens.Colors.secretDigit
+                segment.foregroundColor = VaultTokens.Colors.accessibleSecretDigit(colorScheme: colorScheme)
             case .symbol:
                 segment.foregroundColor = VaultTokens.Colors.secretSymbol
             case .letter:
@@ -163,7 +164,7 @@ public struct ColoredSecretText: View {
     public var body: some View {
         Group {
             if isRevealed {
-                Text(Self.attributedSecret(secret))
+                Text(Self.attributedSecret(secret, colorScheme: colorScheme))
                     .environment(\.layoutDirection, .leftToRight)
             } else {
                 Text(String(repeating: "•", count: max(8, min(secret.count, 14))))
@@ -247,6 +248,7 @@ public struct InlineCopyBadge: View {
 public struct ItemTileBadge: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.self) private var environment
     @ScaledMetric(relativeTo: .body) private var scaleFactor: CGFloat = 1
 
     private let symbolName: String?
@@ -317,7 +319,16 @@ public struct ItemTileBadge: View {
         let resolvedSize = size * min(scaleFactor, 1.35)
         let cornerRadius = max(7, round(resolvedSize * VaultTokens.tileCornerFraction))
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fgColor = foregroundOverride ?? VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: colorSchemeContrast)
+        let resolvedFill = accentColor.resolve(in: environment)
+        let fillLuminance = 0.2126 * Double(resolvedFill.linearRed)
+            + 0.7152 * Double(resolvedFill.linearGreen)
+            + 0.0722 * Double(resolvedFill.linearBlue)
+        let defaultForeground: Color = if fillLuminance < 0.28 {
+            .white
+        } else {
+            VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: colorSchemeContrast)
+        }
+        let fgColor = foregroundOverride ?? defaultForeground
         let resolvedSymbol: String? = (symbolName?.isEmpty == false) ? symbolName : nil
 
         ZStack {

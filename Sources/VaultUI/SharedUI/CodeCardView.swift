@@ -46,6 +46,8 @@ public struct CodeCardView: View {
     private let isExpiringOverride: Bool?
     private let isLiveTicking: Bool
     private let isCopied: Bool
+    private let copiedNext: Bool
+    private let isFocused: Bool
     private let showWebsiteIcons: Bool
     private let previewForceHover: Bool
     private let onCopyPrimary: () -> Void
@@ -64,6 +66,8 @@ public struct CodeCardView: View {
         isExpiring: Bool? = nil,
         isLiveTicking: Bool = false,
         isCopied: Bool,
+        copiedNext: Bool = false,
+        isFocused: Bool = false,
         showWebsiteIcons: Bool,
         previewForceHover: Bool = false,
         onCopyPrimary: @escaping () -> Void,
@@ -79,6 +83,8 @@ public struct CodeCardView: View {
         self.isExpiringOverride = isExpiring
         self.isLiveTicking = isLiveTicking
         self.isCopied = isCopied
+        self.copiedNext = copiedNext
+        self.isFocused = isFocused
         self.showWebsiteIcons = showWebsiteIcons
         self.previewForceHover = previewForceHover
         self.onCopyPrimary = onCopyPrimary
@@ -139,46 +145,114 @@ public struct CodeCardView: View {
         RoundedRectangle(cornerRadius: VaultTokens.codeCardCornerRadius, style: .continuous)
     }
 
+    private var showMoreMenu: Bool {
+        guard !isCompact else { return false }
+        #if os(macOS)
+        return showHoverHighlight || isFocused
+        #else
+        return true
+        #endif
+    }
+
     public var body: some View {
         let cardPadding: EdgeInsets = isCompact
             ? EdgeInsets(top: 10, leading: 11, bottom: 9, trailing: 11)
             : EdgeInsets(top: 11, leading: 13, bottom: 11, trailing: 12)
 
-        Button(action: onCopyPrimary) {
-            VStack(alignment: .leading, spacing: 0) {
-                headerRow
-                Spacer(minLength: isCompact ? 6 : 8)
-                codeRow
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onCopyPrimary) {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerRow
+                    Spacer(minLength: isCompact ? 6 : 8)
+                    codeRow
+                }
+                .padding(cardPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(
+                    minHeight: isCompact ? VaultTokens.codeCardHeightCompact : VaultTokens.codeCardHeightRegular,
+                    maxHeight: isCompact ? nil : VaultTokens.codeCardHeightRegular,
+                    alignment: .topLeading
+                )
+                .background(cardSurfaceColor, in: cardShape)
+                .overlay {
+                    if isFocused {
+                        cardShape.strokeBorder(Color.accentColor, lineWidth: 2)
+                    } else if isCopied {
+                        cardShape.strokeBorder(
+                            accessibleGreen.opacity(contrast == .increased ? 0.9 : 0.55),
+                            lineWidth: 1.5
+                        )
+                    } else {
+                        cardShape.strokeBorder(
+                            VaultTokens.Colors.separator.opacity(colorScheme == .dark ? 0.9 : 0.75),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                    }
+                }
+                .shadow(
+                    color: shadowColor,
+                    radius: showHoverHighlight ? 10 : 2,
+                    y: showHoverHighlight ? 5 : 1
+                )
+                .contentShape(cardShape)
             }
-            .padding(cardPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(
-                minHeight: isCompact ? VaultTokens.codeCardHeightCompact : VaultTokens.codeCardHeightRegular,
-                maxHeight: isCompact ? nil : VaultTokens.codeCardHeightRegular,
-                alignment: .topLeading
-            )
-            .background(cardSurfaceColor, in: cardShape)
-            .overlay {
-                if isCopied {
-                    cardShape.strokeBorder(
-                        accessibleGreen.opacity(contrast == .increased ? 0.9 : 0.55),
-                        lineWidth: 1.5
-                    )
-                } else {
-                    cardShape.strokeBorder(
-                        VaultTokens.Colors.separator.opacity(colorScheme == .dark ? 0.9 : 0.75),
-                        lineWidth: contrast == .increased ? 1 : 0.5
-                    )
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityLabelText)
+            .accessibilityActions {
+                Button(action: onCopyCurrent) {
+                    Text("Copy Current Verification Code", bundle: .module)
+                }
+                Button(action: onCopyNext) {
+                    Text("Copy Next Verification Code", bundle: .module)
+                }
+                if let onOpenLoginItem {
+                    Button(action: onOpenLoginItem) {
+                        Text("Open Login Item", bundle: .module)
+                    }
+                }
+                if let url = websiteURL {
+                    Button { openURL(url) } label: {
+                        Text("Open Website", bundle: .module)
+                    }
+                }
+                Button(action: onTogglePin) {
+                    Text(entry.item.favorite ? "Unpin" : "Pin", bundle: .module)
+                }
+                if let onEditLoginItem {
+                    Button(action: onEditLoginItem) {
+                        Text("Edit…", bundle: .module)
+                    }
                 }
             }
-            .shadow(
-                color: shadowColor,
-                radius: showHoverHighlight ? 10 : 2,
-                y: showHoverHighlight ? 5 : 1
-            )
-            .contentShape(cardShape)
+
+            if !isCompact {
+                Menu {
+                    cardMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            showHoverHighlight ? VaultTokens.Colors.subtleFill : Color.clear,
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                #else
+                .buttonStyle(.plain)
+                #endif
+                .accessibilityLabel(Text("More Actions", bundle: .module))
+                .padding(.trailing, 8)
+                .padding(.bottom, 10)
+                .opacity(showMoreMenu ? (showHoverHighlight || isFocused ? 1 : 0.6) : 0)
+                .allowsHitTesting(showMoreMenu)
+            }
         }
-        .buttonStyle(.plain)
         .offset(y: (showHoverHighlight && !reduceMotion) ? -2 : 0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
         .onHover { hovering in
@@ -186,30 +260,6 @@ public struct CodeCardView: View {
             isHovered = hovering
         }
         .contextMenu { cardMenuItems }
-        .accessibilityLabel(accessibilityLabelText)
-        .accessibilityActions {
-            Button(action: onCopyNext) {
-                Text("Copy Next Verification Code", bundle: .module)
-            }
-            if let onOpenLoginItem {
-                Button(action: onOpenLoginItem) {
-                    Text("Open Login Item", bundle: .module)
-                }
-            }
-            if let url = websiteURL {
-                Button { openURL(url) } label: {
-                    Text("Open Website", bundle: .module)
-                }
-            }
-            Button(action: onTogglePin) {
-                Text(entry.item.favorite ? "Unpin" : "Pin", bundle: .module)
-            }
-            if let onEditLoginItem {
-                Button(action: onEditLoginItem) {
-                    Text("Edit…", bundle: .module)
-                }
-            }
-        }
     }
 
     private var cardSurfaceColor: Color {
@@ -223,11 +273,11 @@ public struct CodeCardView: View {
     }
 
     private var accessibleGreen: Color {
-        colorScheme == .light ? Color.green.mix(with: .black, by: 0.28) : Color.green
+        VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
     }
 
     private var accessibleExpiring: Color {
-        colorScheme == .light ? VaultTokens.Colors.expiring.mix(with: .black, by: 0.16) : VaultTokens.Colors.expiring
+        VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
     }
 
     private var shadowColor: Color {
@@ -293,7 +343,7 @@ public struct CodeCardView: View {
             HStack(spacing: 3) {
                 Image(systemName: "checkmark")
                     .font(.system(size: 9, weight: .bold))
-                Text("Copied", bundle: .module)
+                Text(copiedNext ? "Copied next" : "Copied", bundle: .module)
                     .font(isCompact ? .caption2.weight(.semibold) : .system(size: 10.5, weight: .semibold))
             }
             .foregroundStyle(accessibleGreen)
@@ -386,6 +436,7 @@ public struct CodeCardView: View {
             .contentTransition(reduceMotion ? .identity : .numericText())
             .environment(\.layoutDirection, .leftToRight)
             .privacySensitive()
+            .padding(.trailing, showMoreMenu ? 26 : 0)
             .frame(height: isCompact ? 24 : 28, alignment: .leading)
         }
     }

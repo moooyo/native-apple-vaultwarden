@@ -270,6 +270,176 @@ public extension CipherType {
     var pluralLabelText: Text { Text(pluralLocalizationKey, bundle: .module) }
 }
 
+extension FieldType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .text: "Text"
+        case .hidden: "Hidden"
+        case .boolean: "Boolean"
+        case .linked: "Linked"
+        }
+    }
+    var labelText: Text { Text(localizationKey, bundle: .module) }
+
+    static let editableCases: [FieldType] = [.text, .hidden, .boolean]
+}
+
+extension UriMatchType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .domain: "Base Domain"
+        case .host: "Host"
+        case .startsWith: "Starts With"
+        case .exact: "Exact"
+        case .regex: "Regular Expression"
+        case .never: "Never"
+        }
+    }
+    var labelText: Text { Text(localizationKey, bundle: .module) }
+}
+
+func clampedASCIIDigits(_ raw: String, maxLength: Int) -> String {
+    String(raw.filter { $0.isASCII && $0.isNumber }.prefix(maxLength))
+}
+
+func accessibleAttributedSecret(_ secret: String, colorScheme: ColorScheme) -> AttributedString {
+    let digitColor = VaultTokens.Colors.accessibleSecretDigit(colorScheme: colorScheme)
+    var result = AttributedString()
+    var currentKind: SecretCharacterKind?
+    var runStart = secret.startIndex
+    var index = secret.startIndex
+
+    func flushRun(end: String.Index, kind: SecretCharacterKind) {
+        guard runStart < end else { return }
+        var segment = AttributedString(secret[runStart..<end])
+        switch kind {
+        case .digit:
+            segment.foregroundColor = digitColor
+        case .symbol:
+            segment.foregroundColor = VaultTokens.Colors.secretSymbol
+        case .letter:
+            segment.foregroundColor = VaultTokens.Colors.secretLetter
+        }
+        result.append(segment)
+    }
+
+    while index < secret.endIndex {
+        let kind = ColoredSecretText.classify(secret[index])
+        if let activeKind = currentKind, activeKind != kind {
+            flushRun(end: index, kind: activeKind)
+            runStart = index
+            currentKind = kind
+        } else if currentKind == nil {
+            runStart = index
+            currentKind = kind
+        }
+        index = secret.index(after: index)
+    }
+
+    if let activeKind = currentKind {
+        flushRun(end: secret.endIndex, kind: activeKind)
+    }
+    return result
+}
+
+func isAuthorizedSSHPublicKey(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefixes = ["ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"]
+    return prefixes.contains { trimmed.hasPrefix($0) }
+}
+
+/// Compact URI match detection picker menu shared by `ItemEditSheet` and inline editing in `ItemDetailScreen`.
+struct URIMatchTypeMenu: View {
+    @Binding var selection: UriMatchType?
+
+    var body: some View {
+        Menu {
+            Button { selection = nil } label: {
+                if selection == nil {
+                    Label { Text("Default", bundle: .module) } icon: { Image(systemName: "checkmark") }
+                } else {
+                    Text("Default", bundle: .module)
+                }
+            }
+            Divider()
+            ForEach(UriMatchType.allCases, id: \.self) { matchType in
+                Button { selection = matchType } label: {
+                    if selection == matchType {
+                        Label { matchType.labelText } icon: { Image(systemName: "checkmark") }
+                    } else {
+                        matchType.labelText
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 12))
+                if let match = selection {
+                    match.labelText
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(selection == nil ? Color.secondary : Color.accentColor)
+            .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(Text("URI match detection", bundle: .module))
+        #else
+        .menuIndicator(.hidden)
+        #endif
+        .accessibilityLabel(Text("URI match detection", bundle: .module))
+    }
+}
+
+/// Compact custom field type picker (`Text` / `Hidden` / `Boolean`) shared by `ItemEditSheet` and `ItemDetailScreen`.
+struct CustomFieldTypeMenu: View {
+    @Binding var selection: FieldType
+
+    var body: some View {
+        Menu {
+            ForEach(FieldType.editableCases, id: \.self) { fieldType in
+                Button { selection = fieldType } label: {
+                    if selection == fieldType {
+                        Label { fieldType.labelText } icon: { Image(systemName: "checkmark") }
+                    } else {
+                        fieldType.labelText
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                selection.labelText
+                    #if os(macOS)
+                    .font(.system(size: 12))
+                    #else
+                    .font(.caption.weight(.medium))
+                    #endif
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(Text("Custom field type", bundle: .module))
+        #else
+        .menuIndicator(.hidden)
+        #endif
+        .accessibilityLabel(Text("Custom field type", bundle: .module))
+    }
+}
+
 extension TwoFactorProvider {
     var localizationKey: LocalizedStringKey {
         switch self {
@@ -357,6 +527,12 @@ extension KdfParameters {
 
 // MARK: - Banners & Badges
 
+public enum StatusNoticeStyle: Sendable, Equatable {
+    case warning
+    case success
+    case info
+}
+
 public struct ErrorBannerView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     public let message: String
@@ -373,7 +549,7 @@ public struct ErrorBannerView: View {
         let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(VaultTokens.Colors.weak)
+                .foregroundStyle(VaultTokens.Colors.error)
                 .accessibilityHidden(true)
             Text(verbatim: message)
                 .font(VaultTokens.Typography.footnote)
@@ -391,10 +567,10 @@ public struct ErrorBannerView: View {
             }
         }
         .padding(isInline ? 0 : VaultTokens.Spacing.md)
-        .background(isInline ? Color.clear : VaultTokens.Colors.weak.opacity(contrast == .increased ? 0.16 : 0.10), in: shape)
+        .background(isInline ? Color.clear : VaultTokens.Colors.error.opacity(contrast == .increased ? 0.16 : 0.10), in: shape)
         .overlay {
             if !isInline && contrast == .increased {
-                shape.stroke(VaultTokens.Colors.weak.opacity(0.6), lineWidth: 1)
+                shape.stroke(VaultTokens.Colors.error.opacity(0.6), lineWidth: 1)
             }
         }
         .onAppear { VaultAccessibility.announce(message) }
@@ -402,24 +578,75 @@ public struct ErrorBannerView: View {
 }
 
 public struct StatusNoticeBannerView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
     public let message: String
+    private let localizedKey: LocalizedStringKey?
+    private let bundle: Bundle?
+    public let style: StatusNoticeStyle
     public var onDismiss: (() -> Void)?
 
-    public init(message: String, onDismiss: (() -> Void)? = nil) {
+    public init(message: String, style: StatusNoticeStyle = .warning, onDismiss: (() -> Void)? = nil) {
         self.message = message
+        self.localizedKey = nil
+        self.bundle = nil
+        self.style = style
         self.onDismiss = onDismiss
+    }
+
+    public init(
+        localizedKey: LocalizedStringKey,
+        bundle: Bundle = .vaultUI,
+        style: StatusNoticeStyle = .warning,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.message = ""
+        self.localizedKey = localizedKey
+        self.bundle = bundle
+        self.style = style
+        self.onDismiss = onDismiss
+    }
+
+    private var iconName: String {
+        switch style {
+        case .warning: "exclamationmark.triangle.fill"
+        case .success: "checkmark.circle.fill"
+        case .info: "info.circle.fill"
+        }
+    }
+
+    private var iconForeground: Color {
+        switch style {
+        case .warning: VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
+        case .success: VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
+        case .info: Color.accentColor
+        }
+    }
+
+    private var surfaceTint: Color {
+        switch style {
+        case .warning: VaultTokens.Colors.warning
+        case .success: VaultTokens.Colors.success
+        case .info: Color.accentColor
+        }
     }
 
     public var body: some View {
         let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
-            Image(systemName: "info.circle.fill")
-                .foregroundStyle(VaultTokens.Colors.fair)
+            Image(systemName: iconName)
+                .foregroundStyle(iconForeground)
                 .accessibilityHidden(true)
-            Text(verbatim: message)
-                .font(VaultTokens.Typography.footnote)
-                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if let localizedKey {
+                    Text(localizedKey, bundle: bundle)
+                } else {
+                    Text(verbatim: message)
+                }
+            }
+            .font(VaultTokens.Typography.footnote)
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: VaultTokens.Spacing.xs)
             if let onDismiss {
                 Button(action: onDismiss) {
@@ -436,10 +663,10 @@ public struct StatusNoticeBannerView: View {
             }
         }
         .padding(VaultTokens.Spacing.md)
-        .background(VaultTokens.Colors.fair.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+        .background(surfaceTint.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
         .overlay {
             if contrast == .increased {
-                shape.stroke(VaultTokens.Colors.fair.opacity(0.6), lineWidth: 1)
+                shape.stroke(surfaceTint.opacity(0.6), lineWidth: 1)
             }
         }
         .onAppear { VaultAccessibility.announce(message) }
@@ -447,10 +674,21 @@ public struct StatusNoticeBannerView: View {
 }
 
 struct StatusPillBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     let text: Text
     var systemImage: String? = nil
     var tint: Color = .secondary
+
+    private var accessibleForeground: Color {
+        if tint == .orange || tint == VaultTokens.Colors.warning {
+            return VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
+        }
+        if tint == .green || tint == VaultTokens.Colors.success {
+            return VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
+        }
+        return tint
+    }
 
     var body: some View {
         HStack(spacing: VaultTokens.Spacing.xxs) {
@@ -459,13 +697,13 @@ struct StatusPillBadge: View {
             }
             text.font(.caption2.weight(.semibold)).lineLimit(1)
         }
-        .foregroundStyle(tint)
+        .foregroundStyle(accessibleForeground)
         .padding(.horizontal, VaultTokens.Spacing.xs)
         .padding(.vertical, 3)
         .background(tint.opacity(contrast == .increased ? 0.22 : 0.14), in: Capsule())
         .overlay {
             if contrast == .increased {
-                Capsule().strokeBorder(tint.opacity(0.6), lineWidth: 1)
+                Capsule().strokeBorder(accessibleForeground.opacity(0.6), lineWidth: 1)
             }
         }
         .accessibilityElement(children: .combine)
@@ -484,6 +722,7 @@ extension EnvironmentValues {
 struct CopyableFieldRow: View {
     @Environment(\.vaultDetailResetToken) private var detailResetToken
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isCopied = false
     @State private var copyTrigger = 0
     @State private var isHovering = false
@@ -495,6 +734,7 @@ struct CopyableFieldRow: View {
     var isSecret: Bool = false
     var isRevealed: Bool = true
     var monospaced: Bool = false
+    var allowsMultiline: Bool = false
     var maskedDisplayOverride: String? = nil
     var maskedDisplayText: Text? = nil
     var disableMacHoverReveal: Bool = false
@@ -503,12 +743,28 @@ struct CopyableFieldRow: View {
     var onBeginHoverReveal: (() -> Void)? = nil
     var onEndHoverReveal: (() -> Void)? = nil
 
+    private var hasNewlines: Bool {
+        value.contains(where: \.isNewline)
+    }
+
+    private var shouldWrapRevealedSecret: Bool {
+        isSecret && (allowsMultiline || hasNewlines)
+    }
+
+    private var shouldWrapPlainValue: Bool {
+        !isSecret && (allowsMultiline || hasNewlines)
+    }
+
     private var singleLineSecret: String {
         value.replacingOccurrences(of: "\n", with: " ")
     }
 
-    private var isLongSecret: Bool {
-        isSecret && !disableMacHoverReveal && singleLineSecret.count > 26
+    private var isLongSingleLineSecret: Bool {
+        isSecret && !shouldWrapRevealedSecret && singleLineSecret.count > 26
+    }
+
+    private var canShowLargeTypePopover: Bool {
+        isLongSingleLineSecret && (!disableMacHoverReveal || isRevealed)
     }
 
     var body: some View {
@@ -523,9 +779,12 @@ struct CopyableFieldRow: View {
     private var macRowBody: some View {
         let effectiveRevealed = isSecret ? (isRevealed || (!disableMacHoverReveal && isHovering)) : true
         let showMacRevealButton = isSecret && disableMacHoverReveal && onToggleReveal != nil
-        return HStack(alignment: .center, spacing: 8) {
+        let showMacLargeTypeButton = showMacRevealButton && isRevealed && isLongSingleLineSecret
+        let isMultilineActive = (isSecret && effectiveRevealed && shouldWrapRevealedSecret) || shouldWrapPlainValue
+
+        return HStack(alignment: isMultilineActive ? .top : .center, spacing: 8) {
             Button(action: triggerCopy) {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: isMultilineActive ? .top : .center, spacing: 12) {
                     label
                         .font(VaultTokens.Typography.macBody)
                         .foregroundStyle(.secondary)
@@ -535,27 +794,39 @@ struct CopyableFieldRow: View {
                     Group {
                         if isSecret {
                             if effectiveRevealed {
-                                ColoredSecretText(
-                                    singleLineSecret,
-                                    font: VaultTokens.Typography.macMonospacedSecret,
-                                    isRevealed: true,
-                                    lineLimit: 1
-                                )
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .mask {
-                                    if isLongSecret {
-                                        LinearGradient(
-                                            stops: [
-                                                .init(color: .black, location: 0),
-                                                .init(color: .black, location: 0.82),
-                                                .init(color: .clear, location: 1.0),
-                                            ],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    } else {
-                                        Rectangle()
-                                    }
+                                if shouldWrapRevealedSecret {
+                                    Text(accessibleAttributedSecret(value, colorScheme: colorScheme))
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .monospacedDigit()
+                                        .environment(\.layoutDirection, .leftToRight)
+                                        .lineLimit(nil)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .privacySensitive()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                } else {
+                                    Text(accessibleAttributedSecret(singleLineSecret, colorScheme: colorScheme))
+                                        .font(VaultTokens.Typography.macMonospacedSecret)
+                                        .monospacedDigit()
+                                        .environment(\.layoutDirection, .leftToRight)
+                                        .lineLimit(1)
+                                        .privacySensitive()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .mask {
+                                            if canShowLargeTypePopover {
+                                                LinearGradient(
+                                                    stops: [
+                                                        .init(color: .black, location: 0),
+                                                        .init(color: .black, location: 0.82),
+                                                        .init(color: .clear, location: 1.0),
+                                                    ],
+                                                    startPoint: .leading,
+                                                    endPoint: .trailing
+                                                )
+                                            } else {
+                                                Rectangle()
+                                            }
+                                        }
                                 }
                             } else if let maskedDisplayText {
                                 maskedDisplayText
@@ -577,6 +848,14 @@ struct CopyableFieldRow: View {
                                     .lineLimit(1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                        } else if shouldWrapPlainValue {
+                            Text(value)
+                                .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 14))
+                                .foregroundStyle(.primary)
+                                .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
                             Text(value)
                                 .font(monospaced ? VaultTokens.Typography.macMonospacedSecret : .system(size: 14))
@@ -602,11 +881,28 @@ struct CopyableFieldRow: View {
                         .accessibilityHidden(true)
                     }
                 }
+                .padding(.vertical, isMultilineActive ? 10 : 0)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityHint(Text("Copies to clipboard", bundle: .module))
+
+            if showMacLargeTypeButton {
+                Button {
+                    showLargeTypePopover.toggle()
+                } label: {
+                    Image(systemName: "textformat.size.larger")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Text("Show Large Type", bundle: .module))
+                .accessibilityLabel(Text("Show Large Type", bundle: .module))
+                .padding(.top, isMultilineActive ? 6 : 0)
+            }
 
             if showMacRevealButton, let onToggleReveal {
                 Button(action: onToggleReveal) {
@@ -617,7 +913,9 @@ struct CopyableFieldRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
                 .accessibilityLabel(isRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
+                .padding(.top, isMultilineActive ? 6 : 0)
             }
         }
         .padding(.leading, 16)
@@ -627,7 +925,7 @@ struct CopyableFieldRow: View {
             withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) { isHovering = hovering }
             if hovering {
                 onBeginHoverReveal?()
-                if isLongSecret {
+                if canShowLargeTypePopover {
                     hoverPopoverTask?.cancel()
                     hoverPopoverTask = Task {
                         try? await Task.sleep(for: .milliseconds(450))
@@ -644,6 +942,13 @@ struct CopyableFieldRow: View {
         }
         .popover(isPresented: $showLargeTypePopover, arrowEdge: .bottom) {
             LargeTypeSecretPopoverView(secret: singleLineSecret)
+        }
+        .onChange(of: isRevealed) { _, revealed in
+            if !revealed {
+                hoverPopoverTask?.cancel()
+                hoverPopoverTask = nil
+                showLargeTypePopover = false
+            }
         }
         .onChange(of: detailResetToken) { _, _ in
             isCopied = false
@@ -674,7 +979,7 @@ struct CopyableFieldRow: View {
     #endif
 
     private var iosRowBody: some View {
-        HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+        HStack(alignment: (shouldWrapPlainValue || (isRevealed && shouldWrapRevealedSecret)) ? .top : .center, spacing: VaultTokens.Spacing.md) {
             Button(action: triggerCopy) {
                 VStack(alignment: .leading, spacing: 2) {
                     label
@@ -693,22 +998,32 @@ struct CopyableFieldRow: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if isRevealed {
+                            Text(accessibleAttributedSecret(shouldWrapRevealedSecret ? value : singleLineSecret, colorScheme: colorScheme))
+                                .font(shouldWrapRevealedSecret ? VaultTokens.Typography.footnote.monospaced() : VaultTokens.Typography.monospacedSecret)
+                                .monospacedDigit()
+                                .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .privacySensitive()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .environment(\.layoutDirection, .leftToRight)
                         } else {
-                            ColoredSecretText(
-                                singleLineSecret,
-                                font: VaultTokens.Typography.monospacedSecret,
-                                isRevealed: isRevealed,
-                                lineLimit: 1
-                            )
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .environment(\.layoutDirection, .leftToRight)
+                            Text(String(repeating: "•", count: max(8, min(singleLineSecret.count, 14))))
+                                .font(VaultTokens.Typography.monospacedSecret)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .privacySensitive()
+                                .accessibilityLabel(Text("Hidden", bundle: .module))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     } else {
                         Text(value)
                             .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
                             .foregroundStyle(.primary)
-                            .lineLimit(2)
+                            .lineLimit(shouldWrapPlainValue ? nil : 2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: shouldWrapPlainValue)
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
@@ -743,6 +1058,340 @@ struct CopyableFieldRow: View {
         onCopy()
         copyTrigger &+= 1
         isCopied = true
+    }
+}
+
+// MARK: - Inline Password Generator Popover (Shared by ItemDetailScreen & ItemEditSheet)
+
+struct InlinePasswordGeneratorButton: View {
+    private enum InlineMode: String, CaseIterable {
+        case password
+        case passphrase
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    let hasExistingPassword: Bool
+    let onApply: (String) -> Void
+
+    @State private var isPresented = false
+    @State private var mode: InlineMode = .password
+    @State private var passwordOptions = PasswordOptions(length: 20)
+    @State private var passphraseOptions = PassphraseOptions(wordCount: 5, separator: "-", capitalize: true, includeNumber: true)
+    @State private var preview = ""
+    @State private var isConfirmingOverwrite = false
+
+    private static let separators: [(label: String, value: String)] = [
+        ("-", "-"),
+        (".", "."),
+        ("_", "_"),
+        ("Space", " "),
+    ]
+
+    var body: some View {
+        Button {
+            isConfirmingOverwrite = false
+            regeneratePreview()
+            isPresented = true
+        } label: {
+            #if os(macOS)
+            Label { Text("Generate", bundle: .module) } icon: { Image(systemName: "sparkles") }
+                .font(.system(size: 12))
+            #else
+            Image(systemName: "sparkles")
+                .foregroundStyle(Color.accentColor)
+                .frame(minWidth: 36, minHeight: 36)
+                .contentShape(Rectangle())
+            #endif
+        }
+        #if os(macOS)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .help(Text("Generate password or passphrase", bundle: .module))
+        #else
+        .buttonStyle(.borderless)
+        #endif
+        .accessibilityLabel(Text("Generate password", bundle: .module))
+        .popover(isPresented: $isPresented) {
+            popoverContent
+                #if !os(macOS)
+                .presentationCompactAdaptation(.popover)
+                #endif
+        }
+    }
+
+    private var enabledCharacterSetCount: Int {
+        [
+            passwordOptions.includeUppercase,
+            passwordOptions.includeLowercase,
+            passwordOptions.includeDigits,
+            passwordOptions.includeSymbols,
+        ].filter { $0 }.count
+    }
+
+    private var popoverContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker(String(localized: "Type", bundle: .module), selection: $mode) {
+                Text("Password", bundle: .module).tag(InlineMode.password)
+                Text("Passphrase", bundle: .module).tag(InlineMode.passphrase)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: mode) { _, _ in
+                isConfirmingOverwrite = false
+                regeneratePreview()
+            }
+
+            // Live generated candidate preview + regenerate
+            HStack(spacing: 8) {
+                Text(accessibleAttributedSecret(preview, colorScheme: colorScheme))
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .privacySensitive()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    regeneratePreview()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Regenerate", bundle: .module))
+            }
+            .padding(10)
+            .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if !preview.isEmpty {
+                let bits = PasswordGenerator.entropyBits(for: preview)
+                let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                PasswordStrengthBar(
+                    segmentsFilled: level.filledSegments,
+                    tint: level.strengthColor,
+                    labelText: Text(level.strengthLabelKey, bundle: .module)
+                )
+            }
+
+            if mode == .password {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Length", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(passwordOptions.length)")
+                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(passwordOptions.length) },
+                            set: { passwordOptions.length = Int($0.rounded()) }
+                        ),
+                        in: 8...64,
+                        step: 1
+                    )
+
+                    #if os(macOS)
+                    HStack(spacing: 12) {
+                        Toggle(isOn: $passwordOptions.includeUppercase) {
+                            Text(verbatim: "A–Z").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeUppercase && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.includeLowercase) {
+                            Text(verbatim: "a–z").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeLowercase && enabledCharacterSetCount <= 1)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    HStack(spacing: 12) {
+                        Toggle(isOn: $passwordOptions.includeDigits) {
+                            Text(verbatim: "0–9").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeDigits && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.includeSymbols) {
+                            Text(verbatim: "!@#$").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeSymbols && enabledCharacterSetCount <= 1)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Toggle(isOn: $passwordOptions.avoidAmbiguous) {
+                        Text("Avoid Ambiguous", bundle: .module).font(VaultTokens.Typography.footnote)
+                    }
+                    .toggleStyle(.checkbox)
+                    #else
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: $passwordOptions.includeUppercase) {
+                            Text(verbatim: "A–Z").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeUppercase && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.includeLowercase) {
+                            Text(verbatim: "a–z").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeLowercase && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.includeDigits) {
+                            Text(verbatim: "0–9").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeDigits && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.includeSymbols) {
+                            Text(verbatim: "!@#$").font(VaultTokens.Typography.footnote)
+                        }
+                        .disabled(passwordOptions.includeSymbols && enabledCharacterSetCount <= 1)
+
+                        Toggle(isOn: $passwordOptions.avoidAmbiguous) {
+                            Text("Avoid Ambiguous", bundle: .module).font(VaultTokens.Typography.footnote)
+                        }
+                    }
+                    #endif
+                }
+                .onChange(of: passwordOptions) { _, _ in regeneratePreview() }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Words", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(passphraseOptions.wordCount)")
+                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(passphraseOptions.wordCount) },
+                            set: { passphraseOptions.wordCount = Int($0.rounded()) }
+                        ),
+                        in: 3...10,
+                        step: 1
+                    )
+
+                    HStack {
+                        Text("Separator", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker(String(localized: "Separator", bundle: .module), selection: $passphraseOptions.separator) {
+                            ForEach(Self.separators, id: \.value) { item in
+                                if item.value == " " {
+                                    Text("Space", bundle: .module).tag(item.value)
+                                } else {
+                                    Text(verbatim: item.label).tag(item.value)
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 160)
+                    }
+
+                    #if os(macOS)
+                    HStack(spacing: 12) {
+                        Toggle(isOn: $passphraseOptions.capitalize) {
+                            Text("Capitalize", bundle: .module).font(VaultTokens.Typography.footnote)
+                        }
+                        Toggle(isOn: $passphraseOptions.includeNumber) {
+                            Text("Include Number", bundle: .module).font(VaultTokens.Typography.footnote)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    #else
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: $passphraseOptions.capitalize) {
+                            Text("Capitalize", bundle: .module).font(VaultTokens.Typography.footnote)
+                        }
+                        Toggle(isOn: $passphraseOptions.includeNumber) {
+                            Text("Include Number", bundle: .module).font(VaultTokens.Typography.footnote)
+                        }
+                    }
+                    #endif
+                }
+                .onChange(of: passphraseOptions) { _, _ in regeneratePreview() }
+            }
+
+            Divider()
+
+            if isConfirmingOverwrite {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Replace the existing password?", bundle: .module)
+                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                    HStack {
+                        Button {
+                            isConfirmingOverwrite = false
+                        } label: {
+                            Text("Cancel", bundle: .module)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            applyPreviewAndDismiss()
+                        } label: {
+                            Text("Replace", bundle: .module)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                    }
+                }
+            } else {
+                HStack {
+                    Spacer()
+                    Button {
+                        if hasExistingPassword {
+                            isConfirmingOverwrite = true
+                        } else {
+                            applyPreviewAndDismiss()
+                        }
+                    } label: {
+                        Text(mode == .password ? "Use Password" : "Use Passphrase", bundle: .module)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .disabled(preview.isEmpty)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+        .onDisappear {
+            isConfirmingOverwrite = false
+            preview = ""
+        }
+    }
+
+    private func regeneratePreview() {
+        switch mode {
+        case .password:
+            preview = (try? PasswordGenerator.generate(options: passwordOptions)) ?? ""
+        case .passphrase:
+            preview = (try? PassphraseGenerator.generate(options: passphraseOptions)) ?? ""
+        }
+    }
+
+    private func applyPreviewAndDismiss() {
+        guard !preview.isEmpty else { return }
+        let value = preview
+        isConfirmingOverwrite = false
+        isPresented = false
+        preview = ""
+        onApply(value)
     }
 }
 
@@ -794,12 +1443,19 @@ public struct MacToolbarSearchField: View {
     @Binding private var text: String
     @Binding private var isPresented: Bool
     private let prompt: Text
+    private let onSubmitOrArrowDown: (() -> Void)?
     @FocusState private var isFocused: Bool
 
-    public init(text: Binding<String>, isPresented: Binding<Bool>, prompt: Text) {
+    public init(
+        text: Binding<String>,
+        isPresented: Binding<Bool>,
+        prompt: Text,
+        onSubmitOrArrowDown: (() -> Void)? = nil
+    ) {
         self._text = text
         self._isPresented = isPresented
         self.prompt = prompt
+        self.onSubmitOrArrowDown = onSubmitOrArrowDown
     }
 
     public var body: some View {
@@ -816,6 +1472,14 @@ public struct MacToolbarSearchField: View {
                 .focused($isFocused)
                 .macPlaceholder(when: text.isEmpty) {
                     prompt.font(.system(size: 13))
+                }
+                .onSubmit {
+                    onSubmitOrArrowDown?()
+                }
+                .onKeyPress(.downArrow) {
+                    guard let onSubmitOrArrowDown else { return .ignored }
+                    onSubmitOrArrowDown()
+                    return .handled
                 }
                 .onExitCommand {
                     if !text.isEmpty {
@@ -853,6 +1517,7 @@ public struct MacToolbarSearchField: View {
 
 /// Large Type secret popover displaying characters in groups of 4 with 1-based position indices.
 struct LargeTypeSecretPopoverView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let secret: String
 
     private var groups: [[(index: Int, char: Character)]] {
@@ -894,7 +1559,7 @@ struct LargeTypeSecretPopoverView: View {
 
     private func color(for ch: Character) -> Color {
         switch ColoredSecretText.classify(ch) {
-        case .digit: VaultTokens.Colors.secretDigit
+        case .digit: VaultTokens.Colors.accessibleSecretDigit(colorScheme: colorScheme)
         case .symbol: VaultTokens.Colors.secretSymbol
         case .letter: VaultTokens.Colors.secretLetter
         }

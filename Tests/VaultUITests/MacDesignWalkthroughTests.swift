@@ -609,7 +609,7 @@ struct MacDesignWalkthroughTests {
             try await snap("Mac-E11-Generator-Username-Empty", size: CGSize(width: 920, height: 660), waitMs: 300) {
                 NavigationStack { GeneratorScreen(viewModel: emptyGenVM, clipboardLifetime: 30) }
             }
-            try await snap("Mac-E12-Export-EmptyVault", size: CGSize(width: 560, height: 336)) {
+            try await snap("Mac-E12-Export-EmptyVault", size: CGSize(width: 560, height: 396)) {
                 MacExportSheet(store: emptyUnlockedStore, onDismiss: {})
             }
 

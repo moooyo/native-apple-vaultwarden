@@ -53,6 +53,7 @@ final class IOSCompositionRoot {
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var protectedDataObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var lastHostSessionRefreshAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastPassiveActivityAt: ContinuousClock.Instant?
     @ObservationIgnored private var hostSessionRefreshTask: Task<Void, Never>?
 
     init() {
@@ -113,6 +114,7 @@ final class IOSCompositionRoot {
             foregroundReady = false
         case .background:
             foregroundReady = false
+            store?.isForegroundReady = false
             enqueueEnterBackground()
         @unknown default:
             foregroundReady = false
@@ -140,6 +142,7 @@ final class IOSCompositionRoot {
 
     private func enqueueProtectedDataUnavailable() {
         foregroundReady = false
+        store?.isForegroundReady = false
         enqueueBackgroundTeardown(
             name: "OpenVault.ProtectedDataLock",
             event: .screenLock,
@@ -165,9 +168,11 @@ final class IOSCompositionRoot {
                 assertion.endIfNeeded()
                 return
             }
+            self.foregroundReady = false
             self.didEnterBackground = true
             self.needsEngineResume = true
             self.timeoutCoordinator?.stop()
+            self.store?.isForegroundReady = false
             self.store?.suspendForBackground()
             let previous = self.lifecycleTask
             let expireTask = Task(priority: .userInitiated) {
@@ -199,6 +204,7 @@ final class IOSCompositionRoot {
 
     private func handleBackgroundTeardown(event: AutoLockSystemEvent) async {
         foregroundReady = false
+        store?.isForegroundReady = false
         didEnterBackground = true
         needsEngineResume = true
         // Stop every timer/stream BEFORE suspending SQLite so nothing can reopen the file handle
@@ -206,6 +212,7 @@ final class IOSCompositionRoot {
         hostSessionRefreshTask?.cancel()
         hostSessionRefreshTask = nil
         lastHostSessionRefreshAt = nil
+        lastPassiveActivityAt = nil
         timeoutCoordinator?.stop()
         await engine?.pauseBackgroundWork()
         await timeoutCoordinator?.handleSystemEvent(event)
@@ -246,6 +253,7 @@ final class IOSCompositionRoot {
         timeoutCoordinator?.start()
 
         guard currentPhase == .active else { return }
+        store.isForegroundReady = true
         foregroundReady = true
 
         if needsEngineResume {
@@ -265,10 +273,22 @@ final class IOSCompositionRoot {
         hostSessionRefreshTask?.cancel()
         hostSessionRefreshTask = nil
         lastHostSessionRefreshAt = nil
+        lastPassiveActivityAt = nil
         VaultClipboard.shared.clearIfOwned()
     }
 
+    func recordPassiveUserActivity() {
+        guard currentPhase == .active, foregroundReady, store?.isUnlocked == true else { return }
+        let now = ContinuousClock.now
+        if let last = lastPassiveActivityAt, now - last < .seconds(2) {
+            return
+        }
+        lastPassiveActivityAt = now
+        recordUserActivity()
+    }
+
     func recordUserActivity() {
+        lastPassiveActivityAt = ContinuousClock.now
         timeoutCoordinator?.recordUserActivity()
         guard currentPhase == .active, let store, let engine, store.isUnlocked else { return }
         let now = ContinuousClock.now
@@ -302,6 +322,7 @@ final class IOSCompositionRoot {
 
             let engine = bootstrapped.engine
             let store = VaultStore(engine: engine)
+            store.isForegroundReady = false
             let timeout = SessionTimeoutCoordinator(store: store)
 
             // Resolve persisted account, policy, and biometric availability before publishing

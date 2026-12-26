@@ -87,7 +87,7 @@ public struct SendScreen: View {
             }
             #endif
         }
-        .navigationTitle(String(localized: "Send", bundle: .module, locale: locale))
+        .navigationTitle(Text("Send", bundle: .module))
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .sheet(isPresented: $isPresentingNewSend) {
             SendEditSheet(store: store, existing: nil) { created in
@@ -143,26 +143,19 @@ public struct SendScreen: View {
 
     #if !os(macOS)
     private var phoneSendList: some View {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayed = filteredSends
         let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                filterChipsRow
+                if !store.sends.isEmpty {
+                    filterChipsRow
+                }
 
                 if displayed.isEmpty {
-                    ContentUnavailableView {
-                        Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane.fill") }
-                    } description: {
-                        Text("Use Send to securely share text or files.", bundle: .module)
-                    } actions: {
-                        Button { isPresentingNewSend = true } label: {
-                            Text("New Send", bundle: .module)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                    }
-                    .padding(.top, 48)
+                    sendEmptyStateView(trimmedQuery: trimmedQuery, showCreateButton: true)
+                        .padding(.top, 48)
                 } else {
                     VStack(spacing: 0) {
                         ForEach(Array(displayed.enumerated()), id: \.element.id) { idx, send in
@@ -175,13 +168,17 @@ public struct SendScreen: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                if !send.isExpired {
+                                if !send.isExpired && !send.disabled {
                                     Button {
-                                        copySendLink(send)
+                                        copySendLink(send, announce: true)
                                     } label: {
                                         Image(systemName: copiedSendID == send.id ? "checkmark" : "link")
                                             .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(copiedSendID == send.id ? VaultTokens.Colors.strong : Color.accentColor)
+                                            .foregroundStyle(
+                                                copiedSendID == send.id
+                                                    ? VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
+                                                    : Color.accentColor
+                                            )
                                             .frame(width: 40, height: 40)
                                             .background(VaultTokens.Colors.subtleFill, in: Circle())
                                             .frame(width: 44, height: 44)
@@ -208,6 +205,7 @@ public struct SendScreen: View {
             .padding(.bottom, 32)
         }
         .background(VaultTokens.Colors.groupedBackground)
+        .searchable(text: $searchQuery, prompt: Text("Search Send", bundle: .module))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { isPresentingNewSend = true } label: {
@@ -221,13 +219,61 @@ public struct SendScreen: View {
     @ViewBuilder
     private func phoneSendDetailSheet(sendID: String) -> some View {
         if let send = store.sends.first(where: { $0.id == sendID }) {
+            let linkUnavailable = send.isExpired || send.disabled
+            let actionCardShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
             NavigationStack {
                 ScrollView {
                     VStack(spacing: 16) {
                         sendDetailBody(send, showHeader: false)
 
+                        // Quick management actions: Disable/Re-enable and Remove Access Password
+                        VStack(spacing: 0) {
+                            Button {
+                                Task { await store.toggleSendDisabled(send) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: send.disabled ? "play.circle" : "pause.circle")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(send.disabled ? "Re-enable Send" : "Disable Send", bundle: .module)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 50)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if send.hasPassword {
+                                Divider().padding(.leading, 16)
+                                Button(role: .destructive) {
+                                    Task { await store.removeSendPassword(send) }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "key.slash")
+                                            .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                                        Text("Remove Access Password", bundle: .module)
+                                            .font(.body)
+                                            .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 50)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .background(VaultTokens.Colors.cardBackground, in: actionCardShape)
+                        .overlay {
+                            if contrast == .increased {
+                                actionCardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                            }
+                        }
+
                         HStack(spacing: 12) {
-                            if let url = URL(string: send.shareURL) {
+                            if !linkUnavailable, let url = URL(string: send.shareURL) {
                                 ShareLink(item: url) {
                                     Label { Text("Share…", bundle: .module) } icon: { Image(systemName: "square.and.arrow.up") }
                                         .font(.body.weight(.semibold))
@@ -308,6 +354,7 @@ public struct SendScreen: View {
     // MARK: - iPad 2-Column Split (`iPad-Send.dc.html`)
 
     private var padSendSplit: some View {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayed = filteredSends
         let active = displayed.first(where: { $0.id == selectedSendID }) ?? displayed.first
 
@@ -333,16 +380,38 @@ public struct SendScreen: View {
                 .padding(.top, 16)
                 .padding(.bottom, 10)
 
-                filterChipsRow
-                    .padding(.bottom, 8)
+                if !store.sends.isEmpty || !trimmedQuery.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        TextField("", text: $searchQuery, prompt: Text("Search Send", bundle: .module))
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !searchQuery.isEmpty {
+                            Button { searchQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Clear search", bundle: .module))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+
+                    filterChipsRow
+                        .padding(.bottom, 8)
+                }
 
                 if displayed.isEmpty {
-                    ContentUnavailableView {
-                        Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane.fill") }
-                    } description: {
-                        Text("Use Send to securely share text or files.", bundle: .module)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    sendEmptyStateView(trimmedQuery: trimmedQuery, showCreateButton: store.sends.isEmpty)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 2) {
@@ -386,7 +455,7 @@ public struct SendScreen: View {
                         }
                         ToolbarSpacer(.fixed, placement: .primaryAction)
                         ToolbarItemGroup(placement: .primaryAction) {
-                            if let url = URL(string: active.shareURL) {
+                            if !active.isExpired && !active.disabled, let url = URL(string: active.shareURL) {
                                 ShareLink(item: url) {
                                     Image(systemName: "square.and.arrow.up")
                                 }
@@ -456,85 +525,91 @@ public struct SendScreen: View {
 
     #if os(macOS)
     private var macSendSplit: some View {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayed = filteredSends
         let active = displayed.first(where: { $0.id == selectedSendID }) ?? displayed.first
+        let displayedIDs = displayed.map(\.id)
 
-        return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                // Full-width equal-segment filter bar (`Mac-Send.dc.html:69`)
-                HStack(spacing: 2) {
-                    ForEach(SendFilterTab.allCases) { tab in
-                        let selected = filter == tab
-                        Button {
-                            filter = tab
-                        } label: {
-                            Text(tab.titleKey, bundle: .module)
-                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? .primary : .secondary)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 24)
-                                .background(
-                                    selected ? VaultTokens.Colors.cardBackground : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .shadow(color: selected ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08) : .clear, radius: 1.5, y: 0.5)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(2)
-                .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
-
-                if displayed.isEmpty {
-                    ContentUnavailableView {
-                        Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane") }
-                    } description: {
-                        Text("Use Send to securely share text or files.", bundle: .module)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(displayed) { send in
-                                Button {
-                                    selectedSendID = send.id
-                                } label: {
-                                    sendListRow(send, isSelected: send.id == active?.id)
-                                        .background(
-                                            send.id == active?.id ? VaultTokens.Colors.macSelectedContentBackground : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu { sendContextMenu(send) }
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                    }
-                }
-            }
-            .frame(width: 300)
-
-            Divider()
-
-            if let active {
-                ScrollView {
-                    sendDetailBody(active)
-                        .frame(maxWidth: 560, alignment: .leading)
-                        .padding(.top, 32)
-                        .padding(.horizontal, 40)
-                        .padding(.bottom, 32)
-                        .frame(maxWidth: .infinity)
-                }
-            } else {
+        return Group {
+            if store.sends.isEmpty && trimmedQuery.isEmpty {
                 ContentUnavailableView {
-                    Label { Text("No Send Selected", bundle: .module) } icon: { Image(systemName: "paperplane") }
+                    Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane.fill") }
+                } description: {
+                    Text("Use Send to securely share text or files.", bundle: .module)
+                } actions: {
+                    Button { isPresentingNewSend = true } label: {
+                        Label { Text("New Send", bundle: .module) } icon: { Image(systemName: "plus") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        // Full-width equal-segment filter bar (`Mac-Send.dc.html:69`)
+                        HStack(spacing: 2) {
+                            ForEach(SendFilterTab.allCases) { tab in
+                                let selected = filter == tab
+                                Button {
+                                    filter = tab
+                                } label: {
+                                    Text(tab.titleKey, bundle: .module)
+                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? .primary : .secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 24)
+                                        .background(
+                                            selected ? VaultTokens.Colors.cardBackground : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                        .shadow(color: selected ? Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08) : .clear, radius: 1.5, y: 0.5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(2)
+                        .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 4)
+
+                        if displayed.isEmpty {
+                            sendEmptyStateView(trimmedQuery: trimmedQuery, showCreateButton: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            List(displayed, selection: $selectedSendID) { send in
+                                sendListRow(send, isSelected: send.id == selectedSendID)
+                                    .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
+                                    .listRowSeparator(.hidden)
+                                    .tag(send.id)
+                                    .contextMenu { sendContextMenu(send) }
+                            }
+                            .listStyle(.inset)
+                            .scrollContentBackground(.hidden)
+                        }
+                    }
+                    .frame(width: 300)
+
+                    Divider()
+
+                    if let active {
+                        ScrollView {
+                            sendDetailBody(active)
+                                .frame(maxWidth: 560, alignment: .leading)
+                                .padding(.top, 32)
+                                .padding(.horizontal, 40)
+                                .padding(.bottom, 32)
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label { Text("No Send Selected", bundle: .module) } icon: { Image(systemName: "paperplane") }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             }
         }
         .background(VaultTokens.Colors.groupedBackground)
@@ -546,6 +621,7 @@ public struct SendScreen: View {
                     Image(systemName: "plus")
                 }
                 .accessibilityLabel(Text("New Send", bundle: .module))
+                .help(Text("New Send", bundle: .module))
             }
             if let active {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -554,20 +630,71 @@ public struct SendScreen: View {
                         Image(systemName: "pencil")
                     }
                     .accessibilityLabel(Text("Edit Send", bundle: .module))
+                    .help(Text("Edit Send", bundle: .module))
+
                     Button { sendPendingDelete = active } label: {
                         Image(systemName: "trash")
                     }
                     .accessibilityLabel(Text("Delete Send", bundle: .module))
+                    .help(Text("Delete Send", bundle: .module))
+
+                    Menu {
+                        sendContextMenu(active)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel(Text("More Actions", bundle: .module))
+                    .help(Text("More Actions", bundle: .module))
                 }
             }
         }
         .onAppear {
-            if selectedSendID == nil { selectedSendID = displayed.first?.id }
+            if selectedSendID == nil || !displayedIDs.contains(selectedSendID ?? "") {
+                selectedSendID = displayed.first?.id
+            }
+        }
+        .onChange(of: displayedIDs) { _, ids in
+            if let current = selectedSendID, ids.contains(current) { return }
+            selectedSendID = ids.first
         }
     }
     #endif
 
-    // MARK: - Shared List Row & Detail Body
+    // MARK: - Shared Empty States, List Row & Detail Body
+
+    @ViewBuilder
+    private func sendEmptyStateView(trimmedQuery: String, showCreateButton: Bool) -> some View {
+        if !trimmedQuery.isEmpty {
+            ContentUnavailableView.search(text: trimmedQuery)
+        } else if filter != .all && !store.sends.isEmpty {
+            ContentUnavailableView {
+                Label { Text("No Matching Sends", bundle: .module) } icon: { Image(systemName: "line.3.horizontal.decrease.circle") }
+            } description: {
+                Text("No Sends match the selected filter.", bundle: .module)
+            } actions: {
+                Button { filter = .all } label: {
+                    Text("Show All", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+            }
+        } else {
+            ContentUnavailableView {
+                Label { Text("No Sends", bundle: .module) } icon: { Image(systemName: "paperplane.fill") }
+            } description: {
+                Text("Use Send to securely share text or files.", bundle: .module)
+            } actions: {
+                if showCreateButton {
+                    Button { isPresentingNewSend = true } label: {
+                        Text("New Send", bundle: .module)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                }
+            }
+        }
+    }
 
     private func sendListRow(_ send: SendSummary, isSelected: Bool, inlineBadge: Bool = false) -> some View {
         #if os(macOS)
@@ -581,6 +708,7 @@ public struct SendScreen: View {
         let primaryColor: Color = .primary
         let secondaryColor: Color = .secondary
         #endif
+        let accessibleOrange = VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
 
         return HStack(spacing: 12) {
             #if os(macOS)
@@ -622,7 +750,9 @@ public struct SendScreen: View {
                     .lineLimit(1)
                 if inlineBadge {
                     if send.isExpired {
-                        StatusPillBadge(text: Text("Expired", bundle: .module), tint: .orange)
+                        StatusPillBadge(text: Text("Expired", bundle: .module), tint: accessibleOrange)
+                    } else if send.disabled {
+                        StatusPillBadge(text: Text("Disabled", bundle: .module), tint: accessibleOrange)
                     } else if send.hasPassword {
                         StatusPillBadge(text: Text("Password Protected", bundle: .module), tint: .secondary)
                     }
@@ -640,7 +770,18 @@ public struct SendScreen: View {
                             .padding(.vertical, 3)
                             .background(onFill.opacity(0.18), in: Capsule())
                     } else {
-                        StatusPillBadge(text: Text("Expired", bundle: .module), tint: .orange)
+                        StatusPillBadge(text: Text("Expired", bundle: .module), tint: accessibleOrange)
+                    }
+                } else if send.disabled {
+                    if macSelected {
+                        Text("Disabled", bundle: .module)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(onFill)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(onFill.opacity(0.18), in: Capsule())
+                    } else {
+                        StatusPillBadge(text: Text("Disabled", bundle: .module), tint: accessibleOrange)
                     }
                 } else if send.hasPassword {
                     if macSelected {
@@ -669,6 +810,7 @@ public struct SendScreen: View {
     @ViewBuilder
     private func sendDetailBody(_ send: SendSummary, showHeader: Bool = true) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+        let linkUnavailable = send.isExpired || send.disabled
 
         VStack(alignment: .leading, spacing: 16) {
             if showHeader {
@@ -721,7 +863,7 @@ public struct SendScreen: View {
                                 .foregroundStyle(.secondary)
                             Text(send.shareURL)
                                 .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(linkUnavailable ? Color.secondary : Color.accentColor)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .privacySensitive()
@@ -740,11 +882,13 @@ public struct SendScreen: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(linkUnavailable)
+                .opacity(linkUnavailable ? 0.6 : 1)
 
                 #if os(macOS)
-                if let url = URL(string: send.shareURL) {
-                    Divider().padding(.leading, 16)
-                    HStack(spacing: 12) {
+                Divider().padding(.horizontal, 12)
+                HStack(spacing: 10) {
+                    if !linkUnavailable, let url = URL(string: send.shareURL) {
                         Button { copySendLink(send) } label: {
                             Label { Text("Copy Link", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
                         }
@@ -756,12 +900,34 @@ public struct SendScreen: View {
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
-
-                        Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+
+                    Button {
+                        Task { await store.toggleSendDisabled(send) }
+                    } label: {
+                        Label {
+                            Text(send.disabled ? "Re-enable" : "Disable", bundle: .module)
+                        } icon: {
+                            Image(systemName: send.disabled ? "play.circle" : "pause.circle")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+
+                    if send.hasPassword {
+                        Button {
+                            Task { await store.removeSendPassword(send) }
+                        } label: {
+                            Label { Text("Remove Password", bundle: .module) } icon: { Image(systemName: "key.slash") }
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                    }
+
+                    Spacer()
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
                 #else
                 if send.type == .text, let text = send.text, !text.isEmpty {
                     Divider().padding(.leading, 16)
@@ -811,50 +977,62 @@ public struct SendScreen: View {
                 if send.type == .file, let fileName = send.fileName, !fileName.isEmpty {
                     let fileLine = send.fileSizeName.map { "\(fileName) · \($0)" } ?? fileName
                     sendMetaRow("File", value: Text(fileLine))
-                    Divider().padding(.leading, 16)
+                    Divider().padding(.horizontal, 12)
                 } else if let text = send.text, !text.isEmpty {
-                    HStack(alignment: .top, spacing: 12) {
-                        Text("Text", bundle: .module)
-                            .font(VaultTokens.Typography.macBody)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 16)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Text", bundle: .module)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                store.copyPlaintext(text, label: String(localized: "Text", bundle: .module), isSensitive: true)
+                            } label: {
+                                Label { Text("Copy", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+                                    .font(VaultTokens.Typography.macFootnote.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                        }
                         Text(text)
                             .font(VaultTokens.Typography.macBody)
                             .foregroundStyle(.primary)
-                            .multilineTextAlignment(.trailing)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                             .privacySensitive()
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    Divider().padding(.leading, 16)
+                    .padding(.vertical, 12)
+                    Divider().padding(.horizontal, 12)
                 }
                 #endif
 
                 sendMetaRow("Deletion Date", value: Text(send.deletionDate.formatted(date: .abbreviated, time: .shortened)))
-                Divider().padding(.leading, 16)
+                sendCardDivider
                 sendMetaRow(
                     "Expiration Date",
                     value: send.expirationDate.map { Text($0.formatted(date: .abbreviated, time: .shortened)) }
                         ?? Text("Never", bundle: .module)
                 )
-                Divider().padding(.leading, 16)
+                sendCardDivider
                 sendMetaRow(
                     "Access Count",
                     value: Text(send.maxAccessCount.map { "\(send.accessCount)/\($0)" } ?? "\(send.accessCount)")
                 )
-                Divider().padding(.leading, 16)
+                sendCardDivider
                 sendMetaRow(
                     "Access Password",
                     value: Text(send.hasPassword ? "Set" : "Not Set", bundle: .module)
                 )
-                Divider().padding(.leading, 16)
+                sendCardDivider
                 sendMetaRow(
                     "My Email",
                     value: Text(send.hideEmail ? "Hidden from recipients" : "Shown to recipients", bundle: .module)
                 )
                 if send.type == .text {
-                    Divider().padding(.leading, 16)
+                    sendCardDivider
                     sendMetaRow(
                         "Display",
                         value: Text(send.textHidden ? "Recipients must tap to reveal" : "Shown directly", bundle: .module)
@@ -890,6 +1068,15 @@ public struct SendScreen: View {
         }
     }
 
+    @ViewBuilder
+    private var sendCardDivider: some View {
+        #if os(macOS)
+        Divider().padding(.horizontal, 12)
+        #else
+        Divider().padding(.leading, 16)
+        #endif
+    }
+
     private func sendMetaRow(_ key: LocalizedStringKey, value: Text) -> some View {
         HStack {
             Text(key, bundle: .module)
@@ -921,8 +1108,10 @@ public struct SendScreen: View {
 
     @ViewBuilder
     private func sendContextMenu(_ send: SendSummary) -> some View {
-        Button { copySendLink(send) } label: {
-            Label { Text("Copy Link", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+        if !send.isExpired && !send.disabled {
+            Button { copySendLink(send, showToast: true) } label: {
+                Label { Text("Copy Link", bundle: .module) } icon: { Image(systemName: "doc.on.doc") }
+            }
         }
         Button { editingSend = send } label: {
             Label { Text("Edit", bundle: .module) } icon: { Image(systemName: "pencil") }
@@ -965,10 +1154,15 @@ public struct SendScreen: View {
         return Text("\(delText) · \(statusText)")
     }
 
-    private func copySendLink(_ send: SendSummary) {
+    private func copySendLink(_ send: SendSummary, showToast: Bool = false, announce: Bool = false) {
         VaultClipboard.shared.copySecret(send.shareURL, lifetime: store.clipboardLifetime)
         copyTrigger &+= 1
         copiedSendID = send.id
+        if showToast {
+            store.toastCoordinator.show(message: String(localized: "Link copied", bundle: .module))
+        } else if announce {
+            VaultAccessibility.announce("Link copied", bundle: .module, locale: locale)
+        }
         copyTask?.cancel()
         copyTask = Task {
             try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
@@ -981,6 +1175,9 @@ public struct SendScreen: View {
 // MARK: - New / Edit Send Sheet (`iPhone-SendNew`, `Mac-SendNew`)
 
 public struct SendEditSheet: View {
+    private static let maxFileBytes: Int64 = 100 * 1024 * 1024
+
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
     private let store: VaultStore
@@ -988,11 +1185,25 @@ public struct SendEditSheet: View {
     private let onSaved: (SendSummary) -> Void
     private let onCancel: () -> Void
 
+    private let initialType: SendType
+    private let initialName: String
+    private let initialText: String
+    private let initialTextHidden: Bool
+    private let initialDeletionPresetDays: Int
+    private let initialCustomDeletionDate: Date
+    private let initialHasExpiration: Bool
+    private let initialExpirationDate: Date
+    private let initialMaxAccessCountText: String
+    private let initialHideEmail: Bool
+    private let initialNotes: String
+    private let initialDisabled: Bool
+
     @State private var type: SendType
     @State private var name: String
     @State private var text: String
     @State private var textHidden: Bool
     @State private var selectedFileURL: URL?
+    @State private var selectedFileByteCount: Int64?
     @State private var fileName: String
     @State private var deletionPresetDays: Int = 7
     @State private var customDeletionDate: Date
@@ -1002,10 +1213,14 @@ public struct SendEditSheet: View {
     @State private var minExpirationPickerDate: Date
     @State private var maxAccessCountText: String
     @State private var password: String = ""
+    @State private var existingHasPassword: Bool
+    @State private var isRemovingPassword = false
+    @State private var isDisabled: Bool
     @State private var hideEmail: Bool
     @State private var notes: String
     @State private var isPickingFile = false
     @State private var isSaving = false
+    @State private var showDiscardAlert = false
     @State private var errorMessage: String?
 
     public init(
@@ -1020,21 +1235,65 @@ public struct SendEditSheet: View {
         self.onCancel = onCancel
         let now = Date()
         let initialDeletion = existing?.deletionDate ?? now.addingTimeInterval(7 * 86_400)
-        let initialExpiration = existing?.expirationDate ?? now.addingTimeInterval(86_400)
-        self._type = State(initialValue: existing?.type ?? .text)
-        self._name = State(initialValue: existing?.name ?? "")
-        self._text = State(initialValue: existing?.text ?? "")
-        self._textHidden = State(initialValue: existing?.textHidden ?? true)
+        let defaultExpiration = min(now.addingTimeInterval(86_400), initialDeletion)
+        let initialExpiration = existing?.expirationDate ?? defaultExpiration
+        let initialType = existing?.type ?? .text
+        let initialName = existing?.name ?? ""
+        let initialText = existing?.text ?? ""
+        let initialTextHidden = existing?.textHidden ?? true
+        let initialPreset = existing == nil ? 7 : -1
+        let initialHasExp = existing?.expirationDate != nil
+        let initialMaxAccess = existing?.maxAccessCount.map(String.init) ?? ""
+        let initialHideEmail = existing?.hideEmail ?? true
+        let initialNotes = existing?.notes ?? ""
+        let initialDisabled = existing?.disabled ?? false
+
+        self.initialType = initialType
+        self.initialName = initialName
+        self.initialText = initialText
+        self.initialTextHidden = initialTextHidden
+        self.initialDeletionPresetDays = initialPreset
+        self.initialCustomDeletionDate = initialDeletion
+        self.initialHasExpiration = initialHasExp
+        self.initialExpirationDate = initialExpiration
+        self.initialMaxAccessCountText = initialMaxAccess
+        self.initialHideEmail = initialHideEmail
+        self.initialNotes = initialNotes
+        self.initialDisabled = initialDisabled
+
+        self._type = State(initialValue: initialType)
+        self._name = State(initialValue: initialName)
+        self._text = State(initialValue: initialText)
+        self._textHidden = State(initialValue: initialTextHidden)
         self._fileName = State(initialValue: existing?.fileName ?? "")
-        self._deletionPresetDays = State(initialValue: existing == nil ? 7 : -1)
+        self._deletionPresetDays = State(initialValue: initialPreset)
         self._customDeletionDate = State(initialValue: initialDeletion)
         self._minDeletionPickerDate = State(initialValue: min(now, initialDeletion))
-        self._hasExpiration = State(initialValue: existing?.expirationDate != nil)
+        self._hasExpiration = State(initialValue: initialHasExp)
         self._expirationDate = State(initialValue: initialExpiration)
         self._minExpirationPickerDate = State(initialValue: min(now, initialExpiration))
-        self._maxAccessCountText = State(initialValue: existing?.maxAccessCount.map(String.init) ?? "")
-        self._hideEmail = State(initialValue: existing?.hideEmail ?? true)
-        self._notes = State(initialValue: existing?.notes ?? "")
+        self._maxAccessCountText = State(initialValue: initialMaxAccess)
+        self._existingHasPassword = State(initialValue: existing?.hasPassword ?? false)
+        self._isDisabled = State(initialValue: initialDisabled)
+        self._hideEmail = State(initialValue: initialHideEmail)
+        self._notes = State(initialValue: initialNotes)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        type != initialType
+            || name != initialName
+            || text != initialText
+            || textHidden != initialTextHidden
+            || selectedFileURL != nil
+            || deletionPresetDays != initialDeletionPresetDays
+            || (deletionPresetDays == -1 && abs(customDeletionDate.timeIntervalSince(initialCustomDeletionDate)) > 1)
+            || hasExpiration != initialHasExpiration
+            || (hasExpiration && abs(expirationDate.timeIntervalSince(initialExpirationDate)) > 1)
+            || maxAccessCountText != initialMaxAccessCountText
+            || !password.isEmpty
+            || isDisabled != initialDisabled
+            || hideEmail != initialHideEmail
+            || notes != initialNotes
     }
 
     private var canSave: Bool {
@@ -1042,6 +1301,30 @@ public struct SendEditSheet: View {
         if existing == nil && type == .file { return selectedFileURL != nil }
         if type == .text { return !text.isEmpty }
         return true
+    }
+
+    private var expirationPickerRange: ClosedRange<Date> {
+        let upper = resolvedDeletionDate()
+        let lower = min(minExpirationPickerDate, upper)
+        return lower...upper
+    }
+
+    private var formattedFileDisplay: String {
+        if fileName.isEmpty {
+            return String(localized: "No file selected", bundle: .module)
+        }
+        if let bytes = selectedFileByteCount {
+            let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            return "\(fileName) · \(sizeStr)"
+        }
+        if let existingSize = existing?.fileSizeName, !existingSize.isEmpty {
+            return "\(fileName) · \(existingSize)"
+        }
+        return fileName
+    }
+
+    private var passwordPlaceholderKey: LocalizedStringKey {
+        existingHasPassword ? "Leave blank to keep current" : "Optional"
     }
 
     public var body: some View {
@@ -1052,18 +1335,57 @@ public struct SendEditSheet: View {
             iosSendEditBody
             #endif
         }
-        .interactiveDismissDisabled(isSaving)
+        .interactiveDismissDisabled(hasUnsavedChanges || isSaving)
+        .alert(Text("Discard Changes?", bundle: .module), isPresented: $showDiscardAlert) {
+            Button(role: .cancel) {} label: { Text("Keep Editing", bundle: .module) }
+            Button(role: .destructive) {
+                clearSensitiveFields()
+                onCancel()
+            } label: {
+                Text("Discard", bundle: .module)
+            }
+        } message: {
+            Text("Your unsaved changes will be lost.", bundle: .module)
+        }
         .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.item]) { result in
             switch result {
             case .success(let url):
-                errorMessage = nil
-                selectedFileURL = url
-                fileName = url.lastPathComponent
-                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    name = url.lastPathComponent
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                    if values.isRegularFile == false {
+                        errorMessage = String(localized: "Only regular files can be sent.", bundle: .module)
+                        return
+                    }
+                    let byteCount = Int64(values.fileSize ?? 0)
+                    if byteCount > Self.maxFileBytes {
+                        errorMessage = String(localized: "File exceeds the 100 MB limit.", bundle: .module)
+                        return
+                    }
+                    errorMessage = nil
+                    selectedFileURL = url
+                    selectedFileByteCount = byteCount > 0 ? byteCount : nil
+                    fileName = url.lastPathComponent
+                    if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        name = url.lastPathComponent
+                    }
+                } catch {
+                    errorMessage = VaultCoreError.map(error).localizedDescription
                 }
             case .failure(let error):
                 errorMessage = VaultCoreError.map(error).localizedDescription
+            }
+        }
+        .onChange(of: deletionPresetDays) { _, _ in
+            clampExpirationDate()
+        }
+        .onChange(of: customDeletionDate) { _, _ in
+            clampExpirationDate()
+        }
+        .onChange(of: hasExpiration) { _, enabled in
+            if enabled {
+                clampExpirationDate()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -1076,6 +1398,16 @@ public struct SendEditSheet: View {
         }
     }
 
+    private func clampExpirationDate() {
+        let upper = resolvedDeletionDate()
+        if expirationDate > upper {
+            expirationDate = upper
+        }
+        if minExpirationPickerDate > upper {
+            minExpirationPickerDate = upper
+        }
+    }
+
     private func clearSensitiveFields() {
         password = ""
         text = ""
@@ -1084,8 +1416,24 @@ public struct SendEditSheet: View {
 
     private func handleCancel() {
         guard !isSaving else { return }
-        clearSensitiveFields()
-        onCancel()
+        if hasUnsavedChanges {
+            showDiscardAlert = true
+        } else {
+            clearSensitiveFields()
+            onCancel()
+        }
+    }
+
+    private func removeExistingPassword() async {
+        guard let existing, existingHasPassword, !isRemovingPassword else { return }
+        isRemovingPassword = true
+        errorMessage = nil
+        defer { isRemovingPassword = false }
+        await store.removeSendPassword(existing)
+        if store.sends.first(where: { $0.id == existing.id })?.hasPassword == false {
+            existingHasPassword = false
+            password = ""
+        }
     }
 
     #if os(macOS)
@@ -1105,7 +1453,7 @@ public struct SendEditSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 160)
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, 20)
@@ -1123,8 +1471,8 @@ public struct SendEditSheet: View {
                         HStack(spacing: 12) {
                             Text("Name", bundle: .module)
                                 .font(VaultTokens.Typography.macBody)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 96, alignment: .leading)
+                                .foregroundStyle(.primary)
+                                .frame(width: 112, alignment: .leading)
                             TextField("", text: $name)
                                 .labelsHidden()
                                 .textFieldStyle(.plain)
@@ -1136,14 +1484,14 @@ public struct SendEditSheet: View {
                         .padding(.horizontal, 12)
                         .frame(height: 36)
 
-                        Divider().padding(.leading, 12)
+                        Divider().padding(.horizontal, 12)
 
                         if type == .text {
                             HStack(alignment: .top, spacing: 12) {
                                 Text("Text", bundle: .module)
                                     .font(VaultTokens.Typography.macBody)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 96, alignment: .leading)
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 112, alignment: .leading)
                                     .padding(.top, 2)
                                 TextField("", text: $text, axis: .vertical)
                                     .labelsHidden()
@@ -1157,12 +1505,13 @@ public struct SendEditSheet: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
 
-                            Divider().padding(.leading, 12)
+                            Divider().padding(.horizontal, 12)
 
                             HStack {
                                 Toggle(isOn: $textHidden) {
                                     Text("Hide text by default", bundle: .module)
                                         .font(VaultTokens.Typography.macBody)
+                                        .foregroundStyle(.primary)
                                 }
                                 .toggleStyle(.checkbox)
                                 Spacer()
@@ -1170,14 +1519,16 @@ public struct SendEditSheet: View {
                             .padding(.horizontal, 12)
                             .frame(height: 34)
                         } else {
-                            HStack {
+                            HStack(spacing: 12) {
                                 Text("File", bundle: .module)
                                     .font(VaultTokens.Typography.macBody)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 96, alignment: .leading)
-                                Text(fileName.isEmpty ? String(localized: "No file selected", bundle: .module) : fileName)
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 112, alignment: .leading)
+                                Text(formattedFileDisplay)
+                                    .font(VaultTokens.Typography.macBody)
                                     .foregroundStyle(fileName.isEmpty ? .secondary : .primary)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                                 Spacer()
                                 if existing == nil {
                                     Button { isPickingFile = true } label: {
@@ -1194,10 +1545,19 @@ public struct SendEditSheet: View {
                     .background(VaultTokens.Colors.cardBackground, in: cardShape)
                     .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
+                    if type == .file && existing == nil {
+                        Text("Maximum file size: 100 MB", bundle: .module)
+                            .font(VaultTokens.Typography.macFootnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                    }
+
                     // Card 2: Validity (`Mac-SendNew.dc.html` compact card without external section header)
                     VStack(spacing: 0) {
                         HStack {
-                            Text("Deletion Date", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Text("Deletion Date", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
                             Spacer()
                             Picker("", selection: $deletionPresetDays) {
                                 Text("1 hour", bundle: .module).tag(0)
@@ -1215,36 +1575,57 @@ public struct SendEditSheet: View {
                         .frame(height: 36)
 
                         if deletionPresetDays == -1 {
-                            Divider().padding(.leading, 12)
-                            DatePicker(String(localized: "Deletion Date", bundle: .module), selection: $customDeletionDate, in: minDeletionPickerDate...)
-                                .padding(.horizontal, 12)
-                                .frame(height: 36)
+                            Divider().padding(.horizontal, 12)
+                            DatePicker(
+                                String(localized: "Delete On", bundle: .module),
+                                selection: $customDeletionDate,
+                                in: minDeletionPickerDate...
+                            )
+                            .font(VaultTokens.Typography.macBody)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
                         }
 
-                        Divider().padding(.leading, 12)
+                        Divider().padding(.horizontal, 12)
 
                         HStack {
-                            Text("Expiration Date", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Text("Expiration Date", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
                             Spacer()
-                            Toggle("", isOn: $hasExpiration).labelsHidden()
+                            Toggle("", isOn: $hasExpiration)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 36)
 
                         if hasExpiration {
-                            Divider().padding(.leading, 12)
-                            DatePicker(String(localized: "Expiration Date", bundle: .module), selection: $expirationDate, in: minExpirationPickerDate...)
-                                .padding(.horizontal, 12)
-                                .frame(height: 36)
+                            Divider().padding(.horizontal, 12)
+                            DatePicker(
+                                String(localized: "Expires On", bundle: .module),
+                                selection: $expirationDate,
+                                in: expirationPickerRange
+                            )
+                            .font(VaultTokens.Typography.macBody)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
                         }
                     }
                     .background(VaultTokens.Colors.cardBackground, in: cardShape)
                     .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
+                    Text("Expired Sends stop opening; deleted Sends are permanently removed from the server.", bundle: .module)
+                        .font(VaultTokens.Typography.macFootnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
                     // Card 3: Access
                     VStack(spacing: 0) {
                         HStack(spacing: 12) {
-                            Text("Max Views", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Text("Max Views", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
                             Spacer()
                             TextField("", text: $maxAccessCountText)
                                 .labelsHidden()
@@ -1254,15 +1635,17 @@ public struct SendEditSheet: View {
                                     Text("Unlimited", bundle: .module).font(VaultTokens.Typography.macBody)
                                 }
                                 .accessibilityLabel(Text("Max Views", bundle: .module))
-                                .frame(width: 200)
+                                .frame(width: 220)
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 36)
 
-                        Divider().padding(.leading, 12)
+                        Divider().padding(.horizontal, 12)
 
                         HStack(spacing: 12) {
-                            Text("Access Password", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Text("Access Password", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
                             Spacer()
                             SecureField("", text: $password)
                                 .labelsHidden()
@@ -1271,26 +1654,62 @@ public struct SendEditSheet: View {
                                 .disablePasswordAutoFill()
                                 .privacySensitive()
                                 .macPlaceholder(when: password.isEmpty, alignment: .trailing) {
-                                    Text("Optional", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    Text(passwordPlaceholderKey, bundle: .module).font(VaultTokens.Typography.macBody)
                                 }
                                 .accessibilityLabel(Text("Access Password", bundle: .module))
-                                .frame(width: 200)
+                                .frame(width: 220)
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 36)
 
-                        Divider().padding(.leading, 12)
+                        if existing != nil && existingHasPassword {
+                            Divider().padding(.horizontal, 12)
+                            HStack {
+                                Text("Current password is set", bundle: .module)
+                                    .font(VaultTokens.Typography.macFootnote)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task { await removeExistingPassword() }
+                                } label: {
+                                    Text("Remove Access Password", bundle: .module)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isRemovingPassword || isSaving)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                        }
+
+                        Divider().padding(.horizontal, 12)
 
                         HStack {
                             Toggle(isOn: $hideEmail) {
                                 Text("Hide my email", bundle: .module)
                                     .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.primary)
                             }
                             .toggleStyle(.checkbox)
                             Spacer()
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 34)
+
+                        if existing != nil {
+                            Divider().padding(.horizontal, 12)
+                            HStack {
+                                Toggle(isOn: $isDisabled) {
+                                    Text("Disable Send", bundle: .module)
+                                        .font(VaultTokens.Typography.macBody)
+                                        .foregroundStyle(.primary)
+                                }
+                                .toggleStyle(.checkbox)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                        }
                     }
                     .background(VaultTokens.Colors.cardBackground, in: cardShape)
                     .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
@@ -1299,8 +1718,8 @@ public struct SendEditSheet: View {
                     HStack(alignment: .top, spacing: 12) {
                         Text("Private Notes", bundle: .module)
                             .font(VaultTokens.Typography.macBody)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 96, alignment: .leading)
+                            .foregroundStyle(.primary)
+                            .frame(width: 112, alignment: .leading)
                             .padding(.top, 2)
                         TextEditor(text: $notes)
                             .scrollContentBackground(.hidden)
@@ -1389,9 +1808,10 @@ public struct SendEditSheet: View {
                         }
                     } else {
                         HStack {
-                            Text(fileName.isEmpty ? String(localized: "No file selected", bundle: .module) : fileName)
+                            Text(formattedFileDisplay)
                                 .foregroundStyle(fileName.isEmpty ? .secondary : .primary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                             Spacer()
                             if existing == nil {
                                 Button { isPickingFile = true } label: {
@@ -1399,6 +1819,10 @@ public struct SendEditSheet: View {
                                 }
                             }
                         }
+                    }
+                } footer: {
+                    if type == .file && existing == nil {
+                        Text("Maximum file size: 100 MB", bundle: .module)
                     }
                 }
 
@@ -1413,16 +1837,26 @@ public struct SendEditSheet: View {
                         Text("Custom…", bundle: .module).tag(-1)
                     }
                     if deletionPresetDays == -1 {
-                        DatePicker(String(localized: "Deletion Date", bundle: .module), selection: $customDeletionDate, in: minDeletionPickerDate...)
+                        DatePicker(
+                            String(localized: "Delete On", bundle: .module),
+                            selection: $customDeletionDate,
+                            in: minDeletionPickerDate...
+                        )
                     }
                     Toggle(isOn: $hasExpiration) {
                         Text("Expiration Date", bundle: .module)
                     }
                     if hasExpiration {
-                        DatePicker(String(localized: "Expiration Date", bundle: .module), selection: $expirationDate, in: minExpirationPickerDate...)
+                        DatePicker(
+                            String(localized: "Expires On", bundle: .module),
+                            selection: $expirationDate,
+                            in: expirationPickerRange
+                        )
                     }
                 } header: {
                     Text("Validity", bundle: .module)
+                } footer: {
+                    Text("Expired Sends stop opening; deleted Sends are permanently removed from the server.", bundle: .module)
                 }
 
                 Section {
@@ -1441,14 +1875,32 @@ public struct SendEditSheet: View {
                         Text("Access Password", bundle: .module)
                             .foregroundStyle(.primary)
                         Spacer()
-                        SecureField("", text: $password, prompt: Text("Optional", bundle: .module))
+                        SecureField("", text: $password, prompt: Text(passwordPlaceholderKey, bundle: .module))
                             .labelsHidden()
                             .multilineTextAlignment(.trailing)
                             .disablePasswordAutoFill()
                             .privacySensitive()
                     }
+                    if existing != nil && existingHasPassword {
+                        Button(role: .destructive) {
+                            Task { await removeExistingPassword() }
+                        } label: {
+                            Label {
+                                Text("Remove Access Password", bundle: .module)
+                            } icon: {
+                                Image(systemName: "key.slash")
+                            }
+                            .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                        }
+                        .disabled(isRemovingPassword || isSaving)
+                    }
                     Toggle(isOn: $hideEmail) {
                         Text("Hide my email", bundle: .module)
+                    }
+                    if existing != nil {
+                        Toggle(isOn: $isDisabled) {
+                            Text("Disable Send", bundle: .module)
+                        }
                     }
                 } header: {
                     Text("Access", bundle: .module)
@@ -1462,7 +1914,7 @@ public struct SendEditSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(existing == nil ? String(localized: "New Send", bundle: .module) : String(localized: "Edit Send", bundle: .module))
+            .navigationTitle(Text(existing == nil ? "New Send" : "Edit Send", bundle: .module))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -1472,6 +1924,7 @@ public struct SendEditSheet: View {
                         Image(systemName: "xmark")
                     }
                     .disabled(isSaving)
+                    .accessibilityLabel(Text("Cancel", bundle: .module))
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { Task { await save() } } label: {
@@ -1517,7 +1970,6 @@ public struct SendEditSheet: View {
         }
 
         let capturedPassword = password
-        password = ""
         isSaving = true
         defer { isSaving = false }
 
@@ -1533,7 +1985,7 @@ public struct SendEditSheet: View {
             expirationDate: resolvedExpiration,
             maxAccessCount: maxCount,
             password: capturedPassword.isEmpty ? nil : capturedPassword,
-            disabled: existing?.disabled ?? false,
+            disabled: isDisabled,
             hideEmail: hideEmail
         )
         do {

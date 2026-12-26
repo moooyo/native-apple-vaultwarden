@@ -23,6 +23,7 @@ public struct UnlockScreen: View {
     private let onUnlocked: (() -> Void)?
 
     @State private var password = ""
+    @State private var showPassword = false
     @State private var showPasswordInput = false
     @State private var isUnlocking = false
     @State private var didUnlock = false
@@ -81,6 +82,7 @@ public struct UnlockScreen: View {
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
             Button(role: .destructive) {
                 password = ""
+                showPassword = false
                 passwordUnlockTask?.cancel()
                 passwordUnlockTask = nil
                 unlockExitTask?.cancel()
@@ -91,8 +93,20 @@ public struct UnlockScreen: View {
         } message: {
             Text(vaultSignOutConsequenceMessage())
         }
+        #if os(macOS)
+        .onChange(of: showSignOutAlert) { wasPresented, isPresented in
+            if wasPresented && !isPresented {
+                if canUseBiometrics && !showPasswordInput {
+                    isMacKeyCaptureFocused = true
+                } else {
+                    macPasswordFocusTrigger &+= 1
+                }
+            }
+        }
+        #endif
         .onDisappear {
             password = ""
+            showPassword = false
             passwordUnlockTask?.cancel()
             passwordUnlockTask = nil
             unlockExitTask?.cancel()
@@ -112,116 +126,52 @@ public struct UnlockScreen: View {
         return ZStack(alignment: .topTrailing) {
             VaultTokens.Colors.groupedBackground.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                Spacer()
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 44)
 
-                VStack(spacing: 0) {
-                    OpenVaultLockBadgeIcon(size: 96, isLocked: !didUnlock, unlockTrigger: successCount)
-                        .vaultShake(trigger: biometricFailed ? failCount : 0)
+                        VStack(spacing: 0) {
+                            OpenVaultLockBadgeIcon(size: 96, isLocked: !didUnlock, unlockTrigger: successCount)
+                                .vaultShake(trigger: biometricFailed ? failCount : 0)
 
-                    Text(account.email)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .padding(.top, 18)
-                        .accessibilityLabel(Text("Vault locked: \(account.email)", bundle: .module))
+                            Text(account.email)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.top, 18)
+                                .accessibilityLabel(Text("Vault locked: \(account.email)", bundle: .module))
 
-                    if biometricFailed && !showPasswordInput {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.circle")
-                                .font(.subheadline.weight(.medium))
-                            Text(biometryFailureText)
-                                .font(.subheadline)
-                        }
-                        .foregroundStyle(.primary)
-                        .padding(.top, 18)
-                        .transition(.opacity)
-                    }
-                }
-                .padding(.horizontal, 32)
-
-                if isPad {
-                    Spacer().frame(height: 44)
-                } else {
-                    Spacer()
-                }
-
-                VStack(spacing: 12) {
-                    if !showPasswordInput && canUseBiometrics {
-                        Button(action: triggerBiometricUnlock) {
-                            HStack(spacing: 8) {
-                                Image(systemName: biometry.symbolName)
-                                if biometricFailed {
-                                    Text("Try Again", bundle: .module)
-                                } else {
-                                    biometry.unlockTitle
+                            if biometricFailed && !showPasswordInput {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.circle.fill")
+                                        .font(.subheadline.weight(.medium))
+                                    Text(errorMessage ?? biometryFailureText)
+                                        .font(.subheadline)
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
+                                .foregroundStyle(VaultTokens.Colors.error)
+                                .padding(.top, 18)
+                                .transition(.opacity)
                             }
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.extraLarge)
-                        .disabled(isUnlocking || didUnlock)
+                        .padding(.horizontal, 32)
 
-                        Button {
-                            cancelBiometricAttempt()
-                            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                                showPasswordInput = true
-                                biometricFailed = false
-                                passwordFailed = false
-                                errorMessage = nil
-                            }
-                            isPasswordFieldFocused = true
-                        } label: {
-                            Text("Use Master Password", bundle: .module)
-                                .font(.body.weight(.semibold))
-                                .frame(maxWidth: .infinity)
+                        if isPad {
+                            Spacer().frame(height: 44)
+                        } else {
+                            Spacer(minLength: 24)
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.extraLarge)
-                    } else {
-                        // Out-of-flow error above the password field so controls never jump
-                        ZStack(alignment: .top) {
-                            VStack(spacing: 12) {
-                                SecureField(text: $password, prompt: Text("Master Password", bundle: .module)) {
-                                    Text("Master Password", bundle: .module)
-                                }
-                                .font(.body)
-                                .textFieldStyle(.plain)
-                                .disablePasswordAutoFill()
-                                .privacySensitive()
-                                .submitLabel(.go)
-                                .focused($isPasswordFieldFocused)
-                                .onSubmit { submitPassword() }
-                                .onChange(of: password) { _, newValue in
-                                    if !newValue.isEmpty {
-                                        passwordFailed = false
-                                        errorMessage = nil
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 56)
-                                .background(VaultTokens.Colors.cardBackground, in: fieldShape)
-                                .overlay {
-                                    if contrast == .increased {
-                                        fieldShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                                    }
-                                }
-                                .vaultShake(trigger: passwordFailed ? failCount : 0)
 
-                                Button(action: submitPassword) {
+                        VStack(spacing: 12) {
+                            if !showPasswordInput && canUseBiometrics {
+                                Button(action: triggerBiometricUnlock) {
                                     HStack(spacing: 8) {
-                                        if didUnlock {
-                                            Image(systemName: "checkmark")
-                                                .fontWeight(.bold)
-                                            Text("Unlocked", bundle: .module)
-                                        } else if isUnlocking {
-                                            ProgressView().controlSize(.small)
-                                            Text("Unlocking…", bundle: .module)
+                                        Image(systemName: biometry.symbolName)
+                                        if biometricFailed {
+                                            Text("Try Again", bundle: .module)
                                         } else {
-                                            Text("Unlock", bundle: .module)
+                                            biometry.unlockTitle
                                         }
                                     }
                                     .font(.body.weight(.semibold))
@@ -230,52 +180,148 @@ public struct UnlockScreen: View {
                                 .buttonStyle(.borderedProminent)
                                 .buttonBorderShape(.capsule)
                                 .controlSize(.extraLarge)
-                                .disabled(password.isEmpty || isUnlocking || didUnlock)
+                                .disabled(isUnlocking || didUnlock)
 
-                                if canUseBiometrics {
-                                    Button {
-                                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                                            showPasswordInput = false
-                                            password = ""
-                                            passwordFailed = false
-                                            errorMessage = nil
-                                        }
-                                        triggerBiometricUnlock()
-                                    } label: {
-                                        Text(biometryShortLabel)
-                                            .font(.body.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
+                                Button {
+                                    cancelBiometricAttempt()
+                                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                                        showPasswordInput = true
+                                        biometricFailed = false
+                                        passwordFailed = false
+                                        errorMessage = nil
                                     }
-                                    .buttonStyle(.bordered)
+                                    isPasswordFieldFocused = true
+                                } label: {
+                                    Text("Use Master Password", bundle: .module)
+                                        .font(.body.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.extraLarge)
+                            } else {
+                                VStack(spacing: 12) {
+                                    if passwordFailed || errorMessage != nil {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "exclamationmark.circle.fill")
+                                                .font(.subheadline.weight(.medium))
+                                            Text(errorMessage ?? String(localized: "Incorrect master password", bundle: .module))
+                                                .font(.subheadline)
+                                                .multilineTextAlignment(.center)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        .foregroundStyle(VaultTokens.Colors.error)
+                                        .padding(.horizontal, 8)
+                                        .transition(.opacity)
+                                    }
+
+                                    HStack(spacing: 8) {
+                                        Group {
+                                            if showPassword {
+                                                TextField(text: $password, prompt: Text("Master Password", bundle: .module)) {
+                                                    Text("Master Password", bundle: .module)
+                                                }
+                                                .textInputAutocapitalization(.never)
+                                                .autocorrectionDisabled()
+                                            } else {
+                                                SecureField(text: $password, prompt: Text("Master Password", bundle: .module)) {
+                                                    Text("Master Password", bundle: .module)
+                                                }
+                                            }
+                                        }
+                                        .font(.body)
+                                        .textFieldStyle(.plain)
+                                        .disablePasswordAutoFill()
+                                        .privacySensitive()
+                                        .submitLabel(.go)
+                                        .focused($isPasswordFieldFocused)
+                                        .onSubmit { submitPassword() }
+                                        .onChange(of: password) { _, newValue in
+                                            if !newValue.isEmpty {
+                                                passwordFailed = false
+                                                errorMessage = nil
+                                            }
+                                        }
+
+                                        Button {
+                                            showPassword.toggle()
+                                            Task { @MainActor in isPasswordFieldFocused = true }
+                                        } label: {
+                                            Image(systemName: showPassword ? "eye.slash" : "eye")
+                                                .foregroundStyle(Color.secondary)
+                                                .frame(width: 40, height: 44)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(showPassword ? Text("Hide master password", bundle: .module) : Text("Show master password", bundle: .module))
+                                    }
+                                    .padding(.leading, 16)
+                                    .padding(.trailing, 6)
+                                    .frame(minHeight: 56)
+                                    .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+                                    .overlay {
+                                        if contrast == .increased {
+                                            fieldShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                                        }
+                                    }
+                                    .vaultShake(trigger: passwordFailed ? failCount : 0)
+
+                                    Button(action: submitPassword) {
+                                        HStack(spacing: 8) {
+                                            if didUnlock {
+                                                Image(systemName: "checkmark")
+                                                    .fontWeight(.bold)
+                                                Text("Unlocked", bundle: .module)
+                                            } else if isUnlocking {
+                                                ProgressView().controlSize(.small)
+                                                Text("Unlocking…", bundle: .module)
+                                            } else {
+                                                Text("Unlock", bundle: .module)
+                                            }
+                                        }
+                                        .font(.body.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
                                     .controlSize(.extraLarge)
+                                    .disabled(password.isEmpty || isUnlocking || didUnlock)
+
+                                    if canUseBiometrics {
+                                        Button {
+                                            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                                                showPasswordInput = false
+                                                password = ""
+                                                showPassword = false
+                                                passwordFailed = false
+                                                errorMessage = nil
+                                            }
+                                            triggerBiometricUnlock()
+                                        } label: {
+                                            Text(biometryShortLabel)
+                                                .font(.body.weight(.semibold))
+                                                .frame(maxWidth: .infinity)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .buttonBorderShape(.capsule)
+                                        .controlSize(.extraLarge)
+                                    }
                                 }
                             }
                         }
-                        .overlay(alignment: .top) {
-                            if passwordFailed {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "exclamationmark.circle")
-                                        .font(.subheadline.weight(.medium))
-                                    Text(errorMessage ?? String(localized: "Incorrect master password", bundle: .module))
-                                        .font(.subheadline)
-                                }
-                                .foregroundStyle(.primary)
-                                .offset(y: -34)
-                                .transition(.opacity)
-                            }
+                        .frame(maxWidth: isPad ? 400 : .infinity)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, isPad ? 32 : 34)
+
+                        if isPad {
+                            Spacer(minLength: 32)
                         }
                     }
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
-                .frame(maxWidth: isPad ? 400 : .infinity)
-                .padding(.horizontal, 16)
-                .padding(.bottom, isPad ? 0 : 34)
-
-                if isPad {
-                    Spacer()
-                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // Top-right glass "..." menu for Sign Out
             Menu {
@@ -298,7 +344,11 @@ public struct UnlockScreen: View {
         .task(id: account.id) {
             hasAttemptedAutoBiometrics = false
             showPasswordInput = !canUseBiometrics
-            guard canUseBiometrics, !isBiometricAutoTriggerPaused, scenePhase == .active else { return }
+            if !canUseBiometrics {
+                isPasswordFieldFocused = true
+                return
+            }
+            guard !isBiometricAutoTriggerPaused, scenePhase == .active else { return }
             hasAttemptedAutoBiometrics = true
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled, !showPasswordInput else { return }
@@ -307,10 +357,16 @@ public struct UnlockScreen: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 password = ""
+                showPassword = false
                 cancelBiometricAttempt()
+                if phase == .background {
+                    hasAttemptedAutoBiometrics = false
+                }
             } else if !hasAttemptedAutoBiometrics && canUseBiometrics && !isBiometricAutoTriggerPaused && !showPasswordInput {
                 hasAttemptedAutoBiometrics = true
                 triggerBiometricUnlock()
+            } else if showPasswordInput && !canUseBiometrics {
+                isPasswordFieldFocused = true
             }
         }
         .onChange(of: isBiometricAutoTriggerPaused) { _, paused in
@@ -478,15 +534,38 @@ public struct UnlockScreen: View {
                 .padding(.top, canUseBiometrics ? 8 : 32)
                 .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: passwordVisible)
 
-                // Error line slot
-                Group {
-                    if passwordFailed {
-                        Text(errorMessage ?? String(localized: "Incorrect master password", bundle: .module))
+                // Error line & Touch ID -> Master Password fallback slot
+                VStack(spacing: 8) {
+                    if let displayError = macVisibleErrorMessage {
+                        Text(displayError)
                             .font(VaultTokens.Typography.macSubheadline)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(VaultTokens.Colors.error)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 320)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if canUseBiometrics && !passwordVisible && !didUnlock {
+                        Button {
+                            cancelBiometricAttempt()
+                            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                                showPasswordInput = true
+                                biometricFailed = false
+                                passwordFailed = false
+                                errorMessage = nil
+                            }
+                            macPasswordFocusTrigger &+= 1
+                        } label: {
+                            Text("Use Master Password", bundle: .module)
+                                .font(VaultTokens.Typography.macSubheadline)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
                     }
                 }
-                .frame(height: 24)
+                .frame(minHeight: 36, alignment: .top)
+                .padding(.top, 8)
 
                 Spacer()
 
@@ -573,6 +652,13 @@ public struct UnlockScreen: View {
         }
     }
 
+    private var macVisibleErrorMessage: String? {
+        if passwordFailed {
+            return errorMessage ?? String(localized: "Incorrect master password", bundle: .module)
+        }
+        return errorMessage
+    }
+
     private var macTouchIDGlyph: some View {
         Group {
             if isShowingEmbeddedTouchID, let box = macBiometrics.contextBox {
@@ -588,7 +674,11 @@ public struct UnlockScreen: View {
                             showPasswordInput = false
                             password = ""
                             passwordFailed = false
+                            errorMessage = nil
                         }
+                        isMacKeyCaptureFocused = true
+                    } else {
+                        errorMessage = nil
                     }
                     macBiometrics.resetRetries()
                     if !isWindowForeground, let window = macHostWindow {
@@ -703,6 +793,7 @@ public struct UnlockScreen: View {
                     switch error {
                     case .securityBridge(.embeddedPresentationUnavailable): return .embeddedUnavailable
                     case .cancelled, .securityBridge(.userCancelled): return .cancelled
+                    case .securityBridge(.userFallback): return .userFallback
                     case .securityBridge(.authenticationFailed): return .authFailed(nil)
                     default: return .otherError(error.localizedDescription)
                     }
@@ -710,7 +801,7 @@ public struct UnlockScreen: View {
                     return .otherError(VaultCoreError.map(error).localizedDescription)
                 }
             },
-            onOutcome: { outcome, _ in
+            onOutcome: { outcome, willRearm in
                 switch outcome {
                 case .succeeded:
                     guard !didUnlock else { return }
@@ -725,9 +816,32 @@ public struct UnlockScreen: View {
                     }
                 case .cancelled, .embeddedUnavailable:
                     break
-                case .authFailed, .otherError:
+                case .userFallback:
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                        showPasswordInput = true
+                        biometricFailed = false
+                        passwordFailed = false
+                        errorMessage = nil
+                    }
+                    macPasswordFocusTrigger &+= 1
+                case .authFailed(let msg):
                     biometricFailed = true
                     failCount &+= 1
+                    if !willRearm {
+                        errorMessage = msg ?? String(localized: "Touch ID failed. Enter your master password to unlock.", bundle: .module)
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                            showPasswordInput = true
+                        }
+                        macPasswordFocusTrigger &+= 1
+                    }
+                case .otherError(let msg):
+                    biometricFailed = true
+                    failCount &+= 1
+                    errorMessage = msg ?? String(localized: "Biometric authentication unavailable. Enter your master password to unlock.", bundle: .module)
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                        showPasswordInput = true
+                    }
+                    macPasswordFocusTrigger &+= 1
                 }
             }
         )
@@ -759,14 +873,37 @@ public struct UnlockScreen: View {
             } catch let error as VaultCoreError {
                 guard !Task.isCancelled else { return }
                 switch error {
-                case .cancelled, .securityBridge(.userCancelled): break
+                case .cancelled, .securityBridge(.userCancelled):
+                    break
+                case .securityBridge(.userFallback):
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                        showPasswordInput = true
+                        biometricFailed = false
+                        passwordFailed = false
+                        errorMessage = nil
+                    }
+                    isPasswordFieldFocused = true
+                case .securityBridge(.authenticationFailed):
+                    biometricFailed = true
+                    errorMessage = nil
+                    failCount &+= 1
+                case .securityBridge(.biometricInvalidated):
+                    biometricFailed = true
+                    errorMessage = error.localizedDescription
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                        showPasswordInput = true
+                    }
+                    failCount &+= 1
+                    isPasswordFieldFocused = true
                 default:
                     biometricFailed = true
+                    errorMessage = error.localizedDescription
                     failCount &+= 1
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 biometricFailed = true
+                errorMessage = VaultCoreError.map(error).localizedDescription
                 failCount &+= 1
             }
         }
@@ -777,6 +914,7 @@ public struct UnlockScreen: View {
         guard !password.isEmpty, !isUnlocking, !didUnlock else { return }
         let candidate = password
         password = ""
+        showPassword = false
         cancelBiometricAttempt()
         isUnlocking = true
         passwordFailed = false
@@ -806,10 +944,6 @@ public struct UnlockScreen: View {
                     errorMessage = mapped.localizedDescription
                 }
                 failCount &+= 1
-                if !reduceMotion {
-                    try? await Task.sleep(for: .milliseconds(500))
-                }
-                guard !Task.isCancelled else { return }
                 #if os(macOS)
                 macPasswordFocusTrigger &+= 1
                 #else

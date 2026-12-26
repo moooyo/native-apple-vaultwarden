@@ -42,6 +42,11 @@ public struct RepromptPasswordSheet: View {
         .interactiveDismissDisabled(isVerifying)
         .sensoryFeedback(.error, trigger: failCount)
         .onAppear { isPasswordFocused = true }
+        .onChange(of: password) { _, newValue in
+            if !newValue.isEmpty, errorMessage != nil {
+                errorMessage = nil
+            }
+        }
         .onDisappear {
             verifyTask?.cancel()
             verifyTask = nil
@@ -60,56 +65,64 @@ public struct RepromptPasswordSheet: View {
     private var macBody: some View {
         let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
 
-        return VStack(alignment: .leading, spacing: 14) {
-            title
-                .font(.system(size: 16, weight: .bold))
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                title
+                    .font(.system(size: 16, weight: .bold))
 
-            if let errorMessage {
-                ErrorBannerView(message: errorMessage, isInline: true)
-            }
+                if let errorMessage {
+                    ErrorBannerView(message: errorMessage, isInline: true)
+                }
 
-            HStack(spacing: 8) {
-                Group {
-                    if showPassword {
-                        TextField("", text: $password)
-                    } else {
-                        SecureField("", text: $password)
+                HStack(spacing: 8) {
+                    Group {
+                        if showPassword {
+                            TextField("", text: $password)
+                        } else {
+                            SecureField("", text: $password)
+                        }
                     }
-                }
-                .labelsHidden()
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .macPlaceholder(when: password.isEmpty) {
-                    Text("Enter master password", bundle: .module)
-                        .font(.system(size: 14))
-                }
-                .accessibilityLabel(Text("Master Password", bundle: .module))
-                .disablePasswordAutoFill()
-                .privacySensitive()
-                .focused($isPasswordFocused)
-                .onSubmit { submit() }
+                    .labelsHidden()
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .macPlaceholder(when: password.isEmpty) {
+                        Text("Enter master password", bundle: .module)
+                            .font(.system(size: 14))
+                    }
+                    .accessibilityLabel(Text("Master Password", bundle: .module))
+                    .disablePasswordAutoFill()
+                    .privacySensitive()
+                    .focused($isPasswordFocused)
+                    .onSubmit { submit() }
 
-                Button { showPassword.toggle() } label: {
-                    Image(systemName: showPassword ? "eye.slash" : "eye")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                    Button {
+                        showPassword.toggle()
+                        Task { @MainActor in isPasswordFocused = true }
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
+                    .accessibilityLabel(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
                 }
-                .buttonStyle(.plain)
-                .help(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
-                .accessibilityLabel(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                message
+                    .font(VaultTokens.Typography.macFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 38)
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
-            .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
-
-            message
-                .font(VaultTokens.Typography.macFootnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(20)
 
             Spacer(minLength: 0)
+
+            Divider()
 
             HStack {
                 Spacer()
@@ -137,9 +150,12 @@ public struct RepromptPasswordSheet: View {
                 .disabled(password.isEmpty || isVerifying)
                 .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
         }
-        .padding(20)
-        .frame(width: 420, height: 210)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 210)
         .background(VaultTokens.Colors.groupedBackground)
     }
     #else
@@ -170,7 +186,10 @@ public struct RepromptPasswordSheet: View {
                         .focused($isPasswordFocused)
                         .onSubmit { submit() }
 
-                        Button { showPassword.toggle() } label: {
+                        Button {
+                            showPassword.toggle()
+                            Task { @MainActor in isPasswordFocused = true }
+                        } label: {
                             Label {
                                 Text(showPassword ? "Hide password" : "Show password", bundle: .module)
                             } icon: {
@@ -238,7 +257,12 @@ public struct RepromptPasswordSheet: View {
                 try await onVerify(candidate)
             } catch {
                 guard !Task.isCancelled else { return }
-                errorMessage = VaultCoreError.map(error).localizedDescription
+                let mapped = VaultCoreError.map(error)
+                if mapped == .invalidCredentials {
+                    errorMessage = String(localized: "Incorrect master password", bundle: .module)
+                } else {
+                    errorMessage = mapped.localizedDescription
+                }
                 failCount &+= 1
                 isPasswordFocused = true
             }

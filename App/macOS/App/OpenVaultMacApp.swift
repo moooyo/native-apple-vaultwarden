@@ -116,7 +116,7 @@ struct OpenVaultMacApp: App {
             }
         }
 
-        MenuBarExtra("OpenVault", image: "OpenVaultMenuBar", isInserted: menuBarBinding) {
+        MenuBarExtra(isInserted: menuBarBinding) {
             if let store = appState.store {
                 MacMenuBarPopoverView(appState: appState, store: store)
             } else if let error = appState.bootstrapError {
@@ -128,6 +128,20 @@ struct OpenVaultMacApp: App {
                 ProgressView { Text("Starting OpenVault…", bundle: .vaultUI) }
                     .padding(VaultTokens.Spacing.lg)
                     .task { await appState.bootstrapIfNeeded(appDelegate: appDelegate) }
+            }
+        } label: {
+            if appState.store?.isUnlocked == true {
+                Label {
+                    Text("OpenVault", bundle: .vaultUI)
+                } icon: {
+                    Image("OpenVaultMenuBar")
+                }
+            } else {
+                Label {
+                    Text("OpenVault", bundle: .vaultUI)
+                } icon: {
+                    Image(systemName: "lock.shield")
+                }
             }
         }
         .menuBarExtraStyle(.window)
@@ -187,7 +201,10 @@ private struct OpenVaultCommands: Commands {
 
             Button {
                 revealMainWindow()
-                store.beginCreateFolder()
+                Task { @MainActor in
+                    await Task.yield()
+                    store.beginCreateFolder()
+                }
             } label: { Text("New Folder", bundle: .vaultUI) }
             .keyboardShortcut("n", modifiers: [.shift, .command])
             .disabled(!isUnlocked)
@@ -216,7 +233,18 @@ private struct OpenVaultCommands: Commands {
         CommandMenu(Text("Vault", bundle: .vaultUI)) {
             Button { Task { _ = await store.sync(forceFullSync: true) } } label: { Text("Sync Vault", bundle: .vaultUI) }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(!isUnlocked)
+                .disabled(!isUnlocked || store.isSyncing)
+
+            Button {
+                appState.focusSearchInCurrentView()
+            } label: { Text("Search", bundle: .vaultUI) }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(
+                !isUnlocked
+                    || !appState.isMainWindowKey
+                    || appState.hasModalSheetOpen
+                    || appState.sidebarSelection == .generator
+            )
 
             Button {
                 revealMainWindow()
@@ -227,70 +255,72 @@ private struct OpenVaultCommands: Commands {
 
             Divider()
 
+            let isMainWorkspaceActive = isUnlocked
+                && appState.isMainWindowKey
+                && !appState.hasModalSheetOpen
+                && appState.sidebarSelection?.isWorkspaceOnly != true
+            let canRunItemShortcut = appState.canRunMainWorkspaceItemCommand
             let selected = appState.selectedItem
-            let hasNonTrashedSelection = isUnlocked && selected != nil && selected?.isTrashed != true
-            let isActiveSelection = isUnlocked && selected?.isActive == true
+            let hasNonTrashedSelection = isMainWorkspaceActive && selected != nil && selected?.isTrashed != true
+            let hasNonTrashedShortcutSelection = canRunItemShortcut && selected != nil && selected?.isTrashed != true
+            let isActiveShortcutSelection = canRunItemShortcut && selected?.isActive == true
             let selectedItems = store.selectedCipherIDs.compactMap { store.item(for: $0) }
-            let canMoveSelectionToTrash = isUnlocked
+            let canMoveSelectionToTrash = canRunItemShortcut
                 && !selectedItems.isEmpty
                 && selectedItems.allSatisfy { !$0.isTrashed }
                 && !store.isMutating
 
             Button {
-                if let item = selected, item.isActive {
-                    revealMainWindow()
-                    appState.beginEditingItem(item)
-                }
+                guard appState.canRunMainWorkspaceItemCommand, let item = selected, item.isActive else { return }
+                appState.beginEditingItem(item)
             } label: { Text("Edit", bundle: .vaultUI) }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!isActiveSelection)
+            .disabled(!isActiveShortcutSelection)
 
             Button {
-                if let item = selected, !item.isTrashed {
-                    Task { await store.toggleFavorite(id: item.id) }
-                }
+                guard isMainWorkspaceActive, let item = selected, !item.isTrashed else { return }
+                Task { await store.toggleFavorite(id: item.id) }
             } label: { Text(selected?.favorite == true ? "Unpin" : "Pin", bundle: .vaultUI) }
             .disabled(!hasNonTrashedSelection)
 
             Button {
-                if let item = selected, item.isActive {
-                    revealMainWindow()
-                    appState.beginShowingItemInfo(item)
-                }
+                guard appState.canRunMainWorkspaceItemCommand, let item = selected, item.isActive else { return }
+                appState.beginShowingItemInfo(item)
             } label: { Text("Item Info", bundle: .vaultUI) }
             .keyboardShortcut("i", modifiers: .command)
-            .disabled(!isActiveSelection)
+            .disabled(!isActiveShortcutSelection)
 
             Divider()
 
             Button {
-                if let item = selected, item.type == .login, let username = item.subtitle, !username.isEmpty {
-                    store.copyPlaintext(
-                        username,
-                        label: String(localized: "Username", bundle: .vaultUI),
-                        cipherID: item.id,
-                        isSensitive: false
-                    )
-                }
+                guard appState.canRunMainWorkspaceItemCommand,
+                      let item = selected,
+                      item.type == .login,
+                      let username = item.subtitle,
+                      !username.isEmpty else { return }
+                store.copyPlaintext(
+                    username,
+                    label: String(localized: "Username", bundle: .vaultUI),
+                    cipherID: item.id,
+                    isSensitive: false
+                )
             } label: { Text("Copy Username", bundle: .vaultUI) }
             .keyboardShortcut("u", modifiers: [.shift, .command])
-            .disabled(!hasNonTrashedSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
+            .disabled(!hasNonTrashedShortcutSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
 
             Button {
-                if let item = selected, item.hasPassword {
-                    store.copyPassword(for: item)
-                }
+                guard appState.canRunMainWorkspaceItemCommand, let item = selected, item.hasPassword else { return }
+                store.copyPassword(for: item)
             } label: { Text("Copy Password", bundle: .vaultUI) }
             .keyboardShortcut("c", modifiers: [.shift, .command])
-            .disabled(!hasNonTrashedSelection || selected?.hasPassword != true)
+            .disabled(!hasNonTrashedShortcutSelection || selected?.hasPassword != true)
 
             Button {
-                if let item = selected, item.hasValidTOTP {
-                    store.copyTOTP(for: item)
-                }
+                guard appState.canRunMainWorkspaceItemCommand, let item = selected, item.hasValidTOTP else { return }
+                store.copyTOTP(for: item)
             } label: { Text("Copy Verification Code", bundle: .vaultUI) }
             .keyboardShortcut("c", modifiers: [.option, .command])
-            .disabled(!hasNonTrashedSelection || selected?.hasValidTOTP != true)
+            .disabled(!hasNonTrashedShortcutSelection || selected?.hasValidTOTP != true)
 
             Button {
                 _ = appState.generateAndCopyPassword(showToast: true)
@@ -301,16 +331,20 @@ private struct OpenVaultCommands: Commands {
             Divider()
 
             Button {
-                if let item = selected, !item.isTrashed {
-                    Task {
-                        if item.isArchived { await store.unarchive(id: item.id) }
-                        else { await store.archive(id: item.id) }
-                    }
+                guard isMainWorkspaceActive, let item = selected, !item.isTrashed else { return }
+                Task {
+                    if item.isArchived { await store.unarchive(id: item.id) }
+                    else { await store.archive(id: item.id) }
                 }
             } label: { Text(selected?.isArchived == true ? "Unarchive" : "Archive", bundle: .vaultUI) }
             .disabled(!hasNonTrashedSelection)
 
             Button(role: .destructive) {
+                if NSApp.keyWindow?.firstResponder is NSTextView {
+                    NSApp.sendAction(#selector(NSResponder.deleteToBeginningOfLine(_:)), to: nil, from: nil)
+                    return
+                }
+                guard appState.canRunMainWorkspaceItemCommand else { return }
                 if selectedItems.count > 1 {
                     let ids = Set(selectedItems.map(\.id))
                     Task { await store.bulkTrash(ids: ids) }
@@ -346,6 +380,11 @@ private struct MacRootSceneView: View {
         }
         .frame(minWidth: 560, minHeight: 500)
         .background(MacWindowModeConfigurator(isCompactLogin: store.phase == .signedOut))
+        .background(MacWindowAccessor { window in
+            if appState.mainWindow !== window {
+                appState.mainWindow = window
+            }
+        })
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, store.isUnlocked {
                 Task { _ = await store.engine.reloadFromDatabaseIfStale() }
@@ -395,7 +434,10 @@ private struct MacSettingsHostView: View {
                         }
                     }
                 )
-                .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
+                .workspaceAlertsAndReprompt(
+                    store: store,
+                    isActive: controlActiveState == .key && store.activeDialog == nil
+                )
             } else if store.activeAccount != nil {
                 ContentUnavailableView {
                     Label { Text("Unlock OpenVault to Manage Settings", bundle: .vaultUI) } icon: { Image(systemName: "lock.fill") }

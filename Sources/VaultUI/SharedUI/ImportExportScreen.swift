@@ -91,8 +91,57 @@ enum VaultBoundedFileReader {
     }
 }
 
+private struct PendingVaultImportPreview: Sendable {
+    let data: Data
+    let source: VaultImportSource
+    let targetFolder: ImportTargetFolder
+    let filename: String
+    let itemCount: Int
+    let folderCount: Int
+}
+
+private enum VaultImportPreviewLoader {
+    static let maxImportFileBytes = 50 * 1024 * 1024
+
+    static func load(
+        fileURL: URL,
+        source: VaultImportSource,
+        targetFolder: ImportTargetFolder
+    ) async throws -> PendingVaultImportPreview {
+        let filename = fileURL.lastPathComponent
+        let maxBytes = maxImportFileBytes
+        return try await Task.detached(priority: .userInitiated) {
+            let data = try VaultBoundedFileReader.readRegularFile(at: fileURL, maxBytes: maxBytes)
+            let parseData: Data
+            if source == .onePassword1PUX, VaultEngine.looksLikeZipArchive(data) {
+                parseData = try VaultEngine.extractOnePasswordExportData(fromZip: data)
+            } else {
+                parseData = data
+            }
+            let parsed = try VaultImporter.parse(data: parseData, source: source)
+            let folderCount: Int
+            switch targetFolder {
+            case .preserveOriginal:
+                folderCount = parsed.folderNames.count
+            case .existing:
+                folderCount = 0
+            case .createNew:
+                folderCount = 1
+            }
+            return PendingVaultImportPreview(
+                data: data,
+                source: source,
+                targetFolder: targetFolder,
+                filename: filename,
+                itemCount: parsed.items.count,
+                folderCount: folderCount
+            )
+        }.value
+    }
+}
+
 /// Cross-platform Import & Export screen for iPhone (`iPhone-ImportExport`) and iPad Settings (`iPad-Settings`),
-/// plus dedicated macOS Import (`560×264`, `CHANGES §4`) and Export (`560×336`, `CHANGES §3`) sheets.
+/// plus dedicated macOS Import (`CHANGES §4`) and Export (`CHANGES §3`) sheets.
 public struct ImportExportScreen: View {
     public enum Mode: String, CaseIterable, Identifiable {
         case importVault
@@ -100,8 +149,8 @@ public struct ImportExportScreen: View {
         public var id: String { rawValue }
     }
 
-    private static let maxImportFileBytes = 50 * 1024 * 1024
-
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let embedded: Bool
@@ -110,8 +159,10 @@ public struct ImportExportScreen: View {
     @State private var importTargetSelection: String = "__preserve__"
     @State private var exportFormat: VaultExportFormat = .json
     @State private var filePassword = ""
+    @State private var confirmFilePassword = ""
     @State private var masterPassword = ""
     @State private var isPickingImportFile = false
+    @State private var pendingImportPreview: PendingVaultImportPreview?
     @State private var exportDocument: ExportBinaryDocument?
     @State private var exportFilename = "openvault-export.json"
     @State private var isExportingFile = false
@@ -122,6 +173,17 @@ public struct ImportExportScreen: View {
     public init(store: VaultStore, embedded: Bool = false) {
         self.store = store
         self.embedded = embedded
+    }
+
+    private var filePasswordsMismatch: Bool {
+        exportFormat == .encryptedJSON
+            && !filePassword.isEmpty
+            && !confirmFilePassword.isEmpty
+            && filePassword != confirmFilePassword
+    }
+
+    private var isVaultEmptyForExport: Bool {
+        store.activeCount() + store.archivedCount == 0 && store.folders.isEmpty
     }
 
     public var body: some View {
@@ -138,15 +200,41 @@ public struct ImportExportScreen: View {
                 #if !os(macOS)
                 .background(VaultTokens.Colors.groupedBackground)
                 #endif
-                .navigationTitle(String(localized: "Import & Export", bundle: .module))
+                .navigationTitle(Text("Import & Export", bundle: .module))
             }
         }
-        .fileImporter(isPresented: $isPickingImportFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
+        .fileImporter(isPresented: $isPickingImportFile, allowedContentTypes: importSource.allowedContentTypes) { result in
             switch result {
             case .success(let url):
-                Task { await performImport(fileURL: url) }
+                Task { await prepareImportPreview(fileURL: url) }
             case .failure(let error):
                 errorMessage = VaultCoreError.map(error).localizedDescription
+            }
+        }
+        .alert(
+            Text("Confirm Import", bundle: .module),
+            isPresented: Binding(
+                get: { pendingImportPreview != nil },
+                set: { if !$0 { pendingImportPreview = nil } }
+            )
+        ) {
+            Button(role: .cancel) { pendingImportPreview = nil } label: {
+                Text("Cancel", bundle: .module)
+            }
+            if let preview = pendingImportPreview {
+                Button {
+                    pendingImportPreview = nil
+                    Task { await commitImport(preview) }
+                } label: {
+                    Text("Import", bundle: .module)
+                }
+            }
+        } message: {
+            if let preview = pendingImportPreview {
+                Text(
+                    "Import \(preview.itemCount) items and \(preview.folderCount) folders from \(preview.filename)? Existing items will not be deduplicated.",
+                    bundle: .module
+                )
             }
         }
         .fileExporter(
@@ -156,8 +244,7 @@ public struct ImportExportScreen: View {
             defaultFilename: exportFilename
         ) { result in
             exportDocument = nil
-            masterPassword = ""
-            filePassword = ""
+            clearPasswords()
             switch result {
             case .success:
                 statusMessage = String(localized: "Saved to Files", bundle: .module)
@@ -166,17 +253,23 @@ public struct ImportExportScreen: View {
             }
         }
         .onChange(of: mode) { _, _ in
-            masterPassword = ""
-            filePassword = ""
+            clearPasswords()
+            pendingImportPreview = nil
             errorMessage = nil
             statusMessage = nil
         }
+        .onChange(of: exportFormat) { _, newFormat in
+            if newFormat != .encryptedJSON {
+                filePassword = ""
+                confirmFilePassword = ""
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
-                masterPassword = ""
-                filePassword = ""
+                clearPasswords()
             }
             if phase == .background {
+                pendingImportPreview = nil
                 isExportingFile = false
                 exportDocument = nil
             } else if phase == .inactive && !isExportingFile {
@@ -184,11 +277,17 @@ public struct ImportExportScreen: View {
             }
         }
         .onDisappear {
-            masterPassword = ""
-            filePassword = ""
+            clearPasswords()
+            pendingImportPreview = nil
             isExportingFile = false
             exportDocument = nil
         }
+    }
+
+    private func clearPasswords() {
+        masterPassword = ""
+        filePassword = ""
+        confirmFilePassword = ""
     }
 
     private var contentBody: some View {
@@ -204,7 +303,7 @@ public struct ImportExportScreen: View {
                 ErrorBannerView(message: errorMessage)
             }
             if let statusMessage {
-                StatusNoticeBannerView(message: statusMessage)
+                successNoticeBanner(message: statusMessage)
             }
 
             if mode == .importVault {
@@ -213,6 +312,29 @@ public struct ImportExportScreen: View {
                 exportSection
             }
         }
+    }
+
+    private func successNoticeBanner(message: String) -> some View {
+        let green = VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
+        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
+        return HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(green)
+                .accessibilityHidden(true)
+            Text(verbatim: message)
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: VaultTokens.Spacing.xs)
+        }
+        .padding(VaultTokens.Spacing.md)
+        .background(green.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.stroke(green.opacity(0.6), lineWidth: 1)
+            }
+        }
+        .onAppear { VaultAccessibility.announce(message) }
     }
 
     private var importSection: some View {
@@ -336,9 +458,20 @@ public struct ImportExportScreen: View {
 
     private var exportSection: some View {
         let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
-        let canExport = !isBusy && !masterPassword.isEmpty && (exportFormat != .encryptedJSON || !filePassword.isEmpty)
+        let warningShape = RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
+        let accessibleOrange = VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
+        let canExport = !isBusy
+            && !isVaultEmptyForExport
+            && !masterPassword.isEmpty
+            && (exportFormat != .encryptedJSON || (!filePassword.isEmpty && filePassword == confirmFilePassword))
 
         return VStack(alignment: .leading, spacing: 10) {
+            if isVaultEmptyForExport {
+                StatusNoticeBannerView(
+                    message: String(localized: "Your vault has no items to export.", bundle: .module)
+                )
+            }
+
             VStack(spacing: 0) {
                 HStack {
                     Text("Format", bundle: .module).font(.body)
@@ -360,8 +493,22 @@ public struct ImportExportScreen: View {
                     HStack(spacing: 12) {
                         Text("File Password", bundle: .module)
                             .font(.body)
-                            .frame(width: 96, alignment: .leading)
+                            .frame(width: 112, alignment: .leading)
                         SecureField("", text: $filePassword, prompt: Text("Required", bundle: .module))
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .disablePasswordAutoFill()
+                            .privacySensitive()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 52)
+
+                    Divider().padding(.leading, 16)
+                    HStack(spacing: 12) {
+                        Text("Confirm File Password", bundle: .module)
+                            .font(.body)
+                            .frame(width: 112, alignment: .leading)
+                        SecureField("", text: $confirmFilePassword, prompt: Text("Re-enter to confirm", bundle: .module))
                             .labelsHidden()
                             .textFieldStyle(.plain)
                             .disablePasswordAutoFill()
@@ -375,7 +522,7 @@ public struct ImportExportScreen: View {
                 HStack(spacing: 12) {
                     Text("Master Password", bundle: .module)
                         .font(.body)
-                        .frame(width: 96, alignment: .leading)
+                        .frame(width: 112, alignment: .leading)
                     SecureField("", text: $masterPassword, prompt: Text("Re-enter to confirm", bundle: .module))
                         .labelsHidden()
                         .textFieldStyle(.plain)
@@ -386,6 +533,38 @@ public struct ImportExportScreen: View {
                 .frame(minHeight: 52)
             }
             .background(VaultTokens.Colors.cardBackground, in: shape)
+
+            if filePasswordsMismatch {
+                Text("File passwords do not match", bundle: .module)
+                    .font(.footnote)
+                    .foregroundStyle(VaultTokens.Colors.error)
+                    .padding(.horizontal, 16)
+            }
+
+            if exportFormat != .encryptedJSON {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(accessibleOrange)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text("\(Text("File is unencrypted", bundle: .module).fontWeight(.semibold).foregroundStyle(.primary))\(Text(" — ", bundle: .module).foregroundStyle(.secondary))\(Text("delete it immediately after importing elsewhere.", bundle: .module).foregroundStyle(.secondary))")
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(
+                    VaultTokens.Colors.warning.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                    in: warningShape
+                )
+                .overlay(
+                    warningShape.strokeBorder(
+                        VaultTokens.Colors.warning.opacity(contrast == .increased ? 0.65 : 0.35),
+                        lineWidth: contrast == .increased ? 1 : 0.75
+                    )
+                )
+            }
 
             exportFooterText
                 .font(.footnote)
@@ -411,10 +590,7 @@ public struct ImportExportScreen: View {
     }
 
     private var exportFooterText: Text {
-        if exportFormat == .encryptedJSON {
-            return Text("\(Text(exportFormat.descriptionKey, bundle: .module)) \(Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module))")
-        }
-        return Text("\(Text(exportFormat.descriptionKey, bundle: .module)) \(Text("This file is unencrypted. Delete it immediately after importing elsewhere.", bundle: .module)) \(Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module))")
+        Text("\(Text(exportFormat.descriptionKey, bundle: .module)) \(Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module))")
     }
 
     private func resolvedTargetFolder() -> ImportTargetFolder {
@@ -423,18 +599,36 @@ public struct ImportExportScreen: View {
         return .existing(id: importTargetSelection)
     }
 
-    private func performImport(fileURL: URL) async {
+    private func prepareImportPreview(fileURL: URL) async {
         isBusy = true
         errorMessage = nil
         statusMessage = nil
         defer { isBusy = false }
 
         do {
-            let maxBytes = Self.maxImportFileBytes
-            let data = try await Task.detached(priority: .userInitiated) {
-                try VaultBoundedFileReader.readRegularFile(at: fileURL, maxBytes: maxBytes)
-            }.value
-            let outcome = try await store.importVault(from: data, source: importSource, targetFolder: resolvedTargetFolder())
+            pendingImportPreview = try await VaultImportPreviewLoader.load(
+                fileURL: fileURL,
+                source: importSource,
+                targetFolder: resolvedTargetFolder()
+            )
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+        }
+    }
+
+    private func commitImport(_ preview: PendingVaultImportPreview) async {
+        isBusy = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let outcome = try await store.engine.importVault(
+                from: preview.data,
+                source: preview.source,
+                targetFolder: preview.targetFolder
+            )
+            await store.refreshAll()
             statusMessage = String(localized: "Imported \(outcome.importedCount) items", bundle: .module)
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
@@ -452,8 +646,7 @@ public struct ImportExportScreen: View {
                 masterPassword: masterPassword,
                 filePassword: exportFormat == .encryptedJSON ? filePassword : nil
             )
-            masterPassword = ""
-            filePassword = ""
+            clearPasswords()
             exportDocument = ExportBinaryDocument(data: artifact.data)
             exportFilename = artifact.suggestedFilename
             isExportingFile = true
@@ -463,10 +656,11 @@ public struct ImportExportScreen: View {
     }
 }
 
-// MARK: - macOS Dedicated Import Sheet (`Mac-Import.dc.html`, `560×264`, `CHANGES-2026-12-18.md §4`)
+// MARK: - macOS Dedicated Import Sheet (`Mac-Import.dc.html`, `CHANGES-2026-12-18.md §4`)
 
 #if os(macOS)
 public struct MacImportSheet: View {
+    @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let onDismiss: () -> Void
 
@@ -475,6 +669,7 @@ public struct MacImportSheet: View {
     @State private var targetSelection: String = "__preserve__"
     @State private var isPickingFile = false
     @State private var isImporting = false
+    @State private var pendingImportPreview: PendingVaultImportPreview?
     @State private var errorMessage: String?
 
     public init(store: VaultStore, onDismiss: @escaping () -> Void) {
@@ -484,82 +679,90 @@ public struct MacImportSheet: View {
 
     public var body: some View {
         let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Import Items", bundle: .module)
-                .font(.system(size: 16, weight: .bold))
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Import Items", bundle: .module)
+                        .font(.system(size: 16, weight: .bold))
 
-            if let errorMessage {
-                ErrorBannerView(message: errorMessage)
+                    if let errorMessage {
+                        ErrorBannerView(message: errorMessage)
+                    }
+
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Source", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Picker(selection: $source) {
+                                ForEach(VaultImportSource.allCases) { s in
+                                    Text(s.titleKey, bundle: .module).tag(s)
+                                }
+                            } label: {
+                                Text("Source", bundle: .module)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+
+                        Divider().padding(.horizontal, 12)
+
+                        HStack {
+                            Text("File", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            if let url = selectedFileURL {
+                                Text(url.lastPathComponent)
+                                    .font(VaultTokens.Typography.macBody)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Button { isPickingFile = true } label: {
+                                Text("Choose File…", bundle: .module)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+
+                        Divider().padding(.horizontal, 12)
+
+                        HStack {
+                            Text("Destination Folder", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Picker(selection: $targetSelection) {
+                                Text("Keep Original Folders", bundle: .module).tag("__preserve__")
+                                ForEach(store.folders) { f in
+                                    Text(f.name).tag(f.id)
+                                }
+                                Text("New \"Imported Items\"", bundle: .module).tag("__new__")
+                            } label: {
+                                Text("Destination Folder", bundle: .module)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    // Single concise sentence for the selected source only (`CHANGES-2026-12-18.md §4`)
+                    Text(source.descriptionKey, bundle: .module)
+                        .font(VaultTokens.Typography.macFootnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
             }
 
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Source", bundle: .module).font(VaultTokens.Typography.macBody)
-                    Spacer()
-                    Picker(selection: $source) {
-                        ForEach(VaultImportSource.allCases) { s in
-                            Text(s.titleKey, bundle: .module).tag(s)
-                        }
-                    } label: {
-                        Text("Source", bundle: .module)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
-
-                Divider().padding(.leading, 12)
-
-                HStack {
-                    Text("File", bundle: .module).font(VaultTokens.Typography.macBody)
-                    Spacer()
-                    if let url = selectedFileURL {
-                        Text(url.lastPathComponent)
-                            .font(VaultTokens.Typography.macBody)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Button { isPickingFile = true } label: {
-                        Text("Choose File…", bundle: .module)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
-
-                Divider().padding(.leading, 12)
-
-                HStack {
-                    Text("Destination Folder", bundle: .module).font(VaultTokens.Typography.macBody)
-                    Spacer()
-                    Picker(selection: $targetSelection) {
-                        Text("Keep Original Folders", bundle: .module).tag("__preserve__")
-                        ForEach(store.folders) { f in
-                            Text(f.name).tag(f.id)
-                        }
-                        Text("New \"Imported Items\"", bundle: .module).tag("__new__")
-                    } label: {
-                        Text("Destination Folder", bundle: .module)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
-            }
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
-            .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
-
-            // Single concise sentence for the selected source only (`CHANGES-2026-12-18.md §4`)
-            Text(source.descriptionKey, bundle: .module)
-                .font(VaultTokens.Typography.macFootnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
-
-            Spacer(minLength: 0)
+            Divider()
 
             HStack {
                 Spacer()
@@ -570,7 +773,7 @@ public struct MacImportSheet: View {
                 .buttonBorderShape(.capsule)
                 .keyboardShortcut(.cancelAction)
 
-                Button { Task { await runImport() } } label: {
+                Button { Task { await prepareImportPreview() } } label: {
                     if isImporting { ProgressView().controlSize(.small) }
                     else { Text("Import", bundle: .module) }
                 }
@@ -579,39 +782,98 @@ public struct MacImportSheet: View {
                 .disabled(selectedFileURL == nil || isImporting)
                 .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .padding(20)
-        .frame(width: 560, height: 264)
+        .frame(width: 560)
+        .frame(minHeight: 264, idealHeight: 280, maxHeight: 420)
         .background(VaultTokens.Colors.groupedBackground)
-        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: [.json, .commaSeparatedText, .data, .item]) { result in
+        .fileImporter(isPresented: $isPickingFile, allowedContentTypes: source.allowedContentTypes) { result in
             switch result {
             case .success(let url):
                 selectedFileURL = url
                 errorMessage = nil
+                pendingImportPreview = nil
             case .failure(let error):
                 errorMessage = VaultCoreError.map(error).localizedDescription
             }
         }
+        .alert(
+            Text("Confirm Import", bundle: .module),
+            isPresented: Binding(
+                get: { pendingImportPreview != nil },
+                set: { if !$0 { pendingImportPreview = nil } }
+            )
+        ) {
+            Button(role: .cancel) { pendingImportPreview = nil } label: {
+                Text("Cancel", bundle: .module)
+            }
+            if let preview = pendingImportPreview {
+                Button {
+                    pendingImportPreview = nil
+                    Task { await commitImport(preview) }
+                } label: {
+                    Text("Import", bundle: .module)
+                }
+            }
+        } message: {
+            if let preview = pendingImportPreview {
+                Text(
+                    "Import \(preview.itemCount) items and \(preview.folderCount) folders from \(preview.filename)? Existing items will not be deduplicated.",
+                    bundle: .module
+                )
+            }
+        }
+        .onChange(of: source) { _, _ in
+            errorMessage = nil
+            pendingImportPreview = nil
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                pendingImportPreview = nil
+            }
+        }
+        .onDisappear {
+            pendingImportPreview = nil
+        }
     }
 
-    private func runImport() async {
+    private func resolvedTargetFolder() -> ImportTargetFolder {
+        if targetSelection == "__preserve__" {
+            return .preserveOriginal
+        }
+        if targetSelection == "__new__" {
+            return .createNew(name: String(localized: "Imported Items", bundle: .module))
+        }
+        return .existing(id: targetSelection)
+    }
+
+    private func prepareImportPreview() async {
         guard let url = selectedFileURL else { return }
         isImporting = true
         errorMessage = nil
         defer { isImporting = false }
-        let target: ImportTargetFolder = if targetSelection == "__preserve__" {
-            .preserveOriginal
-        } else if targetSelection == "__new__" {
-            .createNew(name: String(localized: "Imported Items", bundle: .module))
-        } else {
-            .existing(id: targetSelection)
-        }
         do {
-            let maxBytes = 50 * 1024 * 1024
-            let data = try await Task.detached(priority: .userInitiated) {
-                try VaultBoundedFileReader.readRegularFile(at: url, maxBytes: maxBytes)
-            }.value
-            _ = try await store.importVault(from: data, source: source, targetFolder: target)
+            pendingImportPreview = try await VaultImportPreviewLoader.load(
+                fileURL: url,
+                source: source,
+                targetFolder: resolvedTargetFolder()
+            )
+        } catch {
+            errorMessage = VaultCoreError.map(error).localizedDescription
+        }
+    }
+
+    private func commitImport(_ preview: PendingVaultImportPreview) async {
+        isImporting = true
+        errorMessage = nil
+        defer { isImporting = false }
+        do {
+            _ = try await store.importVault(
+                from: preview.data,
+                source: preview.source,
+                targetFolder: preview.targetFolder
+            )
             onDismiss()
         } catch {
             errorMessage = VaultCoreError.map(error).localizedDescription
@@ -619,9 +881,11 @@ public struct MacImportSheet: View {
     }
 }
 
-// MARK: - macOS Dedicated Export Sheet (`Mac-Export.dc.html`, `560×336`, `CHANGES-2026-12-18.md §3`)
+// MARK: - macOS Dedicated Export Sheet (`Mac-Export.dc.html`, `CHANGES-2026-12-18.md §3`)
 
 public struct MacExportSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let onDismiss: () -> Void
@@ -641,8 +905,19 @@ public struct MacExportSheet: View {
         self.onDismiss = onDismiss
     }
 
+    private var isVaultEmptyForExport: Bool {
+        store.activeCount() + store.archivedCount == 0 && store.folders.isEmpty
+    }
+
+    private var filePasswordsMismatch: Bool {
+        format == .encryptedJSON
+            && !filePassword.isEmpty
+            && !confirmFilePassword.isEmpty
+            && filePassword != confirmFilePassword
+    }
+
     private var canExport: Bool {
-        guard !isExporting, !masterPassword.isEmpty else { return false }
+        guard !isExporting, !isVaultEmptyForExport, !masterPassword.isEmpty else { return false }
         if format == .encryptedJSON {
             return !filePassword.isEmpty && filePassword == confirmFilePassword
         }
@@ -653,132 +928,164 @@ public struct MacExportSheet: View {
         let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let itemCount = store.activeCount() + store.archivedCount
         let folderCount = store.folders.count
+        let accessibleOrange = VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
 
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Export Vault", bundle: .module)
-                    .font(.system(size: 16, weight: .bold))
-                Text("\(itemCount) items · \(folderCount) folders", bundle: .module)
-                    .font(VaultTokens.Typography.macSubheadline)
-                    .foregroundStyle(.secondary)
-            }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Export Vault", bundle: .module)
+                            .font(.system(size: 16, weight: .bold))
+                        Text("\(itemCount) items · \(folderCount) folders", bundle: .module)
+                            .font(VaultTokens.Typography.macSubheadline)
+                            .foregroundStyle(.secondary)
+                    }
 
-            if let errorMessage {
-                ErrorBannerView(message: errorMessage)
-            }
+                    if let errorMessage {
+                        ErrorBannerView(message: errorMessage)
+                    }
 
-            // Card 1: Format (+ File Password when Encrypted JSON)
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Format", bundle: .module).font(VaultTokens.Typography.macBody)
-                    Spacer()
-                    Picker(selection: $format) {
-                        ForEach(VaultExportFormat.allCases) { f in
-                            Text(f.macTitleKey, bundle: .module).tag(f)
+                    if isVaultEmptyForExport {
+                        StatusNoticeBannerView(
+                            localizedKey: "Your vault has no items to export.",
+                            bundle: .module
+                        )
+                    }
+
+                    // Card 1: Format (+ File Password when Encrypted JSON)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Format", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            Picker(selection: $format) {
+                                ForEach(VaultExportFormat.allCases) { f in
+                                    Text(f.macTitleKey, bundle: .module).tag(f)
+                                }
+                            } label: {
+                                Text("Export Format", bundle: .module)
+                            }
+                            .labelsHidden()
+                            .fixedSize()
                         }
-                    } label: {
-                        Text("Export Format", bundle: .module)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
 
-                if format == .encryptedJSON {
-                    Divider().padding(.leading, 12)
-                    HStack {
-                        Text("File Password", bundle: .module).font(VaultTokens.Typography.macBody)
-                        Spacer()
-                        SecureField("", text: $filePassword)
-                            .labelsHidden()
-                            .textFieldStyle(.plain)
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                            .multilineTextAlignment(.trailing)
-                            .macPlaceholder(when: filePassword.isEmpty, alignment: .trailing) {
-                                Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
+                        if format == .encryptedJSON {
+                            Divider().padding(.horizontal, 12)
+                            HStack {
+                                Text("File Password", bundle: .module).font(VaultTokens.Typography.macBody)
+                                Spacer()
+                                SecureField("", text: $filePassword)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .disablePasswordAutoFill()
+                                    .privacySensitive()
+                                    .multilineTextAlignment(.trailing)
+                                    .macPlaceholder(when: filePassword.isEmpty, alignment: .trailing) {
+                                        Text("Required", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    }
+                                    .accessibilityLabel(Text("File Password", bundle: .module))
+                                    .frame(width: 240)
                             }
-                            .accessibilityLabel(Text("File Password", bundle: .module))
-                            .frame(width: 240)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
 
-                    Divider().padding(.leading, 12)
-                    HStack {
-                        Text("Confirm File Password", bundle: .module).font(VaultTokens.Typography.macBody)
-                        Spacer()
-                        SecureField("", text: $confirmFilePassword)
-                            .labelsHidden()
-                            .textFieldStyle(.plain)
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                            .multilineTextAlignment(.trailing)
-                            .macPlaceholder(when: confirmFilePassword.isEmpty, alignment: .trailing) {
-                                Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Divider().padding(.horizontal, 12)
+                            HStack {
+                                Text("Confirm File Password", bundle: .module).font(VaultTokens.Typography.macBody)
+                                Spacer()
+                                SecureField("", text: $confirmFilePassword)
+                                    .labelsHidden()
+                                    .textFieldStyle(.plain)
+                                    .disablePasswordAutoFill()
+                                    .privacySensitive()
+                                    .multilineTextAlignment(.trailing)
+                                    .macPlaceholder(when: confirmFilePassword.isEmpty, alignment: .trailing) {
+                                        Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                                    }
+                                    .accessibilityLabel(Text("Confirm File Password", bundle: .module))
+                                    .frame(width: 240)
                             }
-                            .accessibilityLabel(Text("Confirm File Password", bundle: .module))
-                            .frame(width: 240)
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
+                        }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                }
-            }
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
-            .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
-            Text(format.descriptionKey, bundle: .module)
-                .font(VaultTokens.Typography.macFootnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
+                    if filePasswordsMismatch {
+                        Text("File passwords do not match", bundle: .module)
+                            .font(VaultTokens.Typography.macFootnote)
+                            .foregroundStyle(VaultTokens.Colors.error)
+                            .padding(.horizontal, 4)
+                    }
 
-            // Card 2 (plaintext only): Dedicated 1-line unencrypted warning card (`Mac-Export.dc.html` + `CHANGES §3`)
-            if format != .encryptedJSON {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.orange)
-                    Text("\(Text("File is unencrypted", bundle: .module).fontWeight(.semibold).foregroundStyle(.primary))\(Text(" — ", bundle: .module).foregroundStyle(.secondary))\(Text("delete it immediately after importing elsewhere.", bundle: .module).foregroundStyle(.secondary))")
+                    Text(format.descriptionKey, bundle: .module)
                         .font(VaultTokens.Typography.macFootnote)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
-            }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
 
-            // Card 3: Master Password confirmation (`Mac-Export.dc.html:38-45`)
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Master Password", bundle: .module).font(VaultTokens.Typography.macBody)
-                    Spacer()
-                    SecureField("", text: $masterPassword)
-                        .labelsHidden()
-                        .textFieldStyle(.plain)
-                        .disablePasswordAutoFill()
-                        .privacySensitive()
-                        .multilineTextAlignment(.trailing)
-                        .macPlaceholder(when: masterPassword.isEmpty, alignment: .trailing) {
-                            Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                    // Card 2 (plaintext only): Dedicated translucent orange unencrypted warning card (`Mac-Export.dc.html` + `CHANGES §3`)
+                    if format != .encryptedJSON {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(accessibleOrange)
+                                .accessibilityHidden(true)
+                            Text("\(Text("File is unencrypted", bundle: .module).fontWeight(.semibold).foregroundStyle(.primary))\(Text(" — ", bundle: .module).foregroundStyle(.secondary))\(Text("delete it immediately after importing elsewhere.", bundle: .module).foregroundStyle(.secondary))")
+                                .font(VaultTokens.Typography.macFootnote)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
                         }
-                        .accessibilityLabel(Text("Master Password", bundle: .module))
-                        .frame(width: 240)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 34)
+                        .background(
+                            VaultTokens.Colors.warning.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                            in: cardShape
+                        )
+                        .overlay(
+                            cardShape.strokeBorder(
+                                VaultTokens.Colors.warning.opacity(contrast == .increased ? 0.65 : 0.35),
+                                lineWidth: contrast == .increased ? 1 : 0.75
+                            )
+                        )
+                    }
+
+                    // Card 3: Master Password confirmation (`Mac-Export.dc.html:38-45`)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Master Password", bundle: .module).font(VaultTokens.Typography.macBody)
+                            Spacer()
+                            SecureField("", text: $masterPassword)
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .disablePasswordAutoFill()
+                                .privacySensitive()
+                                .multilineTextAlignment(.trailing)
+                                .macPlaceholder(when: masterPassword.isEmpty, alignment: .trailing) {
+                                    Text("Re-enter to confirm", bundle: .module).font(VaultTokens.Typography.macBody)
+                                }
+                                .accessibilityLabel(Text("Master Password", bundle: .module))
+                                .frame(width: 240)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                    }
+                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                    Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module)
+                        .font(VaultTokens.Typography.macFootnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
             }
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
-            .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
 
-            Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module)
-                .font(VaultTokens.Typography.macFootnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
-
-            Spacer(minLength: 0)
+            Divider()
 
             HStack {
                 Spacer()
@@ -798,10 +1105,22 @@ public struct MacExportSheet: View {
                 .disabled(!canExport)
                 .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .padding(20)
-        .frame(width: 560, height: format == .encryptedJSON ? 412 : 336)
+        .frame(width: 560)
+        .frame(
+            minHeight: (format == .encryptedJSON ? 412 : 336) + (isVaultEmptyForExport ? 54 : 0),
+            idealHeight: (format == .encryptedJSON ? 430 : 356) + (isVaultEmptyForExport ? 54 : 0),
+            maxHeight: 560
+        )
         .background(VaultTokens.Colors.groupedBackground)
+        .onChange(of: format) { _, newFormat in
+            if newFormat != .encryptedJSON {
+                filePassword = ""
+                confirmFilePassword = ""
+            }
+        }
         .fileExporter(
             isPresented: $showExporter,
             document: exportDocument,
@@ -866,6 +1185,17 @@ public struct MacExportSheet: View {
 // MARK: - Localized Labels (`CHANGES-2026-12-18.md §3 & §4`)
 
 extension VaultImportSource {
+    var allowedContentTypes: [UTType] {
+        switch self {
+        case .bitwardenJSON:
+            [.json]
+        case .bitwardenCSV, .applePasswordsCSV, .chromeEdgeCSV:
+            [.commaSeparatedText]
+        case .onePassword1PUX:
+            [.data, .json, .item]
+        }
+    }
+
     var titleKey: LocalizedStringKey {
         switch self {
         case .bitwardenJSON: "Bitwarden (JSON)"
@@ -914,7 +1244,7 @@ extension VaultExportFormat {
         case .json:
             "Includes all items and folders."
         case .encryptedJSON:
-            "Requires the file password when importing; can be imported into any account."
+            "Requires the file password when importing in Bitwarden Web or Desktop. OpenVault currently imports unencrypted JSON."
         case .csv:
             "Includes only logins and secure notes."
         }

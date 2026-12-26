@@ -59,10 +59,46 @@ struct IOSFolderDetailView: View {
                             Label { Text("Delete", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                         }
                     }
+                    .contextMenu {
+                        if item.hasPassword {
+                            Button {
+                                onActivity()
+                                store.copyPassword(for: item)
+                            } label: {
+                                Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                            }
+                        }
+                        Button {
+                            onActivity()
+                            Task { await store.toggleFavorite(id: item.id) }
+                        } label: {
+                            Label {
+                                Text(item.favorite ? "Unpin" : "Pin", bundle: .vaultUI)
+                            } icon: {
+                                Image(systemName: item.favorite ? "star.slash" : "star")
+                            }
+                        }
+                        Button {
+                            onActivity()
+                            Task { await store.archive(id: item.id) }
+                        } label: {
+                            Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                        }
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.softDelete(item: item)
+                        } label: {
+                            Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                        }
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .refreshable {
+            onActivity()
+            _ = await store.sync(forceFullSync: true)
+        }
         .navigationTitle(folder.map { Text($0.name) } ?? Text("No Folder", bundle: .vaultUI))
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -101,35 +137,30 @@ struct IOSFolderDetailView: View {
     }
 }
 
-/// Combined Trash & Archive screen for iPhone (`iPhone-Trash.dc.html`):
-/// - Trash section at top with trailing "Empty" toolbar button and side-by-side Restore/Delete trailing swipe
-/// - Archive section below with inline trailing "Unarchive" pill button
-/// - Compact muted empty rows without extraneous explanatory copy
-struct IOSCombinedTrashAndArchiveView: View {
+/// Dedicated Archive screen for iPhone and compact iPad windows.
+struct IOSArchivedItemsView: View {
     let store: VaultStore
     let onSelectItem: (String) -> Void
     let onActivity: () -> Void
-
-    private var trashedItems: [VaultItemIndex] {
-        store.items(matching: VaultQuery(scope: .trashed, sortOrder: .modifiedDescending))
-    }
 
     private var archivedItems: [VaultItemIndex] {
         store.items(matching: VaultQuery(scope: .archived, sortOrder: .modifiedDescending))
     }
 
     var body: some View {
-        let trashed = trashedItems
         let archived = archivedItems
 
         List {
-            // Trash Section (no duplicate "Trash" header since navigationTitle is "Trash", `iPhone-Trash.dc.html`)
-            Section {
-                if trashed.isEmpty {
-                    Text("Trash is empty", bundle: .vaultUI)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(trashed) { item in
+            if archived.isEmpty {
+                ContentUnavailableView {
+                    Label { Text("No Archived Items", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+                } description: {
+                    Text("Archived items do not appear in your vault list or AutoFill.", bundle: .vaultUI)
+                }
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(archived) { item in
+                    HStack(spacing: 8) {
                         Button {
                             onSelectItem(item.id)
                         } label: {
@@ -142,77 +173,141 @@ struct IOSCombinedTrashAndArchiveView: View {
                             .equatable()
                         }
                         .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                onActivity()
-                                store.activeDialog = .permanentDelete(item)
-                            } label: {
-                                Text("Delete", bundle: .vaultUI)
-                            }
-                            Button {
-                                onActivity()
-                                Task { await store.restore(id: item.id) }
-                            } label: {
-                                Text("Restore", bundle: .vaultUI)
-                            }
-                            .tint(.blue)
-                        }
-                    }
-                }
-            }
 
-            // Archive Section (no unwanted `>` chevron next to Unarchive pill, `iPhone-Trash.dc.html:56-60`)
-            Section {
-                if archived.isEmpty {
-                    Text("No archived items", bundle: .vaultUI)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(archived) { item in
-                        HStack(spacing: 8) {
-                            Button {
-                                onSelectItem(item.id)
-                            } label: {
-                                VaultItemRow(
-                                    summary: item,
-                                    showUsername: store.policy.showUsernamesInList,
-                                    showWebsiteIcons: store.policy.showWebsiteIcons,
-                                    subtitleOverride: item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
+                        Button {
+                            onActivity()
+                            Task { await store.unarchive(id: item.id) }
+                        } label: {
+                            Text("Unarchive", bundle: .vaultUI)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 30)
+                                .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
                                 )
-                                .equatable()
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                onActivity()
-                                Task { await store.unarchive(id: item.id) }
-                            } label: {
-                                Text("Unarchive", bundle: .vaultUI)
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.small)
-                            .fixedSize()
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize()
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        Button {
+                            onActivity()
+                            Task { await store.unarchive(id: item.id) }
+                        } label: {
+                            Label { Text("Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "tray.and.arrow.up") }
+                        }
+                        .tint(.blue)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.softDelete(item: item)
+                        } label: {
+                            Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
                         }
                     }
-                }
-            } header: {
-                HStack {
-                    Text("Archive", bundle: .vaultUI)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .label))
-                        .textCase(nil)
-                    Spacer()
-                    if !archived.isEmpty {
-                        Text("\(archived.count) items", bundle: .vaultUI)
-                            .font(.footnote)
-                            .foregroundStyle(Color(uiColor: .secondaryLabel))
-                            .textCase(nil)
+                    .contextMenu {
+                        Button {
+                            onActivity()
+                            Task { await store.unarchive(id: item.id) }
+                        } label: {
+                            Label { Text("Unarchive", bundle: .vaultUI) } icon: { Image(systemName: "tray.and.arrow.up") }
+                        }
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.softDelete(item: item)
+                        } label: {
+                            Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                        }
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .refreshable {
+            onActivity()
+            _ = await store.sync(forceFullSync: true)
+        }
+        .navigationTitle(Text("Archive", bundle: .vaultUI))
+    }
+}
+
+/// Dedicated Trash screen for iPhone and compact iPad windows.
+struct IOSTrashedItemsView: View {
+    let store: VaultStore
+    let onSelectItem: (String) -> Void
+    let onActivity: () -> Void
+
+    private var trashedItems: [VaultItemIndex] {
+        store.items(matching: VaultQuery(scope: .trashed, sortOrder: .modifiedDescending))
+    }
+
+    var body: some View {
+        let trashed = trashedItems
+
+        List {
+            if trashed.isEmpty {
+                ContentUnavailableView {
+                    Label { Text("Trash is Empty", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                } description: {
+                    Text("Deleted items are placed here first.", bundle: .vaultUI)
+                }
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(trashed) { item in
+                    Button {
+                        onSelectItem(item.id)
+                    } label: {
+                        VaultItemRow(
+                            summary: item,
+                            showUsername: store.policy.showUsernamesInList,
+                            showWebsiteIcons: store.policy.showWebsiteIcons,
+                            subtitleOverride: item.hiddenSubtitle(folderNamesByID: store.folderNamesByID)
+                        )
+                        .equatable()
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.activeDialog = .permanentDelete(item)
+                        } label: {
+                            Text("Delete", bundle: .vaultUI)
+                        }
+                        Button {
+                            onActivity()
+                            Task { await store.restore(id: item.id) }
+                        } label: {
+                            Text("Restore", bundle: .vaultUI)
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button {
+                            onActivity()
+                            Task { await store.restore(id: item.id) }
+                        } label: {
+                            Label { Text("Restore", bundle: .vaultUI) } icon: { Image(systemName: "arrow.uturn.backward") }
+                        }
+                        Button(role: .destructive) {
+                            onActivity()
+                            store.activeDialog = .permanentDelete(item)
+                        } label: {
+                            Label { Text("Delete Permanently", bundle: .vaultUI) } icon: { Image(systemName: "trash.slash") }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            onActivity()
+            _ = await store.sync(forceFullSync: true)
+        }
         .navigationTitle(Text("Trash", bundle: .vaultUI))
         .toolbar {
             if !trashed.isEmpty {
@@ -223,6 +318,7 @@ struct IOSCombinedTrashAndArchiveView: View {
                     } label: {
                         Text("Empty", bundle: .vaultUI)
                     }
+                    .accessibilityLabel(Text("Empty Trash", bundle: .vaultUI))
                 }
             }
         }

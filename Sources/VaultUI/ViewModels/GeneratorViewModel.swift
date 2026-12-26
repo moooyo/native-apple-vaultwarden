@@ -9,6 +9,11 @@ public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseI
     case username
 }
 
+public enum UsernameAliasMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case plusAddress
+    case catchAll
+}
+
 @MainActor
 @Observable
 public final class GeneratorViewModel {
@@ -44,8 +49,21 @@ public final class GeneratorViewModel {
         didSet { if !suppressAutoRegenerate, passphraseOptions != oldValue, mode == .passphrase { _ = generate() } }
     }
 
+    public var aliasMode: UsernameAliasMode = .plusAddress {
+        didSet { if !suppressAutoRegenerate, aliasMode != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
+    }
     public var aliasBaseName: String = "" {
-        didSet { if !suppressAutoRegenerate, aliasBaseName != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
+        didSet {
+            let sanitized = Self.sanitizeBaseName(aliasBaseName)
+            if sanitized != aliasBaseName {
+                let wasSuppressed = suppressAutoRegenerate
+                if sanitized == oldValue { suppressAutoRegenerate = true }
+                aliasBaseName = sanitized
+                suppressAutoRegenerate = wasSuppressed
+                return
+            }
+            if !suppressAutoRegenerate, aliasBaseName != oldValue, mode == .username { refreshAliasPreservingSuffix() }
+        }
     }
     public var aliasDomain: String = "" {
         didSet { if !suppressAutoRegenerate, aliasDomain != oldValue, mode == .username { refreshAliasPreservingSuffix() } }
@@ -105,18 +123,30 @@ public final class GeneratorViewModel {
         generatedValue = formatAlias(suffix: suffix)
     }
 
+    private static func sanitizeBaseName(_ raw: String) -> String {
+        let trimmed = raw.filter { !$0.isWhitespace }
+        if let at = trimmed.firstIndex(of: "@") {
+            return String(trimmed[..<at])
+        }
+        return trimmed
+    }
+
     private func formatAlias(suffix: String) -> String {
-        let base = aliasBaseName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .filter { !$0.isWhitespace }
-            .lowercased()
+        let base = Self.sanitizeBaseName(aliasBaseName).lowercased()
         let domain = aliasDomain
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .filter { !$0.isWhitespace }
             .lowercased()
-        let effectiveBase = base.isEmpty ? "user" : base
         let effectiveDomain = domain.isEmpty ? "example.com" : domain
-        return "\(effectiveBase).\(suffix)@\(effectiveDomain)"
+        switch aliasMode {
+        case .plusAddress:
+            let effectiveBase = base.isEmpty ? "user" : base
+            return "\(effectiveBase)+\(suffix)@\(effectiveDomain)"
+        case .catchAll:
+            let local = base.isEmpty ? suffix : "\(base)-\(suffix)"
+            return "\(local)@\(effectiveDomain)"
+        }
     }
 
     private func randomAliasSuffix(length: Int) -> String {
@@ -218,6 +248,21 @@ public final class GeneratorViewModel {
             guard historyGeneration == startGeneration else { return }
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Clears transient generated output and cached history on tab switch or backgrounding while
+    /// preserving the user's configured alias prefix/domain preferences while unlocked.
+    public func clearTransientSecrets() {
+        historyGeneration &+= 1
+        suppressAutoRegenerate = true
+        defer { suppressAutoRegenerate = false }
+        generatedValue = ""
+        entropyBits = 0
+        strengthLevel = .veryWeak
+        history = []
+        isLoadingHistory = false
+        errorMessage = nil
+        lastAliasSuffix = nil
     }
 
     public func clear() {

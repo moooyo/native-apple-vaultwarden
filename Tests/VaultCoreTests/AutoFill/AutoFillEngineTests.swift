@@ -842,4 +842,129 @@ struct AutoFillEngineTests {
         #expect(searched[0].cipherID == "pk-only")
         #expect(searched[0].kind == .passkey)
     }
+
+    @Test("Interactive AutoFill exposes reprompt items only when includeReprompt is true, verifies master password, and saves folderID")
+    func interactiveRepromptAndFolderSave() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-af-reprompt")
+        let db = VaultDatabase(directoryURL: dir)
+        let kc = KeychainStore(
+            configuration: .dataProtection(accessGroup: "test.shared", service: "test"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        defer { TempTestDirectory.remove(dir) }
+
+        let masterPassword = "AutoFillMasterPassword123!"
+        let email = "alice@example.com"
+        let kdf = KdfParameters.pbkdf2(iterations: 5_000)
+        let mk = try KDF.deriveMasterKey(password: masterPassword, email: email, parameters: kdf)
+        defer { mk.erase() }
+        let stretched = try KeyStretch.stretchMasterKey(mk)
+        defer { stretched.erase() }
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        let protectedUK = try userKey.withLiveCombinedBytes { try SymmetricCrypto.encrypt($0, using: stretched) }
+
+        try await db.saveAccount(StoredAccount(
+            id: "u-reprompt",
+            email: email,
+            serverURL: "https://vault.test.example",
+            kdfConfig: kdf,
+            protectedUserKey: protectedUK.stringValue,
+            biometricUnlockEnabled: false
+        ))
+        try await kc.setRefreshToken("refresh-reprompt")
+
+        let folderEnc = try SymmetricCrypto.encrypt("Finance", using: userKey)
+        let folderResp = FolderResponse(id: "folder-fin", name: folderEnc, revisionDate: Date())
+
+        let repromptDraft = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice@bank.example",
+                password: "bank-password",
+                totp: "JBSWY3DPEHPK3PXP",
+                uris: [PlaintextUri(uri: "https://bank.example")]
+            )),
+            name: "Protected Bank",
+            reprompt: 1
+        )
+        let repromptReq = try VaultCrypto.encryptCipher(repromptDraft, using: userKey)
+        let repromptResp = CipherResponse(
+            id: "reprompt-1",
+            type: .login,
+            name: repromptReq.name,
+            reprompt: 1,
+            login: repromptReq.login,
+            key: repromptReq.key,
+            revisionDate: Date()
+        )
+        try await db.saveVaultSync(ciphers: [repromptResp], folders: [folderResp], equivalentDomains: [])
+
+        nonisolated(unsafe) var createdFolderID: String?
+        MockURLProtocol.lock.withLock {
+            MockURLProtocol.handler = { req, body in
+                if req.url?.path.contains("/connect/token") == true {
+                    return (200, Data(#"{"access_token":"at-rep","expires_in":3600,"token_type":"Bearer"}"#.utf8))
+                }
+                if req.httpMethod == "POST", req.url?.path.hasSuffix("/ciphers") == true,
+                   let decoded = try? BitwardenJSON.decoder().decode(CipherRequest.self, from: body) {
+                    createdFolderID = decoded.folderId
+                    let resp = CipherResponse(
+                        id: "saved-folder-1",
+                        folderId: decoded.folderId,
+                        type: decoded.type,
+                        name: decoded.name,
+                        reprompt: decoded.reprompt,
+                        login: decoded.login,
+                        key: decoded.key,
+                        revisionDate: Date()
+                    )
+                    if let out = try? BitwardenJSON.encoder().encode(resp) { return (200, out) }
+                }
+                return (404, Data())
+            }
+        }
+        defer { MockURLProtocol.lock.withLock { MockURLProtocol.handler = nil } }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let engine = VaultEngine(
+            database: db,
+            keychain: kc,
+            configuration: VaultEngine.Configuration(mode: .autoFill, urlSessionConfiguration: cfg)
+        )
+        _ = try await engine.unlockWithPassword(masterPassword)
+
+        // Default (silent QuickType) excludes reprompt != 0; interactive picker includes with reprompt == 1.
+        #expect(try await engine.candidates(forDomains: ["bank.example"], kind: .password).isEmpty)
+        let interactive = try await engine.candidates(forDomains: ["bank.example"], kind: .password, includeReprompt: true)
+        #expect(interactive.count == 1)
+        #expect(interactive[0].reprompt == 1)
+        let searched = try await engine.searchCandidates(query: "bank", kind: .password, includeReprompt: true)
+        #expect(searched.count == 1)
+
+        // Fill rejects missing or wrong repromptPassword and succeeds with valid master password.
+        await #expect(throws: AutoFillError.repromptRequired) {
+            _ = try await engine.fillPassword(cipherID: "reprompt-1")
+        }
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await engine.fillPassword(cipherID: "reprompt-1", repromptPassword: "wrong")
+        }
+        let filled = try await engine.fillPassword(cipherID: "reprompt-1", includeTOTP: true, repromptPassword: masterPassword)
+        #expect(filled.password == "bank-password")
+        #expect(filled.totpCode?.count == 6)
+
+        // autoFillFolders() decrypts folders and savePassword forwards folderID.
+        let folders = try await engine.autoFillFolders()
+        #expect(folders.map(\.name) == ["Finance"])
+        let createdID = try await engine.savePassword(
+            domain: "newsite.example",
+            username: "alice",
+            password: "new-password",
+            title: "New Site",
+            folderID: "folder-fin"
+        )
+        #expect(createdID == "saved-folder-1")
+        #expect(createdFolderID == "folder-fin")
+    }
 }

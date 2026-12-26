@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import VaultBase
 import VaultCore
 import VaultUI
@@ -52,6 +54,13 @@ private struct IOSRootView: View {
                     protectScreenCapture: isUnlocked,
                     dismissKeyboard: scenePhase == .background,
                     onScreenCaptureChanged: { isScreenCaptured = $0 }
+                )
+                .allowsHitTesting(false)
+            )
+            .background(
+                IOSPassiveUserActivityObserver(
+                    isEnabled: isUnlocked && !showPrivacyShield,
+                    onActivity: { root.recordPassiveUserActivity() }
                 )
                 .allowsHitTesting(false)
             )
@@ -118,6 +127,207 @@ private struct IOSRootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        }
+    }
+}
+
+// MARK: - Passive Window-Level User Activity Observer
+
+/// Non-interfering `UIGestureRecognizer` that reports touch activity without ever cancelling,
+/// delaying, or preventing scrolling, taps, swipes, context menus, or modal sheets.
+@MainActor
+private final class PassiveActivityGestureRecognizer: UIGestureRecognizer {
+    var onTouchActivity: (@MainActor () -> Void)?
+
+    init(onTouchActivity: @escaping @MainActor () -> Void) {
+        self.onTouchActivity = onTouchActivity
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        onTouchActivity?()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        onTouchActivity?()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if event.allTouches?.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) ?? true {
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        if event.allTouches?.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) ?? true {
+            state = .failed
+        }
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+}
+
+/// Observes passive window touches and text-field/text-view edits (throttled to ~2 seconds)
+/// so idle auto-lock never fires while the user is actively reading, scrolling, or typing.
+private struct IOSPassiveUserActivityObserver: UIViewRepresentable {
+    let isEnabled: Bool
+    let onActivity: @MainActor () -> Void
+
+    @MainActor
+    final class Coordinator {
+        private weak var attachedWindow: UIWindow?
+        private var gestureRecognizer: PassiveActivityGestureRecognizer?
+        private var textObservers: [any NSObjectProtocol] = []
+        private var isEnabled = false
+        private var onActivity: (@MainActor () -> Void)?
+        private var lastReportedAt: ContinuousClock.Instant?
+
+        isolated deinit {
+            tearDown()
+        }
+
+        func update(for hostView: UIView, isEnabled: Bool, onActivity: @escaping @MainActor () -> Void) {
+            self.isEnabled = isEnabled
+            self.onActivity = onActivity
+
+            if !isEnabled {
+                lastReportedAt = nil
+            }
+
+            let window = hostView.window
+            if attachedWindow !== window {
+                detachGestureRecognizer()
+                if let window {
+                    let recognizer = PassiveActivityGestureRecognizer { [weak self] in
+                        self?.notifyActivity()
+                    }
+                    recognizer.isEnabled = isEnabled
+                    window.addGestureRecognizer(recognizer)
+                    attachedWindow = window
+                    gestureRecognizer = recognizer
+                }
+            } else {
+                gestureRecognizer?.isEnabled = isEnabled
+            }
+
+            if isEnabled {
+                installTextObserversIfNeeded()
+            } else {
+                removeTextObservers()
+            }
+        }
+
+        private func notifyActivity() {
+            guard isEnabled else { return }
+            let now = ContinuousClock.now
+            if let lastReportedAt, now - lastReportedAt < .seconds(2) {
+                return
+            }
+            lastReportedAt = now
+            onActivity?()
+        }
+
+        private func installTextObserversIfNeeded() {
+            guard textObservers.isEmpty else { return }
+            let center = NotificationCenter.default
+            textObservers = [
+                center.addObserver(
+                    forName: UITextField.textDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.notifyActivity()
+                    }
+                },
+                center.addObserver(
+                    forName: UITextView.textDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.notifyActivity()
+                    }
+                },
+            ]
+        }
+
+        private func removeTextObservers() {
+            for observer in textObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            textObservers.removeAll()
+        }
+
+        private func detachGestureRecognizer() {
+            if let recognizer = gestureRecognizer {
+                recognizer.onTouchActivity = nil
+                attachedWindow?.removeGestureRecognizer(recognizer)
+            }
+            gestureRecognizer = nil
+            attachedWindow = nil
+        }
+
+        func tearDown() {
+            isEnabled = false
+            onActivity = nil
+            lastReportedAt = nil
+            removeTextObservers()
+            detachGestureRecognizer()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> ActivityAnchorView {
+        let view = ActivityAnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowChanged = { [weak coordinator = context.coordinator] anchor in
+            coordinator?.update(for: anchor, isEnabled: isEnabled, onActivity: onActivity)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ActivityAnchorView, context: Context) {
+        uiView.onWindowChanged = { [weak coordinator = context.coordinator] anchor in
+            coordinator?.update(for: anchor, isEnabled: isEnabled, onActivity: onActivity)
+        }
+        context.coordinator.update(for: uiView, isEnabled: isEnabled, onActivity: onActivity)
+    }
+
+    static func dismantleUIView(_ uiView: ActivityAnchorView, coordinator: Coordinator) {
+        uiView.onWindowChanged = nil
+        coordinator.tearDown()
+    }
+
+    final class ActivityAnchorView: UIView {
+        var onWindowChanged: ((UIView) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?(self)
         }
     }
 }

@@ -81,7 +81,7 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
                 UnlockScreen(
                     store: store,
                     account: account,
-                    isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused,
+                    isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused || reauthViewModel != nil,
                     onSignOut: onSignOut
                 )
                 .transition(VaultMotion.lockScreenRemovalTransition(reduceMotion: reduceMotion))
@@ -197,10 +197,10 @@ public struct VaultSessionRouterView<UnlockedContent: View>: View {
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
-            .keyboardShortcut(.cancelAction)
+            .keyboardShortcut(viewModel.twoFactorChallenge == nil ? .cancelAction : nil)
             .padding(16)
         }
-        .frame(minWidth: 460, minHeight: 540)
+        .frame(width: 560, height: 500)
         #else
         NavigationStack {
             LoginScreen(viewModel: viewModel) {

@@ -50,8 +50,8 @@ public struct CodesScreen: View {
         case next
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if !os(macOS)
@@ -72,6 +72,8 @@ public struct CodesScreen: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var copiedCipherID: String?
+    @State private var copiedCodeWasNext = false
+    @State private var hasPendingRecentlyUsedSort = false
     @State private var copyBadgeTask: Task<Void, Never>?
     @State private var copyTrigger = 0
     #if os(macOS)
@@ -110,7 +112,7 @@ public struct CodesScreen: View {
     }
 
     private var isLiveTicking: Bool {
-        isActive && isSceneVisible && !entries.isEmpty
+        isActive && isSceneVisible && store.isForegroundReady && !entries.isEmpty
     }
 
     private var nextExpirationDate: Date? {
@@ -196,12 +198,14 @@ public struct CodesScreen: View {
                 codesWall(displayed: displayed)
             }
         }
-        .navigationTitle(String(localized: "Codes", bundle: .module, locale: locale))
+        .navigationTitle(Text("Codes", bundle: .module))
         #if os(macOS)
         .navigationSubtitle(
             trimmedQuery.isEmpty
-                ? String(localized: "\(displayed.count) accounts", bundle: .module, locale: locale)
-                : String(localized: "\(displayed.count) results", bundle: .module, locale: locale)
+                ? Text("\(displayed.count) accounts", bundle: .module)
+                : (displayed.count == 1
+                    ? Text("1 result", bundle: .module)
+                    : Text("\(displayed.count) results", bundle: .module))
         )
         .searchable(
             text: $searchQuery,
@@ -249,11 +253,12 @@ public struct CodesScreen: View {
             #endif
         }
         .onChange(of: sortOrder) { _, _ in
+            hasPendingRecentlyUsedSort = false
             entries = sortedEntries(entries)
         }
         .sensoryFeedback(.impact(weight: .light), trigger: copyTrigger)
         .task(id: store.vaultRevision) {
-            guard isActive, isSceneVisible else { return }
+            guard isActive, isSceneVisible, store.isForegroundReady else { return }
             await loadCodes(at: Date())
         }
         .task(id: expirationTaskID) {
@@ -275,7 +280,7 @@ public struct CodesScreen: View {
             expiringCipherIDs = computeExpiringCipherIDs(at: Date())
         }
         .onAppear {
-            guard isActive, isSceneVisible else { return }
+            guard isActive, isSceneVisible, store.isForegroundReady else { return }
             let now = Date()
             if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
@@ -286,7 +291,7 @@ public struct CodesScreen: View {
                 clearPlaintextEntries()
                 return
             }
-            guard isSceneVisible else { return }
+            guard isSceneVisible, store.isForegroundReady else { return }
             let now = Date()
             if needsReload(at: now) {
                 Task { await loadCodes(at: now) }
@@ -300,11 +305,18 @@ public struct CodesScreen: View {
             #endif
             if shouldClear {
                 clearPlaintextEntries()
-            } else if isActive {
+            } else if isActive, store.isForegroundReady {
                 let now = Date()
                 if needsReload(at: now) {
                     Task { await loadCodes(at: now) }
                 }
+            }
+        }
+        .onChange(of: store.isForegroundReady) { _, ready in
+            guard ready, isActive, isSceneVisible else { return }
+            let now = Date()
+            if needsReload(at: now) {
+                Task { await loadCodes(at: now) }
             }
         }
         .onDisappear {
@@ -471,6 +483,8 @@ public struct CodesScreen: View {
             Group {
                 if trimmed.isEmpty {
                     Text("\(count) accounts", bundle: .module)
+                } else if count == 1 {
+                    Text("1 result", bundle: .module)
                 } else {
                     Text("\(count) results", bundle: .module)
                 }
@@ -500,6 +514,12 @@ public struct CodesScreen: View {
         section: CardSection,
         style: CodeCardStyle
     ) -> some View {
+        let focusID = CardFocusID(section: section, cipherID: entry.id)
+        #if os(macOS)
+        let isFocused = focusedCard == focusID
+        #else
+        let isFocused = false
+        #endif
         let card = CodeCardView(
             entry: entry,
             style: style,
@@ -507,6 +527,8 @@ public struct CodesScreen: View {
             isExpiring: expiringCipherIDs.contains(entry.id),
             isLiveTicking: isLiveTicking,
             isCopied: copiedCipherID == entry.id,
+            copiedNext: copiedCipherID == entry.id && copiedCodeWasNext,
+            isFocused: isFocused,
             showWebsiteIcons: store.policy.showWebsiteIcons,
             onCopyPrimary: {
                 // During the final 5 seconds of a time step, copy the upcoming code so the user
@@ -529,7 +551,9 @@ public struct CodesScreen: View {
 
         #if os(macOS)
         card
-            .focused($focusedCard, equals: CardFocusID(section: section, cipherID: entry.id))
+            .focusable()
+            .focused($focusedCard, equals: focusID)
+            .focusEffectDisabled()
         #else
         card
         #endif
@@ -560,23 +584,65 @@ public struct CodesScreen: View {
             return .ignored
         }
 
-        let delta: Int?
-        switch keyPress.key {
-        case .leftArrow: delta = -1
-        case .rightArrow: delta = 1
-        case .upArrow: delta = -macEstimatedColumnCount
-        case .downArrow: delta = macEstimatedColumnCount
-        default: delta = nil
+        if keyPress.modifiers.isEmpty && (keyPress.key == .return || keyPress.key == .space) {
+            if let active = focusedCard, let match = ordered.first(where: { $0.focus == active }) {
+                copyEntry(match.entry, mode: .primary)
+                return .handled
+            }
+            return .ignored
         }
 
-        guard let delta else { return .ignored }
-        if let current = focusedCard, let idx = ordered.firstIndex(where: { $0.focus == current }) {
-            let nextIdx = min(max(idx + delta, 0), ordered.count - 1)
-            focusedCard = ordered[nextIdx].focus
-        } else {
-            focusedCard = ordered.first?.focus
+        switch keyPress.key {
+        case .leftArrow, .rightArrow:
+            let step = keyPress.key == .leftArrow ? -1 : 1
+            if let current = focusedCard, let idx = ordered.firstIndex(where: { $0.focus == current }) {
+                let nextIdx = min(max(idx + step, 0), ordered.count - 1)
+                focusedCard = ordered[nextIdx].focus
+            } else {
+                focusedCard = ordered.first?.focus
+            }
+            return .handled
+
+        case .upArrow, .downArrow:
+            let cols = max(1, macEstimatedColumnCount)
+            var rows: [[CardFocusID]] = []
+            if !pinned.isEmpty {
+                let pinnedIDs = pinned.map { CardFocusID(section: .pinned, cipherID: $0.id) }
+                for start in stride(from: 0, to: pinnedIDs.count, by: cols) {
+                    rows.append(Array(pinnedIDs[start..<min(start + cols, pinnedIDs.count)]))
+                }
+            }
+            if !all.isEmpty {
+                let allIDs = all.map { CardFocusID(section: .all, cipherID: $0.id) }
+                for start in stride(from: 0, to: allIDs.count, by: cols) {
+                    rows.append(Array(allIDs[start..<min(start + cols, allIDs.count)]))
+                }
+            }
+            guard let current = focusedCard else {
+                focusedCard = ordered.first?.focus
+                return .handled
+            }
+            var currentPos: (row: Int, col: Int)?
+            for (r, row) in rows.enumerated() {
+                if let c = row.firstIndex(of: current) {
+                    currentPos = (r, c)
+                    break
+                }
+            }
+            guard let pos = currentPos else {
+                focusedCard = ordered.first?.focus
+                return .handled
+            }
+            let targetRowIndex = keyPress.key == .upArrow ? pos.row - 1 : pos.row + 1
+            if rows.indices.contains(targetRowIndex) {
+                let targetRow = rows[targetRowIndex]
+                focusedCard = targetRow[min(pos.col, targetRow.count - 1)]
+            }
+            return .handled
+
+        default:
+            return .ignored
         }
-        return .handled
     }
     #endif
 
@@ -595,6 +661,8 @@ public struct CodesScreen: View {
         loadedVaultRevision = nil
         expiringCipherIDs = []
         copiedCipherID = nil
+        copiedCodeWasNext = false
+        hasPendingRecentlyUsedSort = false
     }
 
     private func computeExpiringCipherIDs(at now: Date) -> Set<String> {
@@ -606,17 +674,19 @@ public struct CodesScreen: View {
     }
 
     private func loadCodes(at date: Date) async {
+        guard store.isForegroundReady else { return }
         let targetRevision = store.vaultRevision
         isLoading = true
         defer { isLoading = false }
         errorMessage = nil
         do {
             let snapshots = try await store.engine.totpCodes(at: date)
-            guard !Task.isCancelled, isActive, isSceneVisible else { return }
+            guard !Task.isCancelled, isActive, isSceneVisible, store.isForegroundReady else { return }
             let loaded = sortedEntries(snapshots.compactMap { snap in
                 guard let item = store.item(for: snap.cipherID) else { return nil }
                 return TOTPEntry(item: item, snapshot: snap)
             })
+            hasPendingRecentlyUsedSort = false
             entries = loaded
             loadedVaultRevision = targetRevision
             expiringCipherIDs = computeExpiringCipherIDs(at: Date())
@@ -637,17 +707,21 @@ public struct CodesScreen: View {
             case .next:
                 true
             }
-            let value = preferNext ? (entry.snapshot.nextCode ?? entry.snapshot.code) : entry.snapshot.code
+            let didUseNext = preferNext && entry.snapshot.nextCode != nil
+            let value = didUseNext ? entry.snapshot.nextCode : entry.snapshot.code
             guard let code = value else { return }
+            let label = didUseNext
+                ? String(localized: "Next Verification Code", bundle: .module)
+                : String(localized: "Verification Code", bundle: .module)
             store.copyPlaintext(
                 code,
-                label: String(localized: "Verification Code", bundle: .module),
+                label: label,
                 cipherID: entry.item.id,
                 isSensitive: true,
                 showToast: false
             )
             markEntryUsed(id: entry.id, at: now)
-            flashInlineCopied(for: entry.id)
+            flashInlineCopied(for: entry.id, copiedNext: didUseNext)
             return
         }
         store.runWithRepromptIfNeeded(
@@ -664,16 +738,20 @@ public struct CodesScreen: View {
             case .next:
                 true
             }
-            guard let code = (preferNext ? (snap.nextCode ?? snap.code) : snap.code) else { return }
+            let didUseNext = preferNext && snap.nextCode != nil
+            guard let code = (didUseNext ? snap.nextCode : snap.code) else { return }
+            let label = didUseNext
+                ? String(localized: "Next Verification Code", bundle: .module)
+                : String(localized: "Verification Code", bundle: .module)
             store.copyPlaintext(
                 code,
-                label: String(localized: "Verification Code", bundle: .module),
+                label: label,
                 cipherID: entry.item.id,
                 isSensitive: true,
                 showToast: false
             )
             markEntryUsed(id: entry.id, at: now)
-            flashInlineCopied(for: entry.id)
+            flashInlineCopied(for: entry.id, copiedNext: didUseNext)
         }
     }
 
@@ -697,7 +775,7 @@ public struct CodesScreen: View {
         )
         entries[idx] = TOTPEntry(item: existing.item, snapshot: updatedSnapshot)
         if sortOrder == .recentlyUsed {
-            entries = sortedEntries(entries)
+            hasPendingRecentlyUsedSort = true
         }
     }
 
@@ -712,14 +790,24 @@ public struct CodesScreen: View {
         }
     }
 
-    private func flashInlineCopied(for id: String) {
+    private func flashInlineCopied(for id: String, copiedNext: Bool) {
         copyBadgeTask?.cancel()
         copyTrigger &+= 1
         copiedCipherID = id
+        copiedCodeWasNext = copiedNext
         copyBadgeTask = Task {
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
             guard !Task.isCancelled else { return }
-            if copiedCipherID == id { copiedCipherID = nil }
+            if copiedCipherID == id {
+                copiedCipherID = nil
+                copiedCodeWasNext = false
+            }
+            if hasPendingRecentlyUsedSort, sortOrder == .recentlyUsed {
+                hasPendingRecentlyUsedSort = false
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                    entries = sortedEntries(entries)
+                }
+            }
         }
     }
 }

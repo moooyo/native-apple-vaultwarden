@@ -33,6 +33,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var isShowingPicker = false
     private var isTornDown = false
     private var didFinishExtensionRequest = false
+    #if os(iOS)
+    private weak var presentedRepromptController: UIViewController?
+    #endif
+
+    private var biometricFallbackTitle: String {
+        String(localized: "Use Master Password", bundle: .vaultUI)
+    }
 
     #if canImport(UIKit)
     nonisolated(unsafe) private var lifecycleObservers: [any NSObjectProtocol] = []
@@ -333,13 +340,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         } ?? ""
         pickerModel.kind = kind
         pickerModel.candidates = []
+        pickerModel.selectedCandidateID = nil
         pickerModel.searchText = ""
         pickerModel.isSearchingAll = false
+        pickerModel.isSearching = false
         pickerModel.isFilling = false
         pickerModel.fillingCandidateID = nil
         pickerModel.statusKind = .loading
         pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
         pickerModel.canUnlock = false
+        pickerModel.showPasswordUnlock = false
         pickerModel.isBiometricAvailable = false
         pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
         pickerModel.onUnlock = { [weak self] in self?.performPickerUnlock(using: .biometrics) }
@@ -359,18 +369,21 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 if unlocked {
                     guard !Task.isCancelled, !self.isTornDown else { return }
                     self.pickerModel.canUnlock = false
-                    self.handleSearch(query: "", searchAll: false)
+                    self.pickerModel.showPasswordUnlock = false
+                    let shouldAutoSearch = self.activeDomains.isEmpty && kind != .passkey
+                    self.pickerModel.isSearching = true
+                    self.pickerModel.isSearchingAll = shouldAutoSearch
+                    self.handleSearch(query: "", searchAll: shouldAutoSearch)
                     return
                 }
                 let bioAvailable = await engine.isBiometricUnlockAvailable()
                 guard !Task.isCancelled, !self.isTornDown else { return }
                 self.pickerModel.isBiometricAvailable = bioAvailable
-                #if os(macOS)
                 if bioAvailable {
                     self.performPickerUnlock(using: .biometrics)
                     return
                 }
-                #endif
+                self.pickerModel.showPasswordUnlock = true
                 self.pickerModel.statusKind = .info
                 self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
                 self.pickerModel.canUnlock = true
@@ -395,20 +408,51 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 case .biometrics:
                     _ = try await engine.unlockWithBiometrics(
                         reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI),
-                        fallbackTitle: nil
+                        fallbackTitle: self.biometricFallbackTitle
                     )
                 case .password(let password):
                     _ = try await engine.unlockWithPassword(password)
                 }
                 guard !Task.isCancelled, !self.isTornDown else { return }
+                self.pickerModel.showPasswordUnlock = false
+                let shouldAutoSearch = self.pickerModel.isSearchingAll || (self.activeDomains.isEmpty && self.pickerModel.kind != .passkey)
+                self.pickerModel.isSearching = true
+                self.pickerModel.isSearchingAll = shouldAutoSearch
                 self.handleSearch(
                     query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines),
-                    searchAll: self.pickerModel.isSearchingAll
+                    searchAll: shouldAutoSearch
                 )
             } catch {
                 guard !Task.isCancelled, !self.isTornDown else { return }
+                if case VaultCoreError.securityBridge(.userFallback) = error {
+                    self.pickerModel.candidates = []
+                    self.pickerModel.showPasswordUnlock = true
+                    self.pickerModel.statusKind = .info
+                    self.pickerModel.statusMessage = String(localized: "Enter your master password to unlock OpenVault.", bundle: .vaultUI)
+                    self.pickerModel.canUnlock = true
+                    return
+                }
+                if case VaultCoreError.cancelled = error {
+                    self.pickerModel.candidates = []
+                    self.pickerModel.showPasswordUnlock = false
+                    self.pickerModel.statusKind = .info
+                    self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+                    self.pickerModel.canUnlock = true
+                    return
+                }
+                if case VaultCoreError.securityBridge(.userCancelled) = error {
+                    self.pickerModel.candidates = []
+                    self.pickerModel.showPasswordUnlock = false
+                    self.pickerModel.statusKind = .info
+                    self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+                    self.pickerModel.canUnlock = true
+                    return
+                }
                 if case VaultCoreError.securityBridge(.biometricInvalidated) = error {
                     self.pickerModel.isBiometricAvailable = false
+                    self.pickerModel.showPasswordUnlock = true
+                } else if case .password = method {
+                    self.pickerModel.showPasswordUnlock = true
                 }
                 self.pickerModel.candidates = []
                 self.pickerModel.statusKind = .error
@@ -420,8 +464,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func handleSearch(query: String, searchAll: Bool) {
         searchTask?.cancel()
+        pickerModel.isSearching = true
         searchTask = Task { [weak self] in
-            guard let self, !self.isTornDown, let engine = self.engine, await engine.isUnlocked else { return }
+            guard let self, !self.isTornDown, let engine = self.engine, await engine.isUnlocked else {
+                if !Task.isCancelled {
+                    self?.pickerModel.isSearching = false
+                }
+                return
+            }
             do {
                 let results: [CredentialCandidate]
                 if let params = self.activePasskeyParams, self.pickerModel.kind == .passkey {
@@ -429,25 +479,53 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     let allowed = params.allowedCredentials
                     let rawPasskeys: [CredentialCandidate]
                     if query.isEmpty {
-                        rawPasskeys = try await engine.candidates(forDomains: [rpID], kind: .passkey)
+                        rawPasskeys = try await engine.candidates(
+                            forDomains: [rpID],
+                            kind: .passkey,
+                            includeReprompt: true
+                        )
                     } else {
-                        rawPasskeys = try await engine.searchCandidates(query: query, kind: .passkey, rpID: rpID)
+                        rawPasskeys = try await engine.searchCandidates(
+                            query: query,
+                            kind: .passkey,
+                            rpID: rpID,
+                            limit: AutoFillPickerModel.searchLimit,
+                            includeReprompt: true
+                        )
                     }
                     results = Self.filterAllowedPasskeys(rawPasskeys, allowedCredentials: allowed)
                 } else if !searchAll && query.isEmpty {
                     if self.activeDomains.isEmpty {
-                        results = try await engine.searchCandidates(query: "", kind: self.pickerModel.kind, rpID: nil)
+                        results = try await engine.searchCandidates(
+                            query: "",
+                            kind: self.pickerModel.kind,
+                            rpID: nil,
+                            limit: AutoFillPickerModel.searchLimit,
+                            includeReprompt: true
+                        )
                     } else {
-                        results = try await engine.candidates(forDomains: self.activeDomains, kind: self.pickerModel.kind)
+                        results = try await engine.candidates(
+                            forDomains: self.activeDomains,
+                            kind: self.pickerModel.kind,
+                            includeReprompt: true
+                        )
                     }
                 } else {
-                    results = try await engine.searchCandidates(query: query, kind: self.pickerModel.kind, rpID: nil)
+                    results = try await engine.searchCandidates(
+                        query: query,
+                        kind: self.pickerModel.kind,
+                        rpID: nil,
+                        limit: AutoFillPickerModel.searchLimit,
+                        includeReprompt: true
+                    )
                 }
                 guard !Task.isCancelled, !self.isTornDown else { return }
                 self.pickerModel.candidates = results
+                self.pickerModel.isSearching = false
                 self.pickerModel.statusMessage = nil
             } catch {
                 guard !Task.isCancelled, !self.isTornDown else { return }
+                self.pickerModel.isSearching = false
                 self.pickerModel.statusKind = .error
                 self.pickerModel.statusMessage = error.localizedDescription
             }
@@ -480,6 +558,18 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     reason: String(localized: "Authenticate to fill this credential.", bundle: .vaultUI)
                 )
                 guard !Task.isCancelled, !self.isTornDown else { return }
+
+                var repromptPassword: String?
+                if candidate.reprompt != 0 {
+                    let domain = self.pickerModel.domainLabel.isEmpty ? candidate.title : self.pickerModel.domainLabel
+                    repromptPassword = try await self.presentRepromptVerification(
+                        engine: engine,
+                        domain: domain,
+                        reason: String(localized: "Enter your master password to fill \"\(candidate.title)\".", bundle: .vaultUI)
+                    )
+                    guard !Task.isCancelled, !self.isTornDown else { return }
+                }
+
                 if !self.isShowingPicker {
                     self.embedPickerView()
                 }
@@ -490,10 +580,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         engine: engine,
                         cipherID: candidate.cipherID,
                         expectedDomains: [],
-                        policy: policy
+                        policy: policy,
+                        repromptPassword: repromptPassword
                     )
                 case .oneTimeCode:
-                    try await self.completeTOTPFill(engine: engine, cipherID: candidate.cipherID)
+                    try await self.completeTOTPFill(
+                        engine: engine,
+                        cipherID: candidate.cipherID,
+                        repromptPassword: repromptPassword
+                    )
                 case .passkey:
                     guard let params = self.activePasskeyParams,
                           let credID = candidate.passkeyCredentialID,
@@ -505,7 +600,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         cipherID: candidate.cipherID,
                         credentialID: credID,
                         rpID: params.relyingPartyIdentifier,
-                        clientDataHash: params.clientDataHash
+                        clientDataHash: params.clientDataHash,
+                        repromptPassword: repromptPassword
                     )
                 }
             } catch {
@@ -516,6 +612,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     self.embedPickerView()
                 }
                 if case VaultCoreError.cancelled = error {
+                    return
+                }
+                if case VaultCoreError.securityBridge(.userCancelled) = error {
                     return
                 }
                 self.pickerModel.statusKind = .error
@@ -551,41 +650,63 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI)
                 )
                 guard !Task.isCancelled, !self.isTornDown else { return }
-                let matches = (try? await engine.candidates(forDomains: [serviceID], kind: .password)) ?? []
+                let matches = (try? await engine.candidates(
+                    forDomains: [serviceID],
+                    kind: .password,
+                    includeReprompt: true
+                )) ?? []
+                let folders = (try? await engine.autoFillFolders()) ?? []
                 guard !Task.isCancelled, !self.isTornDown else { return }
 
                 let saveView = AutoFillSavePasswordView(
                     serviceIdentifier: displayHost,
                     existingMatches: matches,
+                    folders: folders,
                     initialTitle: initialTitle,
                     initialUsername: initialUser,
                     password: password,
-                    onSave: { [weak self] title, user, targetCipherID in
+                    onSave: { [weak self] title, user, targetCipherID, folderID in
                         guard let self, !self.isTornDown else { throw AutoFillError.cancelled }
                         let active = try await self.unlockEngineWithFallback(
                             domain: displayHost,
                             reason: String(localized: "Authenticate to save this password in OpenVault.", bundle: .vaultUI)
                         )
                         guard !Task.isCancelled, !self.isTornDown else { throw AutoFillError.cancelled }
+
+                        let existingMatch = targetCipherID.flatMap { target in
+                            matches.first(where: { $0.cipherID == target })
+                        }
+                        var repromptPassword: String?
+                        if let existingMatch, existingMatch.reprompt != 0 {
+                            repromptPassword = try await self.presentRepromptVerification(
+                                engine: active,
+                                domain: displayHost,
+                                reason: String(localized: "Enter your master password to update \"\(existingMatch.title)\".", bundle: .vaultUI),
+                                presentAsModalSheet: true
+                            )
+                            guard !Task.isCancelled, !self.isTornDown else { throw AutoFillError.cancelled }
+                        }
+
                         let savedID = try await active.savePassword(
                             domain: serviceID,
                             username: user,
                             password: password,
                             title: title,
-                            existingCipherID: targetCipherID
+                            folderID: targetCipherID == nil ? folderID : nil,
+                            existingCipherID: targetCipherID,
+                            repromptPassword: repromptPassword
                         )
                         guard !Task.isCancelled, !self.isTornDown else { return }
-                        let existingMatch = targetCipherID.flatMap { target in
-                            matches.first(where: { $0.cipherID == target })
+                        if (existingMatch?.reprompt ?? 0) == 0 {
+                            await Self.publishSavedPasswordIdentity(
+                                savedID: savedID,
+                                serviceID: serviceID,
+                                displayHost: displayHost,
+                                title: title,
+                                username: user,
+                                existingMatch: existingMatch
+                            )
                         }
-                        await Self.publishSavedPasswordIdentity(
-                            savedID: savedID,
-                            serviceID: serviceID,
-                            displayHost: displayHost,
-                            title: title,
-                            username: user,
-                            existingMatch: existingMatch
-                        )
                     },
                     onComplete: { [weak self] in
                         await self?.finishAndComplete { context in
@@ -676,12 +797,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         engine: VaultEngine,
         cipherID: String,
         expectedDomains: [String],
-        policy: CorePolicySnapshot
+        policy: CorePolicySnapshot,
+        repromptPassword: String? = nil
     ) async throws {
         let filled = try await engine.fillPassword(
             cipherID: cipherID,
             expectedDomains: expectedDomains,
-            includeTOTP: policy.autoCopyTOTPOnFill
+            includeTOTP: policy.autoCopyTOTPOnFill,
+            repromptPassword: repromptPassword
         )
         guard !Task.isCancelled, !isTornDown else { return }
         if let otp = filled.totpCode {
@@ -711,9 +834,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private func completeTOTPFill(
         engine: VaultEngine,
         cipherID: String,
-        expectedDomains: [String] = []
+        expectedDomains: [String] = [],
+        repromptPassword: String? = nil
     ) async throws {
-        let filled = try await engine.fillTOTP(cipherID: cipherID, expectedDomains: expectedDomains)
+        let filled = try await engine.fillTOTP(
+            cipherID: cipherID,
+            expectedDomains: expectedDomains,
+            repromptPassword: repromptPassword
+        )
         guard !Task.isCancelled, !isTornDown else { return }
         let credential = ASOneTimeCodeCredential(code: filled.code)
         await finishAndComplete { context in
@@ -726,13 +854,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         cipherID: String,
         credentialID: Data,
         rpID: String,
-        clientDataHash: Data
+        clientDataHash: Data,
+        repromptPassword: String? = nil
     ) async throws {
         let assertion = try await engine.assertPasskey(
             cipherID: cipherID,
             credentialID: credentialID,
             rpID: rpID,
-            clientDataHash: clientDataHash
+            clientDataHash: clientDataHash,
+            repromptPassword: repromptPassword
         )
         guard !Task.isCancelled, !isTornDown else { return }
         let credential = ASPasskeyAssertionCredential(
@@ -790,8 +920,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
         if await activeEngine.isBiometricUnlockAvailable() {
             do {
-                _ = try await activeEngine.unlockWithBiometrics(reason: reason, fallbackTitle: nil)
+                _ = try await activeEngine.unlockWithBiometrics(
+                    reason: reason,
+                    fallbackTitle: biometricFallbackTitle
+                )
                 return activeEngine
+            } catch VaultCoreError.securityBridge(.userFallback) {
+                initialError = nil
             } catch VaultCoreError.cancelled, VaultCoreError.securityBridge(.userCancelled) {
                 throw VaultCoreError.cancelled
             } catch {
@@ -848,6 +983,86 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         }
                     )
                 )
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPendingMasterPasswordUnlock?()
+            }
+        }
+    }
+
+    private func presentRepromptVerification(
+        engine: VaultEngine,
+        domain: String,
+        reason: String,
+        presentAsModalSheet: Bool = false
+    ) async throws -> String {
+        cancelPendingMasterPasswordUnlock?()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled || self.isTornDown {
+                    continuation.resume(throwing: VaultCoreError.cancelled)
+                    return
+                }
+                var resumed = false
+                #if os(iOS)
+                var presentedSheet: UIViewController?
+                #endif
+                let finish: @MainActor (Result<String, Error>) -> Void = { [weak self] result in
+                    guard !resumed else { return }
+                    resumed = true
+                    self?.cancelPendingMasterPasswordUnlock = nil
+                    #if os(iOS)
+                    if let sheet = presentedSheet {
+                        presentedSheet = nil
+                        if self?.presentedRepromptController === sheet {
+                            self?.presentedRepromptController = nil
+                        }
+                        if sheet.presentingViewController != nil {
+                            sheet.dismiss(animated: true)
+                        }
+                    }
+                    #endif
+                    continuation.resume(with: result)
+                }
+                self.cancelPendingMasterPasswordUnlock = {
+                    finish(.failure(VaultCoreError.cancelled))
+                }
+                let promptView = AutoFillMasterPasswordUnlockView(
+                    domain: domain,
+                    titleKey: "Confirm master password",
+                    subtitle: reason,
+                    submitTitleKey: "Verify",
+                    initialError: nil,
+                    onUnlock: { [weak self] password in
+                        guard let self, !self.isTornDown else {
+                            throw VaultCoreError.cancelled
+                        }
+                        let verified = try await engine.verifyMasterPassword(password)
+                        if Task.isCancelled || self.isTornDown {
+                            throw VaultCoreError.cancelled
+                        }
+                        guard verified else {
+                            throw VaultCoreError.invalidCredentials
+                        }
+                        finish(.success(password))
+                    },
+                    onCancel: {
+                        finish(.failure(VaultCoreError.cancelled))
+                    }
+                )
+                #if os(iOS)
+                if presentAsModalSheet {
+                    let sheetHost = UIHostingController(rootView: promptView)
+                    sheetHost.modalPresentationStyle = .formSheet
+                    presentedSheet = sheetHost
+                    self.presentedRepromptController = sheetHost
+                    self.present(sheetHost, animated: true)
+                    return
+                }
+                #endif
+                _ = presentAsModalSheet
+                self.embedRootView(promptView)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -916,14 +1131,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func cancel(code: ASExtensionError.Code, failureReason: String? = nil) {
         var userInfo: [String: Any]?
-        #if os(iOS)
         if code != .userCanceled, let failureReason, !failureReason.isEmpty {
-            userInfo = [
-                ASExtensionLocalizedFailureReasonErrorKey: failureReason,
+            var info: [String: Any] = [
                 NSLocalizedDescriptionKey: failureReason,
+                NSLocalizedFailureReasonErrorKey: failureReason,
             ]
+            #if os(iOS)
+            info[ASExtensionLocalizedFailureReasonErrorKey] = failureReason
+            #endif
+            userInfo = info
         }
-        #endif
         finishAndCancel(error: NSError(domain: ASExtensionErrorDomain, code: code.rawValue, userInfo: userInfo))
     }
 
@@ -1000,18 +1217,29 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         isShowingPicker = false
         cancelPendingMasterPasswordUnlock?()
         cancelPendingMasterPasswordUnlock = nil
+        #if os(iOS)
+        if let repromptSheet = presentedRepromptController {
+            presentedRepromptController = nil
+            if repromptSheet.presentingViewController != nil {
+                repromptSheet.dismiss(animated: false)
+            }
+        }
+        #endif
         activeTask?.cancel()
         activeTask = nil
         searchTask?.cancel()
         searchTask = nil
 
         pickerModel.candidates = []
+        pickerModel.selectedCandidateID = nil
         pickerModel.searchText = ""
         pickerModel.isSearchingAll = false
+        pickerModel.isSearching = false
         pickerModel.isFilling = false
         pickerModel.fillingCandidateID = nil
         pickerModel.statusMessage = nil
         pickerModel.canUnlock = false
+        pickerModel.showPasswordUnlock = false
         hostingController?.rootView = AnyView(EmptyView())
 
         let capturedEngine = engine
@@ -1029,23 +1257,34 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
 private struct AutoFillMasterPasswordUnlockView: View {
     let domain: String
+    let titleKey: LocalizedStringKey
+    let subtitle: String?
+    let submitTitleKey: LocalizedStringKey
     let initialError: String?
     let onUnlock: @MainActor (String) async throws -> Void
     let onCancel: @MainActor () -> Void
 
     @State private var password = ""
+    @State private var revealPassword = false
     @State private var isUnlocking = false
+    @State private var didComplete = false
     @State private var errorMessage: String?
     @State private var unlockTask: Task<Void, Never>?
     @FocusState private var isFocused: Bool
 
     init(
         domain: String,
+        titleKey: LocalizedStringKey = "Unlock OpenVault",
+        subtitle: String? = nil,
+        submitTitleKey: LocalizedStringKey = "Unlock",
         initialError: String?,
         onUnlock: @escaping @MainActor (String) async throws -> Void,
         onCancel: @escaping @MainActor () -> Void
     ) {
         self.domain = domain
+        self.titleKey = titleKey
+        self.subtitle = subtitle
+        self.submitTitleKey = submitTitleKey
         self.initialError = initialError
         self.onUnlock = onUnlock
         self.onCancel = onCancel
@@ -1054,54 +1293,104 @@ private struct AutoFillMasterPasswordUnlockView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: VaultTokens.Spacing.lg) {
-                OpenVaultAppIconTile(size: 56)
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: VaultTokens.Spacing.lg) {
+                        OpenVaultAppIconTile(size: 56)
 
-                VStack(spacing: VaultTokens.Spacing.xs) {
-                    Text("Unlock OpenVault", bundle: .vaultUI)
-                        .font(VaultTokens.Typography.title)
-                    if !domain.isEmpty {
-                        Text(domain)
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
+                        VStack(spacing: VaultTokens.Spacing.xs) {
+                            Text(titleKey, bundle: .vaultUI)
+                                .font(VaultTokens.Typography.title)
+                                .multilineTextAlignment(.center)
+                            if let subtitle, !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(VaultTokens.Typography.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 320)
+                            } else if !domain.isEmpty {
+                                Text(domain)
+                                    .font(VaultTokens.Typography.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
 
-                SecureField(text: $password) {
-                    Text("Master Password", bundle: .vaultUI)
-                }
-                .textFieldStyle(.roundedBorder)
-                .disablePasswordAutoFill()
-                .privacySensitive()
-                .focused($isFocused)
-                .onSubmit { submit() }
-                .frame(maxWidth: 320)
+                        HStack(spacing: 8) {
+                            Group {
+                                if revealPassword {
+                                    TextField(text: $password) {
+                                        Text("Master Password", bundle: .vaultUI)
+                                    }
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    #endif
+                                } else {
+                                    SecureField(text: $password) {
+                                        Text("Master Password", bundle: .vaultUI)
+                                    }
+                                }
+                            }
+                            .textFieldStyle(.plain)
+                            .disablePasswordAutoFill()
+                            .privacySensitive()
+                            .focused($isFocused)
+                            .onSubmit { submit() }
 
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
+                            Button {
+                                revealPassword.toggle()
+                                isFocused = true
+                            } label: {
+                                Image(systemName: revealPassword ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                                    #if os(iOS)
+                                    .frame(
+                                        minWidth: VaultTokens.Spacing.minTouchTarget,
+                                        minHeight: VaultTokens.Spacing.minTouchTarget
+                                    )
+                                    #else
+                                    .frame(minWidth: 28, minHeight: 28)
+                                    #endif
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text(revealPassword ? "Hide password" : "Show password", bundle: .vaultUI))
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 4)
+                        .frame(minHeight: 44)
+                        .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                        }
                         .frame(maxWidth: 320)
-                }
 
-                Button { submit() } label: {
-                    if isUnlocking {
-                        ProgressView().controlSize(.small)
-                            .frame(maxWidth: 260)
-                    } else {
-                        Text("Unlock", bundle: .vaultUI)
-                            .frame(maxWidth: 260)
+                        if let errorMessage {
+                            ErrorBannerView(message: errorMessage)
+                                .frame(maxWidth: 320)
+                        }
+
+                        Button { submit() } label: {
+                            if isUnlocking {
+                                ProgressView().controlSize(.small)
+                                    .frame(maxWidth: 260)
+                            } else {
+                                Text(submitTitleKey, bundle: .vaultUI)
+                                    .frame(maxWidth: 260)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .disabled(isUnlocking || password.isEmpty)
                     }
+                    .padding(VaultTokens.Spacing.xl)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .disabled(isUnlocking || password.isEmpty)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .padding(VaultTokens.Spacing.xl)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VaultTokens.Colors.groupedBackground)
             #if os(macOS)
             .frame(minWidth: 380, minHeight: 420)
@@ -1112,8 +1401,11 @@ private struct AutoFillMasterPasswordUnlockView: View {
                         unlockTask?.cancel()
                         unlockTask = nil
                         password = ""
+                        revealPassword = false
+                        didComplete = true
                         onCancel()
                     }
+                    .keyboardShortcut(.cancelAction)
                 }
             }
             .onAppear { isFocused = true }
@@ -1121,6 +1413,10 @@ private struct AutoFillMasterPasswordUnlockView: View {
                 unlockTask?.cancel()
                 unlockTask = nil
                 password = ""
+                revealPassword = false
+                if !didComplete {
+                    onCancel()
+                }
             }
         }
     }
@@ -1131,10 +1427,12 @@ private struct AutoFillMasterPasswordUnlockView: View {
         isUnlocking = true
         errorMessage = nil
         password = ""
+        revealPassword = false
         unlockTask?.cancel()
         unlockTask = Task { @MainActor in
             do {
                 try await onUnlock(candidate)
+                didComplete = true
                 unlockTask = nil
             } catch {
                 guard !Task.isCancelled else { return }

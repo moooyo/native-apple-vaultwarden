@@ -81,11 +81,14 @@ public enum VaultTokens: Sendable {
 
     /// Semantic status, secret syntax, and adaptive system colors (zero custom AccentColor).
     public enum Colors: Sendable {
-        // MARK: Semantic status (Weak/Fair = system orange, Good/Strong = system green)
-        public static let weak: Color = .orange
+        // MARK: Semantic status (Weak/Error = red, Fair/Warning = orange, Good/Strong/Success = green)
+        public static let weak: Color = .red
         public static let fair: Color = .orange
         public static let good: Color = .green
         public static let strong: Color = .green
+        public static let error: Color = .red
+        public static let warning: Color = .orange
+        public static let success: Color = .green
         public static let expiring: Color = .orange
         /// Fixed system orange for Pinned stars and Pinned sidebar item.
         public static let pinned: Color = .orange
@@ -94,6 +97,21 @@ public enum VaultTokens: Sendable {
         public static let secretLetter: Color = .primary
         public static let secretDigit: Color = .indigo
         public static let secretSymbol: Color = .pink
+
+        /// WCAG AA (>= 4.5:1) accessible orange text/icon foreground across Light and Dark modes.
+        public static func accessibleOrange(colorScheme: ColorScheme) -> Color {
+            colorScheme == .light ? Color(red: 0.72, green: 0.36, blue: 0.0) : .orange
+        }
+
+        /// WCAG AA (>= 4.5:1) accessible green text/icon foreground across Light and Dark modes.
+        public static func accessibleGreen(colorScheme: ColorScheme) -> Color {
+            colorScheme == .light ? Color(red: 0.08, green: 0.47, blue: 0.18) : .green
+        }
+
+        /// WCAG AA (>= 4.5:1) accessible digit tint for `ColoredSecretText` in Light and Dark modes.
+        public static func accessibleSecretDigit(colorScheme: ColorScheme) -> Color {
+            colorScheme == .dark ? Color(red: 0.56, green: 0.62, blue: 1.0) : .indigo
+        }
 
         /// Foreground on accent / colored solid fills: switches to black in Dark + Increased Contrast (9.76:1).
         public static func onFill(colorScheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {

@@ -224,6 +224,7 @@ struct TOTPQRCodeScannerSheet: UIViewControllerRepresentable {
         )
         let nav = UINavigationController(rootViewController: scanner)
         context.coordinator.scanner = scanner
+        context.coordinator.installFeedbackPill(on: scanner)
         context.coordinator.startTask = Task { @MainActor in
             guard !Task.isCancelled else { return }
             do { try scanner.startScanning() }
@@ -246,12 +247,84 @@ struct TOTPQRCodeScannerSheet: UIViewControllerRepresentable {
         let parent: TOTPQRCodeScannerSheet
         weak var scanner: DataScannerViewController?
         var startTask: Task<Void, Never>?
+        private var feedbackDismissTask: Task<Void, Never>?
+        private weak var feedbackPill: UIView?
+        private weak var feedbackLabel: UILabel?
+        private var lastInvalidPayload: String?
         private var finished = false
         init(parent: TOTPQRCodeScannerSheet) { self.parent = parent }
+
+        func installFeedbackPill(on scanner: DataScannerViewController) {
+            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+            blur.translatesAutoresizingMaskIntoConstraints = false
+            blur.layer.cornerRadius = 18
+            blur.layer.cornerCurve = .continuous
+            blur.clipsToBounds = true
+            blur.alpha = 0
+            blur.isUserInteractionEnabled = false
+
+            let icon = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill"))
+            icon.tintColor = .systemOrange
+            icon.contentMode = .scaleAspectFit
+            icon.setContentHuggingPriority(.required, for: .horizontal)
+            icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            let label = UILabel()
+            label.font = .preferredFont(forTextStyle: .footnote)
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .white
+            label.numberOfLines = 3
+            label.lineBreakMode = .byWordWrapping
+
+            let stack = UIStackView(arrangedSubviews: [icon, label])
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            stack.axis = .horizontal
+            stack.alignment = .center
+            stack.spacing = 8
+
+            blur.contentView.addSubview(stack)
+            scanner.overlayContainerView.addSubview(blur)
+
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 18),
+                icon.heightAnchor.constraint(equalToConstant: 18),
+                stack.topAnchor.constraint(equalTo: blur.contentView.topAnchor, constant: 10),
+                stack.bottomAnchor.constraint(equalTo: blur.contentView.bottomAnchor, constant: -10),
+                stack.leadingAnchor.constraint(equalTo: blur.contentView.leadingAnchor, constant: 14),
+                stack.trailingAnchor.constraint(equalTo: blur.contentView.trailingAnchor, constant: -14),
+                blur.centerXAnchor.constraint(equalTo: scanner.overlayContainerView.centerXAnchor),
+                blur.leadingAnchor.constraint(greaterThanOrEqualTo: scanner.overlayContainerView.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+                blur.trailingAnchor.constraint(lessThanOrEqualTo: scanner.overlayContainerView.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+                blur.bottomAnchor.constraint(equalTo: scanner.overlayContainerView.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+            ])
+
+            self.feedbackPill = blur
+            self.feedbackLabel = label
+        }
+
+        private func showTransientFeedback(_ message: String) {
+            guard let pill = feedbackPill, let label = feedbackLabel else { return }
+            label.text = message
+            feedbackDismissTask?.cancel()
+            UIAccessibility.post(notification: .announcement, argument: message)
+            UIView.animate(withDuration: 0.2) {
+                pill.alpha = 1
+            }
+            feedbackDismissTask = Task { @MainActor [weak self, weak pill] in
+                try? await Task.sleep(for: .seconds(3.0))
+                guard !Task.isCancelled, let self, let pill else { return }
+                self.lastInvalidPayload = nil
+                UIView.animate(withDuration: 0.25) {
+                    pill.alpha = 0
+                }
+            }
+        }
 
         func stopScanner() {
             startTask?.cancel()
             startTask = nil
+            feedbackDismissTask?.cancel()
+            feedbackDismissTask = nil
             scanner?.stopScanning()
         }
 
@@ -263,23 +336,57 @@ struct TOTPQRCodeScannerSheet: UIViewControllerRepresentable {
         }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems _: [RecognizedItem]) {
-            handle(addedItems, scanner: dataScanner)
+            handle(addedItems, scanner: dataScanner, forceReportInvalid: false)
         }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
-            handle([item], scanner: dataScanner)
+            handle([item], scanner: dataScanner, forceReportInvalid: true)
         }
 
-        private func handle(_ items: [RecognizedItem], scanner: DataScannerViewController) {
+        private func localizedMessage(for error: Error) -> String {
+            if let qrError = error as? TOTPQRCodeError {
+                switch qrError {
+                case .unsupportedQRPayload:
+                    return String(localized: "The QR code does not contain an otpauth:// or steam:// authenticator key.", bundle: .module)
+                case .invalidTOTPURI(let detail):
+                    return String(localized: "Invalid authenticator QR code: \(detail)", bundle: .module)
+                default:
+                    return qrError.localizedDescription
+                }
+            }
+            return error.localizedDescription
+        }
+
+        private func handle(
+            _ items: [RecognizedItem],
+            scanner: DataScannerViewController,
+            forceReportInvalid: Bool
+        ) {
             guard !finished else { return }
+            var firstError: (payload: String, error: Error)?
             for item in items {
                 guard case .barcode(let barcode) = item, let payload = barcode.payloadStringValue else { continue }
-                if let validated = try? TOTPQRCodeDecoder.validateScannedPayload(payload) {
+                do {
+                    let validated = try TOTPQRCodeDecoder.validateScannedPayload(payload)
                     finished = true
-                    scanner.stopScanning()
+                    stopScanner()
                     parent.onScanned(validated.uri)
                     return
+                } catch {
+                    if firstError == nil {
+                        firstError = (payload, error)
+                    }
                 }
+            }
+            if let invalid = firstError {
+                if forceReportInvalid || lastInvalidPayload != invalid.payload {
+                    lastInvalidPayload = invalid.payload
+                    showTransientFeedback(localizedMessage(for: invalid.error))
+                }
+            } else if forceReportInvalid {
+                showTransientFeedback(
+                    String(localized: "The QR code does not contain an otpauth:// or steam:// authenticator key.", bundle: .module)
+                )
             }
         }
     }

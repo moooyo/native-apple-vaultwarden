@@ -45,15 +45,21 @@ public struct LoginScreen: View {
         .sensoryFeedback(.success, trigger: authSuccessCount)
         .task {
             await viewModel.loadRecentServers()
+            applyInitialFocus()
+            await viewModel.requestInitialEmailCodeIfNeeded()
         }
         .onChange(of: viewModel.twoFactorChallenge != nil) { _, is2FA in
             if is2FA {
                 isPresentingHomelabSheet = false
                 isShowingMacHelp = false
                 emailCodeResent = false
-                focusedField = .twoFactorCode
+                if !viewModel.isWebAuthnTwoFactorActive {
+                    focusedField = .twoFactorCode
+                }
+                Task { await viewModel.requestInitialEmailCodeIfNeeded() }
             } else {
                 cancelActiveWebAuthn()
+                focusedField = .password
             }
         }
         .onChange(of: viewModel.twoFactorProvider) { oldProvider, newProvider in
@@ -62,9 +68,26 @@ public struct LoginScreen: View {
                 viewModel.twoFactorCode = ""
                 viewModel.errorMessage = nil
                 emailCodeResent = false
+                if newProvider != .webAuthn {
+                    focusedField = .twoFactorCode
+                }
+            }
+            if newProvider == .email {
+                Task { await viewModel.requestInitialEmailCodeIfNeeded() }
+            }
+        }
+        .onChange(of: viewModel.errorMessage) { _, newError in
+            if newError != nil,
+               viewModel.twoFactorChallenge != nil,
+               !viewModel.isWebAuthnTwoFactorActive,
+               viewModel.twoFactorCode.isEmpty {
+                focusedField = .twoFactorCode
             }
         }
         .onChange(of: viewModel.email) { _, _ in
+            hintSentForEmail = nil
+        }
+        .onChange(of: viewModel.serverURL) { _, _ in
             hintSentForEmail = nil
         }
         .alert(Text("Other Server", bundle: .module), isPresented: $isPresentingOtherServerAlert) {
@@ -79,10 +102,10 @@ public struct LoginScreen: View {
             }
             Button {
                 let trimmed = draftOtherServer.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    viewModel.selectServer(url: trimmed)
+                if !trimmed.isEmpty, viewModel.selectServer(url: trimmed) {
+                    draftOtherServer = ""
+                    isPresentingOtherServerAlert = false
                 }
-                draftOtherServer = ""
             } label: {
                 Text("Use", bundle: .module)
             }
@@ -205,6 +228,7 @@ public struct LoginScreen: View {
                         }
                         ForEach(viewModel.recentServers) { record in
                             Button {
+                                draftOtherServer = ""
                                 viewModel.selectServer(url: record.url)
                             } label: {
                                 if hasConfiguredServer && record.host.caseInsensitiveCompare(currentHost) == .orderedSame {
@@ -218,7 +242,9 @@ public struct LoginScreen: View {
                             Divider()
                         }
                         Button {
-                            draftOtherServer = ""
+                            if draftOtherServer.isEmpty {
+                                draftOtherServer = viewModel.serverURL
+                            }
                             isPresentingOtherServerAlert = true
                         } label: {
                             Text("Other Server…", bundle: .module)
@@ -242,6 +268,14 @@ public struct LoginScreen: View {
                                 .truncationMode(.middle)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                            if viewModel.hasHomelabOverrides {
+                                StatusPillBadge(
+                                    text: Text("Headers", bundle: .module),
+                                    systemImage: "network",
+                                    tint: .accentColor
+                                )
+                            }
+
                             Image(systemName: "chevron.up.chevron.down")
                                 .imageScale(.small)
                                 .foregroundStyle(Color.secondary.opacity(0.6))
@@ -251,7 +285,17 @@ public struct LoginScreen: View {
                     }
                     .tint(.primary)
                     .menuIndicator(.hidden)
-                    .accessibilityLabel(Text("Server: \(viewModel.serverHostDisplay)", bundle: .module))
+                    .accessibilityLabel(
+                        hasConfiguredServer
+                            ? Text("Server: \(viewModel.serverHostDisplay)", bundle: .module)
+                            : Text("Server: Not configured", bundle: .module)
+                    )
+                    .accessibilityValue(
+                        viewModel.hasHomelabOverrides
+                            ? Text("Custom headers active", bundle: .module)
+                            : Text("")
+                    )
+                    .accessibilityHint(Text("Choose a server or configure Homelab Networking", bundle: .module))
                     .accessibilityIdentifier("login-server-menu")
                 }
                 .padding(.horizontal, 16)
@@ -312,7 +356,10 @@ public struct LoginScreen: View {
                     .focused($focusedField, equals: .password)
                     .onSubmit { submit() }
 
-                    Button { showPassword.toggle() } label: {
+                    Button {
+                        showPassword.toggle()
+                        Task { @MainActor in focusedField = .password }
+                    } label: {
                         Image(systemName: showPassword ? "eye.slash" : "eye")
                             .foregroundStyle(Color.secondary)
                             .frame(width: 40, height: 44)
@@ -363,11 +410,11 @@ public struct LoginScreen: View {
                 } else {
                     Text("Get Master Password Hint", bundle: .module)
                         .font(.subheadline)
-                        .foregroundStyle(viewModel.isEmailValid ? Color.accentColor : Color(uiColor: .secondaryLabel))
+                        .foregroundStyle(canRequestPasswordHint ? Color.accentColor : Color(uiColor: .secondaryLabel))
                 }
             }
             .buttonStyle(.plain)
-            .disabled(!viewModel.isEmailValid || viewModel.isRequestingPasswordHint)
+            .disabled(!canRequestPasswordHint || viewModel.isRequestingPasswordHint)
             .frame(minHeight: 44)
             .padding(.top, 8)
         }
@@ -378,14 +425,7 @@ public struct LoginScreen: View {
         @Bindable var viewModel = viewModel
         let groupShape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
         let activeProvider = viewModel.twoFactorProvider ?? challenge.providers.first ?? .authenticator
-        let subtitle: String = switch activeProvider {
-        case .email:
-            String(localized: "Verification code sent to \(viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines))", bundle: .module)
-        case .webAuthn:
-            String(localized: "Use your security key or passkey to complete sign-in.", bundle: .module)
-        default:
-            String(localized: "Open your authenticator app and enter the 6-digit code", bundle: .module)
-        }
+        let subtitle = twoFactorSubtitle(for: activeProvider, viewModel: viewModel)
 
         VStack(spacing: 0) {
             Text("Two-Step Verification", bundle: .module)
@@ -401,6 +441,14 @@ public struct LoginScreen: View {
             if let error = viewModel.errorMessage {
                 ErrorBannerView(message: error)
                     .padding(.top, 14)
+            } else if viewModel.isWebAuthnTwoFactorActive && viewModel.activeWebAuthnChallenge == nil {
+                ErrorBannerView(
+                    message: String(
+                        localized: "Security key verification data was not provided by the server. Choose another verification method.",
+                        bundle: .module
+                    )
+                )
+                .padding(.top, 14)
             }
 
             if challenge.providers.count > 1 {
@@ -447,7 +495,7 @@ public struct LoginScreen: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .controlSize(.extraLarge)
-                .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
+                .disabled(isPerformingWebAuthn || viewModel.isSubmitting || viewModel.activeWebAuthnChallenge == nil)
                 .padding(.top, 20)
             } else {
                 if activeProvider == .authenticator || activeProvider == .email {
@@ -559,15 +607,7 @@ public struct LoginScreen: View {
                     .padding(.top, 16)
 
                 if is2FA {
-                    let sub: String = switch activeProvider {
-                    case .email:
-                        String(localized: "Verification code sent to \(viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines))", bundle: .module)
-                    case .webAuthn:
-                        String(localized: "Use your security key or passkey to complete sign-in.", bundle: .module)
-                    default:
-                        String(localized: "Open your authenticator app and enter the 6-digit code", bundle: .module)
-                    }
-                    Text(sub)
+                    Text(twoFactorSubtitle(for: activeProvider, viewModel: viewModel))
                         .font(VaultTokens.Typography.macBody)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -578,6 +618,15 @@ public struct LoginScreen: View {
                     ErrorBannerView(message: error)
                         .frame(width: 340)
                         .padding(.top, 12)
+                } else if is2FA && viewModel.isWebAuthnTwoFactorActive && viewModel.activeWebAuthnChallenge == nil {
+                    ErrorBannerView(
+                        message: String(
+                            localized: "Security key verification data was not provided by the server. Choose another verification method.",
+                            bundle: .module
+                        )
+                    )
+                    .frame(width: 340)
+                    .padding(.top, 12)
                 }
 
                 Group {
@@ -652,7 +701,7 @@ public struct LoginScreen: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .controlSize(.large)
-                    .disabled(isPerformingWebAuthn || viewModel.isSubmitting)
+                    .disabled(isPerformingWebAuthn || viewModel.isSubmitting || viewModel.activeWebAuthnChallenge == nil)
                     .keyboardShortcut(.defaultAction)
                 } else {
                     Button(action: submit) {
@@ -702,6 +751,21 @@ public struct LoginScreen: View {
                     .focused($focusedField, equals: .server)
                     .onSubmit { focusedField = .email }
 
+                if viewModel.hasHomelabOverrides {
+                    Button {
+                        isPresentingHomelabSheet = true
+                    } label: {
+                        StatusPillBadge(
+                            text: Text("Headers", bundle: .module),
+                            systemImage: "network",
+                            tint: .accentColor
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text("Custom HTTP headers active — click to edit Homelab Networking", bundle: .module))
+                    .accessibilityLabel(Text("Homelab Networking: custom headers active", bundle: .module))
+                }
+
                 Menu {
                     ForEach(viewModel.recentServers) { record in
                         Button {
@@ -741,7 +805,8 @@ public struct LoginScreen: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .accessibilityLabel(Text("Recent servers", bundle: .module))
+                .help(Text("Recent servers and Homelab Networking", bundle: .module))
+                .accessibilityLabel(Text("Recent servers and Homelab Networking", bundle: .module))
             }
             .padding(.leading, 14)
             .padding(.trailing, 8)
@@ -795,7 +860,10 @@ public struct LoginScreen: View {
                 .focused($focusedField, equals: .password)
                 .onSubmit { submit() }
 
-                Button { showPassword.toggle() } label: {
+                Button {
+                    showPassword.toggle()
+                    Task { @MainActor in focusedField = .password }
+                } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
@@ -825,12 +893,12 @@ public struct LoginScreen: View {
                     } else {
                         Text("Get Master Password Hint", bundle: .module)
                             .font(VaultTokens.Typography.macSubheadline)
-                            .foregroundStyle(viewModel.isEmailValid ? Color.accentColor : Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(canRequestPasswordHint ? Color.accentColor : Color(nsColor: .secondaryLabelColor))
                             .underline(color: VaultTokens.Colors.placeholderText)
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(!viewModel.isEmailValid || viewModel.isRequestingPasswordHint)
+                .disabled(!canRequestPasswordHint || viewModel.isRequestingPasswordHint)
             }
             .padding(.horizontal, 4)
         }
@@ -853,7 +921,7 @@ public struct LoginScreen: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 200)
+                .frame(minWidth: 220, maxWidth: 340)
             }
 
             if !viewModel.isWebAuthnTwoFactorActive {
@@ -928,6 +996,57 @@ public struct LoginScreen: View {
 
     // MARK: - Helpers & Actions
 
+    private var canRequestPasswordHint: Bool {
+        viewModel.isEmailValid && !viewModel.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func applyInitialFocus() {
+        guard focusedField == nil else { return }
+        if viewModel.twoFactorChallenge != nil {
+            if !viewModel.isWebAuthnTwoFactorActive {
+                focusedField = .twoFactorCode
+            }
+            return
+        }
+        let hasServer = !viewModel.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasEmail = !viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasServer && hasEmail {
+            focusedField = .password
+        } else if hasServer {
+            focusedField = .email
+        } else {
+            #if os(macOS)
+            focusedField = .server
+            #else
+            focusedField = .email
+            #endif
+        }
+    }
+
+    private func twoFactorSubtitle(for provider: TwoFactorProvider, viewModel: LoginViewModel) -> String {
+        switch provider {
+        case .email:
+            if viewModel.isRequestingEmailCode {
+                return String(localized: "Sending verification code…", bundle: .module)
+            }
+            let trimmedEmail = viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            if viewModel.emailCodeSentMessage != nil || viewModel.hasSentInitialEmailCode {
+                return String(localized: "Verification code sent to \(trimmedEmail)", bundle: .module)
+            }
+            return String(localized: "Send a verification code to \(trimmedEmail)", bundle: .module)
+        case .webAuthn:
+            return String(localized: "Use your security key or passkey to complete sign-in.", bundle: .module)
+        case .yubikey:
+            return String(localized: "Insert your YubiKey and tap it to enter a one-time passcode.", bundle: .module)
+        case .duo, .organizationDuo:
+            return String(localized: "Enter the verification code from Duo Mobile.", bundle: .module)
+        case .recoveryCode:
+            return String(localized: "Enter one of your two-step recovery codes.", bundle: .module)
+        default:
+            return String(localized: "Open your authenticator app and enter the 6-digit code", bundle: .module)
+        }
+    }
+
     private func providerShortLabel(_ provider: TwoFactorProvider) -> Text {
         switch provider {
         case .authenticator: Text("Authenticator", bundle: .module)
@@ -939,10 +1058,10 @@ public struct LoginScreen: View {
 
     private func sendPasswordHintDirectly() {
         let email = viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard viewModel.isEmailValid else { return }
+        guard canRequestPasswordHint else { return }
         Task {
             await viewModel.requestPasswordHint()
-            if viewModel.errorMessage == nil {
+            if viewModel.passwordHintMessage != nil {
                 hintSentForEmail = email
             }
         }
