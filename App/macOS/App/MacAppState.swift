@@ -175,6 +175,11 @@ final class MacAppState {
                 engine: result.engine
             )
             await result.engine.setSSHAgentManager(sshServer)
+            await result.engine.setAutoFillClipboardClearHandler { changeCount, lifetime in
+                Task { @MainActor in
+                    VaultClipboard.shared.trackExternalSecret(changeCount: changeCount, lifetime: lifetime)
+                }
+            }
 
             let store = VaultStore(engine: result.engine)
             await sshServer.setApprovalHandler { [weak store] request in

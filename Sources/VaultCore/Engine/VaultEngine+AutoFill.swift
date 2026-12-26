@@ -43,6 +43,17 @@ extension VaultEngine {
         }
     }
 
+    /// Asks the running macOS host app (when unlocked) to take ownership of an AutoFill-copied
+    /// secret on `NSPasteboard.general` and clear it after `lifetimeSeconds` or on vault lock.
+    @discardableResult
+    public func scheduleAutoFillClipboardClear(changeCount: Int, afterSeconds lifetimeSeconds: Int) async -> Bool {
+        guard configuration.mode == .autoFill, lifetimeSeconds > 0 else { return false }
+        return await autoFillSessionBridge.scheduleClipboardClear(
+            changeCount: changeCount,
+            lifetimeSeconds: lifetimeSeconds
+        )
+    }
+
     // MARK: - Memory Pressure
 
     public func handleMemoryWarning() async {

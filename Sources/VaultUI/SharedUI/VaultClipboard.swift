@@ -25,8 +25,9 @@ public final class VaultClipboard {
 
     private init() {}
 
-    public func copySecret(_ value: String, lifetime: TimeInterval?) {
-        guard !value.isEmpty else { return }
+    @discardableResult
+    public func copySecret(_ value: String, lifetime: TimeInterval?) -> Int? {
+        guard !value.isEmpty else { return nil }
         #if os(macOS)
         clearTask?.cancel()
         clearTask = nil
@@ -43,13 +44,8 @@ public final class VaultClipboard {
         pb.writeObjects([item])
         let recorded = pb.changeCount
         ownedChangeCount = recorded
-        if let lifetime, lifetime > 0 {
-            clearTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(lifetime))
-                guard !Task.isCancelled else { return }
-                self?.clearIfStillOwned(changeCount: recorded)
-            }
-        }
+        scheduleMacClear(changeCount: recorded, lifetime: lifetime)
+        return recorded
         #elseif os(iOS)
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         if let lifetime, lifetime > 0 {
@@ -57,9 +53,35 @@ public final class VaultClipboard {
         }
         let pb = UIPasteboard.general
         pb.setItems([[UTType.plainText.identifier: value]], options: options)
-        ownedChangeCount = pb.changeCount
+        let recorded = pb.changeCount
+        ownedChangeCount = recorded
+        return recorded
+        #else
+        return nil
         #endif
     }
+
+    #if os(macOS)
+    /// Adopts ownership of a secret written to `NSPasteboard.general` by the short-lived AutoFill
+    /// extension so the host app clears it after `lifetime` and immediately on vault lock / quit.
+    public func trackExternalSecret(changeCount: Int, lifetime: TimeInterval?) {
+        let pb = NSPasteboard.general
+        guard pb.changeCount == changeCount else { return }
+        clearTask?.cancel()
+        clearTask = nil
+        ownedChangeCount = changeCount
+        scheduleMacClear(changeCount: changeCount, lifetime: lifetime)
+    }
+
+    private func scheduleMacClear(changeCount: Int, lifetime: TimeInterval?) {
+        guard let lifetime, lifetime > 0 else { return }
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(lifetime))
+            guard !Task.isCancelled else { return }
+            self?.clearIfStillOwned(changeCount: changeCount)
+        }
+    }
+    #endif
 
     public func copyPlaintext(_ value: String) {
         guard !value.isEmpty else { return }

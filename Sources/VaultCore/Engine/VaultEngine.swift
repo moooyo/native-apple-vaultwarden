@@ -329,8 +329,14 @@ public actor VaultEngine {
         await autoFillSessionBridge.clearUnlockedSession(epoch: epoch)
     }
 
+    public func setAutoFillClipboardClearHandler(_ handler: (@Sendable (Int, TimeInterval) -> Void)?) {
+        guard configuration.mode == .app else { return }
+        autoFillSessionBridge.setClipboardClearHandler(handler)
+    }
+
     public func stopAutoFillSessionBridgeForTeardown() async {
         guard configuration.mode == .app else { return }
+        autoFillSessionBridge.setClipboardClearHandler(nil)
         await autoFillSessionBridge.stopForTeardown()
     }
 

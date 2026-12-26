@@ -1188,38 +1188,22 @@ public struct ItemDetailScreen: View {
     }
 
     private func notesCard(notes: String, isSecureNote: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
-        return Group {
-            #if os(macOS)
-            HStack(alignment: .top, spacing: 12) {
-                Text(isSecureNote ? "Content" : "Notes", bundle: .module)
-                    .font(VaultTokens.Typography.macBody)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 88, alignment: .leading)
-                Text(notes)
-                    .font(VaultTokens.Typography.macBody)
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        let labelString = isSecureNote
+            ? String(localized: "Content", bundle: .module)
+            : String(localized: "Notes", bundle: .module)
+        return NotesDetailCard(
+            notes: notes,
+            isSecureNote: isSecureNote,
+            onCopy: {
+                store.copyPlaintext(
+                    notes,
+                    label: labelString,
+                    cipherID: cipherID,
+                    isSensitive: true,
+                    showToast: false
+                )
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            #else
-            VStack(alignment: .leading, spacing: 4) {
-                Text(isSecureNote ? "Content" : "Notes", bundle: .module)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Text(notes)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            #endif
-        }
-        .detailCardSurface(shape)
+        )
     }
 
     private func customFieldsCard(fields: [PlaintextField], actions: DetailRowActions) -> some View {
@@ -1742,6 +1726,90 @@ public struct ItemDetailScreen: View {
                 guard !Task.isCancelled else { return }
                 store.errorMessage = VaultCoreError.map(error).localizedDescription
             }
+        }
+    }
+}
+
+private struct NotesDetailCard: View {
+    @Environment(\.vaultDetailResetToken) private var detailResetToken
+    let notes: String
+    let isSecureNote: Bool
+    let onCopy: () -> Void
+
+    @State private var isCopied = false
+    @State private var copyTrigger = 0
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
+        return Group {
+            #if os(macOS)
+            HStack(alignment: .top, spacing: 12) {
+                Text(isSecureNote ? "Content" : "Notes", bundle: .module)
+                    .font(VaultTokens.Typography.macBody)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+                Text(notes)
+                    .font(VaultTokens.Typography.macBody)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                copyButton
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            #else
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(isSecureNote ? "Content" : "Notes", bundle: .module)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    copyButton
+                }
+                Text(notes)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            #endif
+        }
+        .detailCardSurface(shape)
+        .sensoryFeedback(.success, trigger: copyTrigger)
+        .onChange(of: detailResetToken) { _, _ in
+            isCopied = false
+        }
+    }
+
+    @ViewBuilder
+    private var copyButton: some View {
+        if isCopied {
+            InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+        } else {
+            Button {
+                onCopy()
+                copyTrigger &+= 1
+                isCopied = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 11))
+                    Text("Copy", bundle: .module)
+                        .font(.system(size: 12))
+                }
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                #if !os(macOS)
+                .padding(.vertical, 4)
+                .padding(.leading, 8)
+                .contentShape(Rectangle())
+                #endif
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Copy", bundle: .module))
+            .accessibilityHint(Text("Copies to clipboard", bundle: .module))
         }
     }
 }
