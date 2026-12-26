@@ -3,6 +3,46 @@ import VaultBase
 
 /// Direct-network AutoFill operations on the unified `VaultEngine` (used by `OpenVaultAutoFill.appex`).
 extension VaultEngine {
+    // MARK: - Host Session Reuse
+
+    /// Attempts to unlock an `.autoFill` engine by reusing the host app's active unlocked session
+    /// (in-memory App Group Unix socket IPC on macOS; bounded Keychain session on iOS/iPadOS).
+    /// Returns `true` if unlocked without user interaction, or `false` when the caller should fall
+    /// back to Secure Enclave biometric / Master Password unlock.
+    @discardableResult
+    public func unlockFromHostSession() async -> Bool {
+        guard configuration.mode == .autoFill else { return false }
+        if isUnlocked { return true }
+
+        let startEpoch = epoch
+        guard let account = try? await database.loadAccount() else { return false }
+        let currentPolicy = await policy()
+        guard epoch == startEpoch else { return false }
+
+        guard let userKey = await autoFillSessionBridge.fetchUnlockedUserKey(
+            for: account,
+            policy: currentPolicy
+        ) else {
+            return false
+        }
+
+        guard epoch == startEpoch,
+              let currentAccount = try? await database.loadAccount(),
+              currentAccount.id == account.id,
+              currentAccount.serverURL == account.serverURL,
+              currentAccount.protectedUserKey == account.protectedUserKey else {
+            userKey.erase()
+            return false
+        }
+
+        do {
+            try await installUnlockedState(account: currentAccount, userKey: userKey, initialGrant: nil)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - Memory Pressure
 
     public func handleMemoryWarning() async {

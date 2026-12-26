@@ -47,7 +47,8 @@ public enum HostContainerBootstrap {
         mode: VaultEngine.Mode = .app,
         appGroupID: String? = OpenVaultConstants.configuredAppGroupID,
         failWhenConfiguredAppGroupUnavailable: Bool = true,
-        identityPublisher: (any CredentialIdentityPublishing)? = nil
+        identityPublisher: (any CredentialIdentityPublishing)? = nil,
+        autoFillSessionBridge: (any AutoFillSessionBridging)? = nil
     ) throws -> Result {
         let resolved = try resolveContainerURL(
             appGroupID: appGroupID,
@@ -68,10 +69,25 @@ public enum HostContainerBootstrap {
         let publisher: any CredentialIdentityPublishing = identityPublisher
             ?? (mode == .app && hasSignedGroup ? SystemCredentialIdentityPublisher() : NoopCredentialIdentityPublisher())
 
+        let sessionBridge: any AutoFillSessionBridging = autoFillSessionBridge ?? {
+            guard hasSignedGroup else { return NoopAutoFillSessionBridge() }
+            #if os(macOS)
+            let socketPath = containerURL
+                .appendingPathComponent(OpenVaultConstants.autoFillSessionSocketFilename)
+                .path
+            return MacAutoFillSessionBridge(socketPath: socketPath)
+            #elseif os(iOS)
+            return KeychainAutoFillSessionBridge(keychain: keychain)
+            #else
+            return NoopAutoFillSessionBridge()
+            #endif
+        }()
+
         let engine = VaultEngine(
             database: database,
             keychain: keychain,
             identityPublisher: publisher,
+            autoFillSessionBridge: sessionBridge,
             configuration: VaultEngine.Configuration(
                 mode: mode,
                 device: device,

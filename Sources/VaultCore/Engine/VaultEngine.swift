@@ -42,6 +42,7 @@ public actor VaultEngine {
     public nonisolated let database: VaultDatabase
     public nonisolated let keychain: KeychainStore
     public nonisolated let identityPublisher: any CredentialIdentityPublishing
+    public nonisolated let autoFillSessionBridge: any AutoFillSessionBridging
     public nonisolated let configuration: Configuration
 
     var sshAgentManager: any SSHAgentManaging
@@ -81,6 +82,7 @@ public actor VaultEngine {
         keychain: KeychainStore = .unavailable(),
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshAgentManager: any SSHAgentManaging = NoopSSHAgentManager(),
+        autoFillSessionBridge: any AutoFillSessionBridging = NoopAutoFillSessionBridge(),
         configuration: Configuration = Configuration()
     ) {
         ProcessHardening.disableCoreDumps()
@@ -88,6 +90,7 @@ public actor VaultEngine {
         self.keychain = keychain
         self.identityPublisher = identityPublisher
         self.sshAgentManager = sshAgentManager
+        self.autoFillSessionBridge = autoFillSessionBridge
         self.configuration = configuration
     }
 
@@ -195,12 +198,23 @@ public actor VaultEngine {
     @discardableResult
     public func updatePolicy(_ update: @Sendable (inout CorePolicySnapshot) -> Void) async throws -> CorePolicySnapshot {
         try await withSerialBarrier {
-            let (_, _, expectedEpoch) = try requireUnlocked()
+            let (account, userKey, expectedEpoch) = try requireUnlocked()
             var current = try await database.loadPolicy()
             try requireEpoch(expectedEpoch)
             update(&current)
             try await database.savePolicy(current)
             try requireEpoch(expectedEpoch)
+            if configuration.mode == .app {
+                let keyCopy = userKey.isolatedCopy()
+                defer { keyCopy.erase() }
+                await autoFillSessionBridge.updateUnlockedSessionPolicy(
+                    current,
+                    account: account,
+                    userKey: keyCopy,
+                    epoch: expectedEpoch
+                )
+                try requireEpoch(expectedEpoch)
+            }
             emit(.policyChanged(current))
             if configuration.mode == .app {
                 restartBackgroundSyncLoopIfEnabled(policy: current)
@@ -290,6 +304,33 @@ public actor VaultEngine {
     public func stopSSHAgentForTeardown() async {
         await sshAgentManager.stopForTeardown()
         sshAgentManager = NoopSSHAgentManager()
+    }
+
+    public func refreshAutoFillHostSessionActivity() async {
+        guard configuration.mode == .app,
+              let (account, userKey, expectedEpoch) = try? requireUnlocked() else {
+            return
+        }
+        let currentPolicy = await policy()
+        guard (try? requireEpoch(expectedEpoch)) != nil else { return }
+        let keyCopy = userKey.isolatedCopy()
+        defer { keyCopy.erase() }
+        await autoFillSessionBridge.refreshUnlockedSessionActivity(
+            account: account,
+            userKey: keyCopy,
+            policy: currentPolicy,
+            epoch: expectedEpoch
+        )
+    }
+
+    public func clearAutoFillHostSession() async {
+        guard configuration.mode == .app else { return }
+        await autoFillSessionBridge.clearUnlockedSession(epoch: epoch)
+    }
+
+    public func stopAutoFillSessionBridgeForTeardown() async {
+        guard configuration.mode == .app else { return }
+        await autoFillSessionBridge.stopForTeardown()
     }
 
     public func pauseBackgroundWork() {

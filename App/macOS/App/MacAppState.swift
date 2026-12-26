@@ -193,6 +193,9 @@ final class MacAppState {
             // `store` to SwiftUI so the root router mounts directly in its real phase without
             // flashing `.signedOut` (LoginScreen) or bouncing the window size on launch.
             await store.bootstrap()
+            if !store.isUnlocked {
+                await result.engine.clearAutoFillHostSession()
+            }
 
             self.database = result.database
             self.engine = result.engine
@@ -226,6 +229,7 @@ final class MacAppState {
         MacSSHApprovalCoordinator.shared.cancelActivePrompt()
         VaultClipboard.shared.clearIfOwned()
         await engine?.lock()
+        await engine?.stopAutoFillSessionBridgeForTeardown()
         await database?.closeConnection()
         await engine?.stopSSHAgentForTeardown()
     }
