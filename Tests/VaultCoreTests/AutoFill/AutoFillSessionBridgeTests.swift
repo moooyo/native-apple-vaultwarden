@@ -139,7 +139,7 @@ struct AutoFillSessionBridgeTests {
 
     @Test("macOS bridge rejects unauthorized peers, account/key mismatches, stale epochs, and symlinks")
     func macOSBridgeSecurityBoundaries() async throws {
-        let dir = try TempTestDirectory.make(prefix: "ov-mac-sec")
+        let dir = try TempTestDirectory.make(prefix: "ov-s")
         defer { TempTestDirectory.remove(dir) }
 
         let userKey = try SymmetricCryptoKey.random()
@@ -155,7 +155,7 @@ struct AutoFillSessionBridgeTests {
         let policy = CorePolicySnapshot()
 
         // 1. Peer authorizer denial blocks key disclosure.
-        let deniedSocket = dir.appendingPathComponent("denied.sock").path
+        let deniedSocket = dir.appendingPathComponent("d.sock").path
         let deniedServer = MacAutoFillSessionBridge(socketPath: deniedSocket, peerAuthorizer: { _ in false })
         let client = MacAutoFillSessionBridge(socketPath: deniedSocket, peerAuthorizer: { _ in true })
         await deniedServer.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 1)
@@ -163,7 +163,7 @@ struct AutoFillSessionBridgeTests {
         await deniedServer.stopForTeardown()
 
         // 2. Account ID and protectedUserKey mismatch rejected; stale epoch publish ignored after clear.
-        let okSocket = dir.appendingPathComponent("ok.sock").path
+        let okSocket = dir.appendingPathComponent("o.sock").path
         let server = MacAutoFillSessionBridge(socketPath: okSocket, peerAuthorizer: { _ in true })
         let okClient = MacAutoFillSessionBridge(socketPath: okSocket, peerAuthorizer: { _ in true })
         await server.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 5)
@@ -189,13 +189,65 @@ struct AutoFillSessionBridgeTests {
         // 3. Symlink at socket path is never overwritten or followed.
         let targetFile = dir.appendingPathComponent("real-file.txt")
         try Data("keep".utf8).write(to: targetFile)
-        let linkPath = dir.appendingPathComponent("link.sock").path
+        let linkPath = dir.appendingPathComponent("l.sock").path
         try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: targetFile.path)
         let linkBridge = MacAutoFillSessionBridge(socketPath: linkPath, peerAuthorizer: { _ in true })
         await linkBridge.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 1)
         #expect(try Data(contentsOf: targetFile) == Data("keep".utf8))
         #expect(await linkBridge.fetchUnlockedUserKey(for: account, policy: policy) == nil)
         await linkBridge.stopForTeardown()
+    }
+
+    @Test("macOS bridge hands off AutoFill clipboard auto-clear to unlocked host app and rejects unauthorized peers")
+    func macOSBridgeClipboardClearHandoff() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-c")
+        defer { TempTestDirectory.remove(dir) }
+
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let account = StoredAccount(
+            id: "acct-clip",
+            email: "alice@example.com",
+            serverURL: "https://vault.test.example",
+            kdfConfig: .pbkdf2(iterations: 5_000),
+            protectedUserKey: "2.aXY=|Y3Q=|bWFj"
+        )
+        let policy = CorePolicySnapshot()
+
+        let recorded = Mutex<(changeCount: Int, lifetime: TimeInterval)?>(nil)
+        let socketPath = dir.appendingPathComponent("c.sock").path
+        let hostBridge = MacAutoFillSessionBridge(socketPath: socketPath, peerAuthorizer: { _ in true })
+        hostBridge.setClipboardClearHandler { changeCount, lifetime in
+            recorded.withLock { $0 = (changeCount, lifetime) }
+        }
+        let clientBridge = MacAutoFillSessionBridge(socketPath: socketPath, peerAuthorizer: { _ in true })
+
+        // While host is locked, clipboard handoff returns false.
+        #expect(await clientBridge.scheduleClipboardClear(changeCount: 42, lifetimeSeconds: 30) == false)
+        #expect(recorded.withLock { $0 } == nil)
+
+        // When host is unlocked, authorized AutoFill client schedules cleanup cleanly.
+        await hostBridge.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 1)
+        #expect(await clientBridge.scheduleClipboardClear(changeCount: 42, lifetimeSeconds: 30) == true)
+        let received = try #require(recorded.withLock { $0 })
+        #expect(received.changeCount == 42)
+        #expect(received.lifetime == 30)
+
+        await hostBridge.clearUnlockedSession(epoch: 2)
+        #expect(await clientBridge.scheduleClipboardClear(changeCount: 43, lifetimeSeconds: 30) == false)
+        await hostBridge.stopForTeardown()
+
+        // Unauthorized peer is rejected before invoking the clipboard clear handler.
+        let deniedRecorded = Mutex<Bool>(false)
+        let deniedPath = dir.appendingPathComponent("d.sock").path
+        let deniedHost = MacAutoFillSessionBridge(socketPath: deniedPath, peerAuthorizer: { _ in false })
+        deniedHost.setClipboardClearHandler { _, _ in deniedRecorded.withLock { $0 = true } }
+        let deniedClient = MacAutoFillSessionBridge(socketPath: deniedPath, peerAuthorizer: { _ in true })
+        await deniedHost.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 1)
+        #expect(await deniedClient.scheduleClipboardClear(changeCount: 99, lifetimeSeconds: 30) == false)
+        #expect(deniedRecorded.withLock { $0 } == false)
+        await deniedHost.stopForTeardown()
     }
     #endif
 

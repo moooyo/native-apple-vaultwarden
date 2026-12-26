@@ -687,12 +687,20 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         if let otp = filled.totpCode {
             #if os(iOS)
             let lifetime: TimeInterval? = policy.clipboardClearSeconds > 0 ? TimeInterval(policy.clipboardClearSeconds) : nil
-            #else
-            // On macOS, the AutoFill XPC extension terminates right after `completeRequest`, so an
-            // in-process timer cannot clear `NSPasteboard` later; rely on concealed/transient/local-only markers.
-            let lifetime: TimeInterval? = nil
-            #endif
             VaultClipboard.shared.copySecret(otp, lifetime: lifetime)
+            #else
+            // On macOS, the AutoFill XPC extension terminates right after `completeRequest`.
+            // Hand off pasteboard ownership to the running host app so it clears the TOTP after
+            // `clipboardClearSeconds` (and immediately on vault lock), while still marking
+            // `.currentHostOnly` / Concealed / Transient as defense-in-depth.
+            if let changeCount = VaultClipboard.shared.copySecret(otp, lifetime: nil),
+               policy.clipboardClearSeconds > 0 {
+                _ = await engine.scheduleAutoFillClipboardClear(
+                    changeCount: changeCount,
+                    afterSeconds: policy.clipboardClearSeconds
+                )
+            }
+            #endif
         }
         let credential = ASPasswordCredential(user: filled.username, password: filled.password)
         await finishAndComplete { context in

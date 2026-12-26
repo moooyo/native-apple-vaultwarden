@@ -47,7 +47,22 @@ public protocol AutoFillSessionBridging: Sendable {
         policy: CorePolicySnapshot
     ) async -> SymmetricCryptoKey?
 
+    func setClipboardClearHandler(_ handler: (@Sendable (Int, TimeInterval) -> Void)?)
+
+    func scheduleClipboardClear(changeCount: Int, lifetimeSeconds: Int) async -> Bool
+
     func stopForTeardown() async
+}
+
+public extension AutoFillSessionBridging {
+    func setClipboardClearHandler(_ handler: (@Sendable (Int, TimeInterval) -> Void)?) {
+        _ = handler
+    }
+
+    func scheduleClipboardClear(changeCount: Int, lifetimeSeconds: Int) async -> Bool {
+        _ = (changeCount, lifetimeSeconds)
+        return false
+    }
 }
 
 public struct NoopAutoFillSessionBridge: AutoFillSessionBridging {
@@ -411,9 +426,12 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
     private static let logger = Logger(subsystem: "dev.moooyo.openvault", category: "MacAutoFillSessionBridge")
     private static let magic: [UInt8] = Array("OVAF".utf8)
     private static let version: UInt8 = 1
+    private static let opcodeFetchUserKey: UInt8 = 0x01
+    private static let opcodeScheduleClipboardClear: UInt8 = 0x02
     private static let statusOK: UInt8 = 0x00
     private static let statusDenied: UInt8 = 0x01
     private static let ioTimeoutMilliseconds: Int32 = 500
+    private static let maxClipboardLifetimeSeconds: UInt32 = 86_400
 
     private struct ActiveSession: Sendable {
         let accountID: String
@@ -424,6 +442,7 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
     private struct SessionState: Sendable {
         var latestEpoch: UInt64 = 0
         var activeSession: ActiveSession?
+        var clipboardClearHandler: (@Sendable (Int, TimeInterval) -> Void)?
     }
 
     private struct BoundSocketIdentity: Equatable, Sendable {
@@ -568,6 +587,28 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         }
     }
 
+    public func setClipboardClearHandler(_ handler: (@Sendable (Int, TimeInterval) -> Void)?) {
+        sessionState.withLock { state in
+            state.clipboardClearHandler = handler
+        }
+    }
+
+    public func scheduleClipboardClear(changeCount: Int, lifetimeSeconds: Int) async -> Bool {
+        guard lifetimeSeconds > 0 else { return false }
+        let clampedLifetime = UInt32(min(UInt64(lifetimeSeconds), UInt64(Self.maxClipboardLifetimeSeconds)))
+        let path = self.socketPath
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let ok = Self.performClientScheduleClipboardClear(
+                    socketPath: path,
+                    changeCount: Int64(changeCount),
+                    lifetimeSeconds: clampedLifetime
+                )
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
     // MARK: - Extension Client
 
     public func fetchUnlockedUserKey(
@@ -664,14 +705,31 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
             return
         }
 
-        // Request header: magic(4) + version(1) + accountIDLen(2) = 7 bytes.
-        guard let header = Self.readExact(7, from: clientFD) else { return }
-        var headerOffset = 0
-        guard let magicBytes = AutoFillSessionCodec.readSlice(count: 4, from: header, at: &headerOffset),
+        // Common request prefix: magic(4) + version(1) + opcode(1) = 6 bytes.
+        guard let prefix = Self.readExact(6, from: clientFD) else { return }
+        var prefixOffset = 0
+        guard let magicBytes = AutoFillSessionCodec.readSlice(count: 4, from: prefix, at: &prefixOffset),
               Array(magicBytes) == Self.magic,
-              let ver = AutoFillSessionCodec.readBigEndian(UInt8.self, from: header, at: &headerOffset),
+              let ver = AutoFillSessionCodec.readBigEndian(UInt8.self, from: prefix, at: &prefixOffset),
               ver == Self.version,
-              let idLen = AutoFillSessionCodec.readBigEndian(UInt16.self, from: header, at: &headerOffset),
+              let opcode = AutoFillSessionCodec.readBigEndian(UInt8.self, from: prefix, at: &prefixOffset) else {
+            return
+        }
+
+        switch opcode {
+        case Self.opcodeFetchUserKey:
+            handleFetchUserKey(on: clientFD)
+        case Self.opcodeScheduleClipboardClear:
+            handleScheduleClipboardClear(on: clientFD)
+        default:
+            _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
+        }
+    }
+
+    private func handleFetchUserKey(on clientFD: Int32) {
+        guard let lenBytes = Self.readExact(2, from: clientFD) else { return }
+        var lenOffset = 0
+        guard let idLen = AutoFillSessionCodec.readBigEndian(UInt16.self, from: lenBytes, at: &lenOffset),
               idLen > 0,
               Int(idLen) <= AutoFillSessionCodec.maxAccountIDBytes else {
             return
@@ -718,13 +776,32 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         _ = Self.writeExact(response, to: clientFD)
     }
 
+    private func handleScheduleClipboardClear(on clientFD: Int32) {
+        // Payload: changeCount(Int64, 8B) + lifetimeSeconds(UInt32, 4B) = 12 bytes.
+        guard let payload = Self.readExact(12, from: clientFD) else { return }
+        var offset = 0
+        guard let changeCount = AutoFillSessionCodec.readBigEndian(Int64.self, from: payload, at: &offset),
+              let lifetimeSeconds = AutoFillSessionCodec.readBigEndian(UInt32.self, from: payload, at: &offset),
+              lifetimeSeconds > 0,
+              lifetimeSeconds <= Self.maxClipboardLifetimeSeconds else {
+            _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
+            return
+        }
+        let handler = sessionState.withLock { state -> (@Sendable (Int, TimeInterval) -> Void)? in
+            guard state.activeSession != nil else { return nil }
+            return state.clipboardClearHandler
+        }
+        guard let handler else {
+            _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
+            return
+        }
+        handler(Int(changeCount), TimeInterval(lifetimeSeconds))
+        _ = Self.writeExact(Data([Self.statusOK]), to: clientFD)
+    }
+
     // MARK: - Client Fetch Implementation
 
-    private static func performClientFetch(
-        socketPath: String,
-        accountIDBytes: Data,
-        protectedUserKeyHash: Data
-    ) -> SymmetricCryptoKey? {
+    private static func connectVerifiedClientSocket(at socketPath: String) -> Int32? {
         var st = stat()
         guard Darwin.lstat(socketPath, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFSOCK,
@@ -735,7 +812,6 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
         configureBlockingSocket(fd, timeoutMilliseconds: ioTimeoutMilliseconds)
 
         let connectRC = withUnsafePointer(to: &addr) { ptr in
@@ -743,19 +819,34 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard connectRC == 0 else { return nil }
+        guard connectRC == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
 
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
         guard getpeereid(fd, &peerUID, &peerGID) == 0,
               peerUID == geteuid() else {
+            Darwin.close(fd)
             return nil
         }
+        return fd
+    }
+
+    private static func performClientFetch(
+        socketPath: String,
+        accountIDBytes: Data,
+        protectedUserKeyHash: Data
+    ) -> SymmetricCryptoKey? {
+        guard let fd = connectVerifiedClientSocket(at: socketPath) else { return nil }
+        defer { Darwin.close(fd) }
 
         var request = Data()
-        request.reserveCapacity(7 + accountIDBytes.count + AutoFillSessionCodec.hashLength)
+        request.reserveCapacity(8 + accountIDBytes.count + AutoFillSessionCodec.hashLength)
         request.append(contentsOf: magic)
         request.append(version)
+        request.append(opcodeFetchUserKey)
         AutoFillSessionCodec.appendBigEndian(UInt16(accountIDBytes.count), to: &request)
         request.append(accountIDBytes)
         request.append(protectedUserKeyHash)
@@ -770,6 +861,30 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
 
         guard AutoFillSessionCodec.isNonZeroUserKey(keyBytes) else { return nil }
         return try? SymmetricCryptoKey(combined: keyBytes)
+    }
+
+    private static func performClientScheduleClipboardClear(
+        socketPath: String,
+        changeCount: Int64,
+        lifetimeSeconds: UInt32
+    ) -> Bool {
+        guard let fd = connectVerifiedClientSocket(at: socketPath) else { return false }
+        defer { Darwin.close(fd) }
+
+        var request = Data()
+        request.reserveCapacity(18)
+        request.append(contentsOf: magic)
+        request.append(version)
+        request.append(opcodeScheduleClipboardClear)
+        AutoFillSessionCodec.appendBigEndian(changeCount, to: &request)
+        AutoFillSessionCodec.appendBigEndian(lifetimeSeconds, to: &request)
+
+        guard writeExact(request, to: fd),
+              let statusFrame = readExact(1, from: fd),
+              statusFrame.first == statusOK else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Kernel Audit-Token & Code-Signing Peer Authentication

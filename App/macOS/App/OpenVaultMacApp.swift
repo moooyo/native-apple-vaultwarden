@@ -439,12 +439,34 @@ private struct MacSettingsHostView: View {
     }
 }
 
-private struct MacWindowAccessor: NSViewRepresentable {
+struct MacWindowAccessor: NSViewRepresentable {
     let onWindowChange: @MainActor (NSWindow?) -> Void
 
-    func makeNSView(context: Context) -> NSView { NSView() }
+    final class ProbeView: NSView {
+        var onMoveToWindow: ((NSWindow?) -> Void)?
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onMoveToWindow?(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onMoveToWindow = { window in
+            DispatchQueue.main.async {
+                onWindowChange(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.onMoveToWindow = { window in
+            DispatchQueue.main.async {
+                onWindowChange(window)
+            }
+        }
         DispatchQueue.main.async {
             onWindowChange(nsView.window)
         }

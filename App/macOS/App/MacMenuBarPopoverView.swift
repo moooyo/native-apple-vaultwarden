@@ -17,6 +17,11 @@ struct MacMenuBarPopoverView: View {
             onGenerateAndCopyPassword: { appState.generateAndCopyPassword(showToast: false) },
             onOpenMainWindow: openMainWindow
         )
+        .background(MacWindowAccessor { window in
+            if let window, window.sharingType != .none {
+                window.sharingType = .none
+            }
+        })
         .onAppear {
             guard store.isUnlocked else { return }
             Task { _ = await store.engine.reloadFromDatabaseIfStale() }
