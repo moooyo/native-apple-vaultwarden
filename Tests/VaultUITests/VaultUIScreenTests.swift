@@ -732,6 +732,88 @@ struct VaultUIScreenTests {
         }
         #expect(locked)
     }
+
+    @Test("macOS Security settings split lockOnSleep and lockOnScreenLock independently and reflect .onSleep auto-lock")
+    func macSecuritySplitSleepAndScreenLockToggles() async throws {
+        func waitUntilLocked(_ store: VaultStore) async -> Bool {
+            for _ in 0..<40 {
+                if !store.isUnlocked { return true }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            return !store.isUnlocked
+        }
+
+        // Toggle state helper: `.onSleep` forces the sleep toggle ON and disabled without mutating stored `lockOnSleep`.
+        var policy = CorePolicySnapshot(autoLockPolicy: .onSleep, lockOnSleep: false, lockOnScreenLock: false)
+        let forcedState = SettingsScreen.macLockOnSleepToggleState(for: policy)
+        #expect(forcedState.isOn == true)
+        #expect(forcedState.isForcedByAutoLock == true)
+
+        policy.autoLockPolicy = .minutes(15)
+        let offState = SettingsScreen.macLockOnSleepToggleState(for: policy)
+        #expect(offState.isOn == false)
+        #expect(offState.isForcedByAutoLock == false)
+
+        policy.lockOnSleep = true
+        let onState = SettingsScreen.macLockOnSleepToggleState(for: policy)
+        #expect(onState.isOn == true)
+        #expect(onState.isForcedByAutoLock == false)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-mac-split-lock-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        let workspaceCenter = NotificationCenter()
+        let distributedCenter = NotificationCenter()
+        let coordinator = SessionTimeoutCoordinator(store: store)
+        let adapter = MacSystemActivityAdapter(
+            coordinator: coordinator,
+            workspaceNotificationCenter: workspaceCenter,
+            appNotificationCenter: NotificationCenter(),
+            distributedNotificationCenter: distributedCenter,
+            installLocalEventMonitor: false
+        )
+        adapter.start()
+        defer { adapter.stop() }
+
+        // Scenario A: Auto-Lock = On System Sleep, lockOnScreenLock = false -> screen lock must NOT lock vault; system sleep MUST lock.
+        await store.updatePolicy {
+            $0.autoLockPolicy = .onSleep
+            $0.lockOnSleep = true
+            $0.lockOnScreenLock = false
+            $0.timeoutAction = .lock
+        }
+        #expect(store.policy.lockOnSleep == true)
+        #expect(store.policy.lockOnScreenLock == false)
+        _ = SettingsScreen(store: store)
+
+        distributedCenter.post(name: MacSystemActivityAdapter.screenLockedNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(store.isUnlocked)
+
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(await waitUntilLocked(store))
+
+        // Scenario B: Auto-Lock = 15 min, lockOnSleep = false, lockOnScreenLock = true -> system sleep must NOT lock; screen lock MUST lock.
+        try await store.unlockWithPassword(Self.fixturePassword)
+        await store.updatePolicy {
+            $0.autoLockPolicy = .minutes(15)
+            $0.lockOnSleep = false
+            $0.lockOnScreenLock = true
+        }
+        #expect(store.policy.lockOnSleep == false)
+        #expect(store.policy.lockOnScreenLock == true)
+        _ = SettingsScreen(store: store)
+
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(store.isUnlocked)
+
+        distributedCenter.post(name: MacSystemActivityAdapter.screenLockedNotification, object: nil)
+        #expect(await waitUntilLocked(store))
+    }
     #endif
 
     @Test("SessionTimeoutCoordinator start() after stop() preserves lastActivityAt while unlocked")

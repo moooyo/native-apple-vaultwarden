@@ -549,6 +549,24 @@ struct MacDesignWalkthroughTests {
             try await snap("Mac-13-Settings", size: CGSize(width: 680, height: 520)) {
                 SettingsScreen(store: store, onLock: {}, onSignOut: {})
             }
+            let savedSecurityPolicy = store.policy
+            await store.updatePolicy {
+                $0.autoLockPolicy = .minutes(15)
+                $0.lockOnSleep = true
+                $0.lockOnScreenLock = false
+            }
+            try await snap("Mac-13b-Settings-Security", size: CGSize(width: 680, height: 340)) {
+                SettingsScreen(store: store, onLock: {}, onSignOut: {}).macSecuritySettingsForm
+            }
+            await store.updatePolicy {
+                $0.autoLockPolicy = .onSleep
+                $0.lockOnSleep = true
+                $0.lockOnScreenLock = false
+            }
+            try await snap("Mac-13c-Settings-Security-OnSleep", size: CGSize(width: 680, height: 360)) {
+                SettingsScreen(store: store, onLock: {}, onSignOut: {}).macSecuritySettingsForm
+            }
+            await store.updatePolicy { $0 = savedSecurityPolicy }
             try await snap("Mac-14-Import", size: CGSize(width: 560, height: 264)) {
                 MacImportSheet(store: store, onDismiss: {})
             }
