@@ -96,6 +96,7 @@ extension VaultEngine {
 
         // Invalidate AutoFill caches so updated logins and equivalent domains take effect immediately.
         cachedAutoFillLoginItems = nil
+        cachedAutoFillPasskeyItems = nil
         rawEquivalentDomainGroups = equivalentDomains
         didBuildEquivalentMatcher = false
         equivalentMatcher = EquivalentDomainMatcher()

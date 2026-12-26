@@ -778,4 +778,68 @@ struct AutoFillEngineTests {
         #expect(idnMatch?.cipherID == "c-idn")
         #expect(idnMatch?.title == "München")
     }
+
+    @Test("Passkey candidates and search strictly exclude password-only logins and SSH key items")
+    func passkeyQueriesExcludeNonPasskeyAndSSHKeyItems() async throws {
+        let (dir, db, _, engine, userKey) = try await makeFixture()
+        defer { TempTestDirectory.remove(dir); userKey.erase() }
+
+        let pkKey = try CredentialKey.generate(algorithm: .es256)
+        let pkCredID = try SecureRandom.bytes(16)
+        let passkeyLogin = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "alice",
+                uris: [PlaintextUri(uri: "https://example.com")],
+                passkeys: [PlaintextPasskey(
+                    credentialID: Base64URL.encode(pkCredID),
+                    keyValue: Base64URL.encode(pkKey.pkcs8Representation),
+                    rpID: "example.com",
+                    userName: "alice"
+                )]
+            )),
+            name: "Example Passkey"
+        )
+        let passwordOnlyLogin = PlaintextCipher(
+            body: .login(PlaintextLogin(
+                username: "root",
+                password: "ssh-password",
+                uris: [PlaintextUri(uri: "https://example.com")]
+            )),
+            name: "Example SSH Login"
+        )
+        let sshKeyCipher = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(
+                privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----",
+                publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey example",
+                keyFingerprint: "SHA256:mock"
+            )),
+            name: "Example SSH Key"
+        )
+
+        let req1 = try VaultCrypto.encryptCipher(passkeyLogin, using: userKey)
+        let req2 = try VaultCrypto.encryptCipher(passwordOnlyLogin, using: userKey)
+        let req3 = try VaultCrypto.encryptCipher(sshKeyCipher, using: userKey)
+
+        try await db.saveVaultSync(
+            ciphers: [
+                CipherResponse(id: "pk-only", type: .login, name: req1.name, login: req1.login, key: req1.key, revisionDate: Date()),
+                CipherResponse(id: "pw-only", type: .login, name: req2.name, login: req2.login, key: req2.key, revisionDate: Date()),
+                CipherResponse(id: "ssh-key", type: .sshKey, name: req3.name, sshKey: req3.sshKey, key: req3.key, revisionDate: Date()),
+            ],
+            folders: [],
+            equivalentDomains: []
+        )
+
+        _ = try await engine.unlockWithBiometrics()
+
+        let matched = try await engine.candidates(forDomains: ["example.com"], kind: .passkey)
+        #expect(matched.count == 1)
+        #expect(matched[0].cipherID == "pk-only")
+        #expect(matched[0].kind == .passkey)
+
+        let searched = try await engine.searchCandidates(query: "", kind: .passkey, rpID: "example.com")
+        #expect(searched.count == 1)
+        #expect(searched[0].cipherID == "pk-only")
+        #expect(searched[0].kind == .passkey)
+    }
 }

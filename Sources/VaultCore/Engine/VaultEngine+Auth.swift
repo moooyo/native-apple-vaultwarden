@@ -437,6 +437,7 @@ extension VaultEngine {
         cachedFolders.removeAll()
         cachedSends.removeAll()
         cachedAutoFillLoginItems = nil
+        cachedAutoFillPasskeyItems = nil
         didLoadAutoFillLocalState = false
         rawEquivalentDomainGroups = []
         didBuildEquivalentMatcher = false
@@ -514,6 +515,7 @@ extension VaultEngine {
         unlockedAccount = account
         pendingInitialGrant = initialGrant
         cachedAutoFillLoginItems = nil
+        cachedAutoFillPasskeyItems = nil
         didLoadAutoFillLocalState = false
         rawEquivalentDomainGroups = []
         didBuildEquivalentMatcher = false

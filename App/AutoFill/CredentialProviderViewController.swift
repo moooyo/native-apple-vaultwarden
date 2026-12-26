@@ -303,12 +303,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         for serviceIdentifiers: [ASCredentialServiceIdentifier],
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
-        // Never pollute passkey RP ID lookup with `serviceIdentifiers`; keep `serviceIdentifiers`
-        // strictly for hybrid password candidates (falling back to the RP ID if none were provided).
-        let serviceDomains = serviceIdentifiers.map(\.identifier)
-        let passwordDomains = serviceDomains.isEmpty ? [requestParameters.relyingPartyIdentifier] : serviceDomains
+        // Passkey-initiated pickers strictly list matching passkeys for the requested RP ID
+        // without mixing in non-passkey password items.
+        _ = serviceIdentifiers
         preparePicker(
-            domains: passwordDomains,
+            domains: [requestParameters.relyingPartyIdentifier],
             displayDomain: requestParameters.relyingPartyIdentifier,
             kind: .passkey,
             passkeyParams: requestParameters
@@ -428,17 +427,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 if let params = self.activePasskeyParams, self.pickerModel.kind == .passkey {
                     let rpID = params.relyingPartyIdentifier
                     let allowed = params.allowedCredentials
-                    if !searchAll && query.isEmpty {
-                        let rawPasskeys = try await engine.candidates(forDomains: [rpID], kind: .passkey)
-                        let passkeys = Self.filterAllowedPasskeys(rawPasskeys, allowedCredentials: allowed)
-                        let passwords = try await engine.candidates(forDomains: self.activeDomains, kind: .password)
-                        results = passkeys + passwords
+                    let rawPasskeys: [CredentialCandidate]
+                    if query.isEmpty {
+                        rawPasskeys = try await engine.candidates(forDomains: [rpID], kind: .passkey)
                     } else {
-                        let rawPasskeys = try await engine.searchCandidates(query: query, kind: .passkey, rpID: rpID)
-                        let passkeys = Self.filterAllowedPasskeys(rawPasskeys, allowedCredentials: allowed)
-                        let passwords = try await engine.searchCandidates(query: query, kind: .password, rpID: nil)
-                        results = passkeys + passwords
+                        rawPasskeys = try await engine.searchCandidates(query: query, kind: .passkey, rpID: rpID)
                     }
+                    results = Self.filterAllowedPasskeys(rawPasskeys, allowedCredentials: allowed)
                 } else if !searchAll && query.isEmpty {
                     if self.activeDomains.isEmpty {
                         results = try await engine.searchCandidates(query: "", kind: self.pickerModel.kind, rpID: nil)
