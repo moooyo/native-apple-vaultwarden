@@ -425,6 +425,7 @@ extension VaultEngine {
 
     public func lock() async {
         epoch &+= 1
+        let lockEpoch = epoch
         pauseBackgroundWork()
         invalidateAPIClient()
 
@@ -444,6 +445,9 @@ extension VaultEngine {
         didLoadRecentUse = false
         projectionRevision &+= 1
 
+        if configuration.mode == .app {
+            await autoFillSessionBridge.clearUnlockedSession(epoch: lockEpoch)
+        }
         await sshAgentManager.clearApprovals()
         await database.closeConnection()
         emit(.sessionChanged)
@@ -495,7 +499,7 @@ extension VaultEngine {
         }
     }
 
-    private func installUnlockedState(
+    func installUnlockedState(
         account: StoredAccount,
         userKey: SymmetricCryptoKey,
         initialGrant: AccessGrant?
@@ -531,6 +535,17 @@ extension VaultEngine {
 
         let currentPolicy = await policy()
         try requireEpoch(targetEpoch)
+
+        let sessionKeyCopy = userKey.isolatedCopy()
+        defer { sessionKeyCopy.erase() }
+        await autoFillSessionBridge.publishUnlockedSession(
+            account: account,
+            userKey: sessionKeyCopy,
+            policy: currentPolicy,
+            epoch: targetEpoch
+        )
+        try requireEpoch(targetEpoch)
+
         restartBackgroundSyncLoopIfEnabled(policy: currentPolicy)
         emit(.sessionChanged)
         emit(.vaultChanged)

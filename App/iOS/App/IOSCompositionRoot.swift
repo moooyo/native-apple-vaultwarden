@@ -52,6 +52,8 @@ final class IOSCompositionRoot {
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var protectedDataObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var lastHostSessionRefreshAt: ContinuousClock.Instant?
+    @ObservationIgnored private var hostSessionRefreshTask: Task<Void, Never>?
 
     init() {
         protectedDataObserver = NotificationCenter.default.addObserver(
@@ -201,10 +203,15 @@ final class IOSCompositionRoot {
         needsEngineResume = true
         // Stop every timer/stream BEFORE suspending SQLite so nothing can reopen the file handle
         // while iOS suspends the process (`0xdead10cc` prevention).
+        hostSessionRefreshTask?.cancel()
+        hostSessionRefreshTask = nil
+        lastHostSessionRefreshAt = nil
         timeoutCoordinator?.stop()
         await engine?.pauseBackgroundWork()
         await timeoutCoordinator?.handleSystemEvent(event)
-        if store?.isUnlocked != true {
+        if store?.isUnlocked == true {
+            await engine?.refreshAutoFillHostSessionActivity()
+        } else {
             VaultClipboard.shared.clearIfOwned()
         }
         store?.suspendForBackground()
@@ -243,6 +250,7 @@ final class IOSCompositionRoot {
 
         if needsEngineResume {
             if store.isUnlocked {
+                await engine.refreshAutoFillHostSessionActivity()
                 await engine.resumeBackgroundWork()
             } else if case .locked = store.phase {
                 await store.refreshSyncStatus()
@@ -254,11 +262,25 @@ final class IOSCompositionRoot {
     // MARK: - Unlocked Session Housekeeping
 
     func clearUnlockedViewModels() {
+        hostSessionRefreshTask?.cancel()
+        hostSessionRefreshTask = nil
+        lastHostSessionRefreshAt = nil
         VaultClipboard.shared.clearIfOwned()
     }
 
     func recordUserActivity() {
         timeoutCoordinator?.recordUserActivity()
+        guard currentPhase == .active, let store, let engine, store.isUnlocked else { return }
+        let now = ContinuousClock.now
+        if let last = lastHostSessionRefreshAt, now - last < .seconds(30) {
+            return
+        }
+        lastHostSessionRefreshAt = now
+        hostSessionRefreshTask?.cancel()
+        hostSessionRefreshTask = Task { [weak engine] in
+            guard !Task.isCancelled, let engine else { return }
+            await engine.refreshAutoFillHostSessionActivity()
+        }
     }
 
     // MARK: - Private Bootstrap Implementation
@@ -286,6 +308,9 @@ final class IOSCompositionRoot {
             // `store` so the root router mounts directly in its real phase without flashing
             // `.signedOut` -> `.locked` on launch.
             await store.bootstrap()
+            if !store.isUnlocked {
+                await engine.clearAutoFillHostSession()
+            }
 
             self.database = bootstrapped.database
             self.engine = engine

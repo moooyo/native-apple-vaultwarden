@@ -99,7 +99,32 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
         resetRequestLifecycle()
-        cancel(code: .userInteractionRequired)
+        runTask { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try self.ensureEngine()
+                guard await engine.unlockFromHostSession() else {
+                    guard !Task.isCancelled, !self.isTornDown else { return }
+                    self.cancel(code: .userInteractionRequired)
+                    return
+                }
+                guard !Task.isCancelled, !self.isTornDown else { return }
+                try await self.fulfillCredentialRequest(credentialRequest, using: engine, domainLabel: nil)
+            } catch {
+                guard !Task.isCancelled, !self.isTornDown else { return }
+                if let af = error as? AutoFillError,
+                   af == .itemNotFound || af == .domainMismatch || af == .repromptRequired {
+                    await SystemCredentialIdentityPublisher.removeStaleBestEffort(credentialRequest.credentialIdentity)
+                    self.cancel(for: error)
+                    return
+                }
+                if (error as? AutoFillError) == .locked || (error as? VaultCoreError) == .locked {
+                    self.cancel(code: .userInteractionRequired)
+                    return
+                }
+                self.cancel(for: error)
+            }
+        }
     }
 
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
@@ -127,49 +152,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     reason: String(localized: "Authenticate to fill your credential.", bundle: .vaultUI)
                 )
                 guard !Task.isCancelled, !self.isTornDown else { return }
-
-                switch credentialRequest {
-                case let req as ASPasswordCredentialRequest:
-                    guard let id = req.credentialIdentity as? ASPasswordCredentialIdentity,
-                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
-                        throw AutoFillError.itemNotFound
-                    }
-                    let policy = await engine.policy()
-                    try await self.completePasswordFill(
-                        engine: engine,
-                        cipherID: cipherID,
-                        expectedDomains: [id.serviceIdentifier.identifier],
-                        policy: policy
-                    )
-
-                case let req as ASPasskeyCredentialRequest:
-                    guard let id = req.credentialIdentity as? ASPasskeyCredentialIdentity,
-                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
-                        throw AutoFillError.invalidCredentialMaterial
-                    }
-                    self.presentUnlocking(domain: domainLabel)
-                    try await self.completePasskeyAssertion(
-                        engine: engine,
-                        cipherID: cipherID,
-                        credentialID: id.credentialID,
-                        rpID: id.relyingPartyIdentifier,
-                        clientDataHash: req.clientDataHash
-                    )
-
-                case let req as ASOneTimeCodeCredentialRequest:
-                    guard let id = req.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
-                          let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
-                        throw AutoFillError.itemNotFound
-                    }
-                    try await self.completeTOTPFill(
-                        engine: engine,
-                        cipherID: cipherID,
-                        expectedDomains: [id.serviceIdentifier.identifier]
-                    )
-
-                default:
-                    throw AutoFillError.invalidCredentialMaterial
-                }
+                try await self.fulfillCredentialRequest(credentialRequest, using: engine, domainLabel: domainLabel)
             } catch {
                 guard !Task.isCancelled, !self.isTornDown else { return }
                 if let af = error as? AutoFillError,
@@ -178,6 +161,57 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 }
                 self.cancel(for: error)
             }
+        }
+    }
+
+    private func fulfillCredentialRequest(
+        _ credentialRequest: any ASCredentialRequest,
+        using engine: VaultEngine,
+        domainLabel: String?
+    ) async throws {
+        switch credentialRequest {
+        case let req as ASPasswordCredentialRequest:
+            guard let id = req.credentialIdentity as? ASPasswordCredentialIdentity,
+                  let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                throw AutoFillError.itemNotFound
+            }
+            let policy = await engine.policy()
+            try await completePasswordFill(
+                engine: engine,
+                cipherID: cipherID,
+                expectedDomains: [id.serviceIdentifier.identifier],
+                policy: policy
+            )
+
+        case let req as ASPasskeyCredentialRequest:
+            guard let id = req.credentialIdentity as? ASPasskeyCredentialIdentity,
+                  let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                throw AutoFillError.invalidCredentialMaterial
+            }
+            if let domainLabel {
+                presentUnlocking(domain: domainLabel)
+            }
+            try await completePasskeyAssertion(
+                engine: engine,
+                cipherID: cipherID,
+                credentialID: id.credentialID,
+                rpID: id.relyingPartyIdentifier,
+                clientDataHash: req.clientDataHash
+            )
+
+        case let req as ASOneTimeCodeCredentialRequest:
+            guard let id = req.credentialIdentity as? ASOneTimeCodeCredentialIdentity,
+                  let cipherID = id.recordIdentifier, !cipherID.isEmpty else {
+                throw AutoFillError.itemNotFound
+            }
+            try await completeTOTPFill(
+                engine: engine,
+                cipherID: cipherID,
+                expectedDomains: [id.serviceIdentifier.identifier]
+            )
+
+        default:
+            throw AutoFillError.invalidCredentialMaterial
         }
     }
 
@@ -319,7 +353,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             guard let self else { return }
             do {
                 let engine = try self.ensureEngine()
-                if await engine.isUnlocked {
+                var unlocked = await engine.isUnlocked
+                if !unlocked {
+                    unlocked = await engine.unlockFromHostSession()
+                }
+                if unlocked {
                     guard !Task.isCancelled, !self.isTornDown else { return }
                     self.pickerModel.canUnlock = false
                     self.handleSearch(query: "", searchAll: false)
@@ -736,12 +774,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         return bootstrapped.engine
     }
 
-    /// Unlocks via biometrics when enrolled and available, automatically falling back to an interactive
-    /// Master Password prompt when biometrics is disabled, unavailable, invalidated, or fails.
+    /// Unlocks via the active host session when available, falling back to biometrics and finally
+    /// an interactive Master Password prompt when the host app is locked or biometrics fails.
     private func unlockEngineWithFallback(domain: String, reason: String) async throws -> VaultEngine {
         guard !isTornDown else { throw AutoFillError.cancelled }
         if let engine, await engine.isUnlocked { return engine }
         let activeEngine = try ensureEngine()
+        if await activeEngine.unlockFromHostSession() {
+            return activeEngine
+        }
         var initialError: String?
 
         if await activeEngine.isBiometricUnlockAvailable() {

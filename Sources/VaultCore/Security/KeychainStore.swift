@@ -681,6 +681,7 @@ public final class KeychainStore: Sendable {
         try? await removeSecret(item: OpenVaultConstants.KeychainItem.refreshToken)
         try? await removeSecret(item: OpenVaultConstants.KeychainItem.rememberedDevice)
         try? await removeSecret(item: OpenVaultConstants.KeychainItem.homelabHeaders)
+        try? await removeSecret(item: OpenVaultConstants.KeychainItem.autoFillSessionKey)
     }
 
     // MARK: - Biometric Unlock (Fixed Secure Enclave Key Tag)

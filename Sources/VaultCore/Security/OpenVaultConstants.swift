@@ -65,7 +65,13 @@ public enum OpenVaultConstants {
         public static let homelabHeaders = "openvault.homelab-headers"
         public static let biometricWrappedKey = "openvault.biometric-userkey"
         public static let biometricSEKeyTag = "openvault.biometric-sekey"
+        public static let autoFillSessionKey = "openvault.autofill-session"
     }
+
+    #if os(macOS)
+    /// Short filename for the in-memory App Group AutoFill IPC socket (`sun_path` <= 104 bytes).
+    public static let autoFillSessionSocketFilename = "af.sock"
+    #endif
 
     public enum Preference {
         /// Thread-safe per Apple Foundation documentation (`NSUserDefaults`).
