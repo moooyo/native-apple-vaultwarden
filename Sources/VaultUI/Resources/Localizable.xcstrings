@@ -1148,6 +1148,22 @@
         }
       }
     },
+    "Always enabled when Auto-Lock is set to On System Sleep.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always enabled when Auto-Lock is set to On System Sleep."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动锁定设为「系统睡眠时」时始终开启。"
+          }
+        }
+      }
+    },
     "Another process is already listening on `~/.bitwarden-ssh-agent.sock`; skipped to avoid conflict.": {
       "localizations": {
         "en": {
@@ -6001,12 +6017,34 @@
         }
       }
     },
-    "Lock immediately when Mac sleeps or locks screen": {
+    "Lock immediately when Mac sleeps": {
       "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lock immediately when Mac sleeps"
+          }
+        },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 睡眠或锁屏时立即锁定"
+            "value": "系统睡眠时立即锁定"
+          }
+        }
+      }
+    },
+    "Lock immediately when screen locks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lock immediately when screen locks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁屏时立即锁定"
           }
         }
       }

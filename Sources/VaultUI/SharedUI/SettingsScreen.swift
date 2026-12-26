@@ -736,6 +736,82 @@ public struct SettingsScreen: View {
     // MARK: - macOS Native 6-Tab Settings Window (`Mac-Settings.dc.html`)
 
     #if os(macOS)
+    internal static func macLockOnSleepToggleState(for policy: CorePolicySnapshot) -> (isOn: Bool, isForcedByAutoLock: Bool) {
+        let forced = policy.autoLockPolicy == .onSleep
+        return (isOn: forced || policy.lockOnSleep, isForcedByAutoLock: forced)
+    }
+
+    internal var macSecuritySettingsForm: some View {
+        let unlocked = store.isUnlocked
+        let sleepToggleState = Self.macLockOnSleepToggleState(for: store.policy)
+        return Form {
+            Toggle(isOn: biometricToggleBinding) {
+                Text("Unlock with Touch ID", bundle: .module)
+            }
+            .disabled(!unlocked || isUpdatingBiometrics)
+
+            Picker(selection: Binding(
+                get: { store.policy.autoLockPolicy },
+                set: { val in
+                    guard store.isUnlocked else { return }
+                    Task { await store.updatePolicy { $0.autoLockPolicy = val } }
+                }
+            )) {
+                ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
+            } label: {
+                Text("Auto-Lock", bundle: .module)
+            }
+            .disabled(!unlocked)
+
+            Toggle(isOn: Binding(
+                get: { sleepToggleState.isOn },
+                set: { val in
+                    guard store.isUnlocked, !sleepToggleState.isForcedByAutoLock else { return }
+                    Task { await store.updatePolicy { $0.lockOnSleep = val } }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lock immediately when Mac sleeps", bundle: .module)
+                        .foregroundStyle(sleepToggleState.isForcedByAutoLock ? .secondary : .primary)
+                    if sleepToggleState.isForcedByAutoLock {
+                        Text("Always enabled when Auto-Lock is set to On System Sleep.", bundle: .module)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(!unlocked || sleepToggleState.isForcedByAutoLock)
+
+            Toggle(isOn: Binding(
+                get: { store.policy.lockOnScreenLock },
+                set: { val in
+                    guard store.isUnlocked else { return }
+                    Task { await store.updatePolicy { $0.lockOnScreenLock = val } }
+                }
+            )) {
+                Text("Lock immediately when screen locks", bundle: .module)
+            }
+            .disabled(!unlocked)
+
+            Toggle(isOn: Binding(
+                get: { store.policy.globalLockHotKeyEnabled },
+                set: { val in
+                    guard store.isUnlocked else { return }
+                    Task { await store.updatePolicy { $0.globalLockHotKeyEnabled = val } }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Global Lock Shortcut (⇧⌘L)", bundle: .module)
+                    Text("Lock OpenVault from any app using Shift-Command-L.", bundle: .module)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!unlocked)
+        }
+        .formStyle(.grouped)
+    }
+
     private var macSettingsTabView: some View {
         let unlocked = store.isUnlocked
         return VStack(spacing: 0) {
@@ -822,59 +898,8 @@ public struct SettingsScreen: View {
                 .tabItem { Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") } }
 
                 // 3. Security
-                Form {
-                    Toggle(isOn: biometricToggleBinding) {
-                        Text("Unlock with Touch ID", bundle: .module)
-                    }
-                    .disabled(!unlocked || isUpdatingBiometrics)
-
-                    Picker(selection: Binding(
-                        get: { store.policy.autoLockPolicy },
-                        set: { val in
-                            guard store.isUnlocked else { return }
-                            Task { await store.updatePolicy { $0.autoLockPolicy = val } }
-                        }
-                    )) {
-                        ForEach(AutoLockPolicy.macPresets, id: \.self) { p in p.labelText.tag(p) }
-                    } label: {
-                        Text("Auto-Lock", bundle: .module)
-                    }
-                    .disabled(!unlocked)
-
-                    Toggle(isOn: Binding(
-                        get: { store.policy.lockOnSleep && store.policy.lockOnScreenLock },
-                        set: { val in
-                            guard store.isUnlocked else { return }
-                            Task {
-                                await store.updatePolicy {
-                                    $0.lockOnSleep = val
-                                    $0.lockOnScreenLock = val
-                                }
-                            }
-                        }
-                    )) {
-                        Text("Lock immediately when Mac sleeps or locks screen", bundle: .module)
-                    }
-                    .disabled(!unlocked)
-
-                    Toggle(isOn: Binding(
-                        get: { store.policy.globalLockHotKeyEnabled },
-                        set: { val in
-                            guard store.isUnlocked else { return }
-                            Task { await store.updatePolicy { $0.globalLockHotKeyEnabled = val } }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Global Lock Shortcut (⇧⌘L)", bundle: .module)
-                            Text("Lock OpenVault from any app using Shift-Command-L.", bundle: .module)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .disabled(!unlocked)
-                }
-                .formStyle(.grouped)
-                .tabItem { Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") } }
+                macSecuritySettingsForm
+                    .tabItem { Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") } }
 
                 // 4. Sync
                 Form {
