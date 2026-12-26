@@ -616,6 +616,122 @@ struct VaultUIScreenTests {
         #expect(staleResult == false)
         #expect(copied.count == 2)
     }
+
+    @Test("MacSystemActivityAdapter ignores display-only sleep and screensaver start, locking only on true system sleep or screen lock")
+    func macSystemActivityAdapterSleepAndScreenLockSemantics() async throws {
+        func waitUntilLocked(_ store: VaultStore) async -> Bool {
+            for _ in 0..<40 {
+                if !store.isUnlocked { return true }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            return !store.isUnlocked
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-mac-activity-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        await store.updatePolicy { policy in
+            policy.autoLockPolicy = .onSleep
+            policy.lockOnSleep = true
+            policy.lockOnScreenLock = true
+            policy.timeoutAction = .lock
+        }
+
+        let workspaceCenter = NotificationCenter()
+        let appCenter = NotificationCenter()
+        let distributedCenter = NotificationCenter()
+        let coordinator = SessionTimeoutCoordinator(store: store)
+        let adapter = MacSystemActivityAdapter(
+            coordinator: coordinator,
+            workspaceNotificationCenter: workspaceCenter,
+            appNotificationCenter: appCenter,
+            distributedNotificationCenter: distributedCenter,
+            installLocalEventMonitor: false
+        )
+        adapter.start()
+        defer { adapter.stop() }
+
+        // Display-only sleep (e.g. `pmset displaysleepnow` / closed-lid awake utilities) must NOT trigger `.sleep`.
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(store.isUnlocked)
+
+        // Screen saver start without a true lock must NOT trigger `.screenLock`.
+        distributedCenter.post(name: Notification.Name("com.apple.screensaver.didstart"), object: nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(store.isUnlocked)
+
+        // Genuine system sleep (`willSleepNotification`) MUST lock.
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(await waitUntilLocked(store))
+
+        // Genuine screen lock (`com.apple.screenIsLocked`) MUST lock.
+        try await store.unlockWithPassword(Self.fixturePassword)
+        #expect(store.isUnlocked)
+        distributedCenter.post(name: MacSystemActivityAdapter.screenLockedNotification, object: nil)
+        #expect(await waitUntilLocked(store))
+
+        // Fast user switching (`sessionDidResignActiveNotification`) MUST lock.
+        try await store.unlockWithPassword(Self.fixturePassword)
+        #expect(store.isUnlocked)
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        #expect(await waitUntilLocked(store))
+    }
+
+    @Test("MacSystemActivityAdapter screensDidWakeNotification evaluates elapsed idle timeout")
+    func macSystemActivityAdapterScreensDidWakeEvaluatesIdleTimeout() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: ContinuousClock.Instant = .now
+            func now() -> ContinuousClock.Instant { lock.withLock { current } }
+            func advance(by duration: Duration) { lock.withLock { current = current.advanced(by: duration) } }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-mac-wake-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = try await makeUnlockedStore(rootDir: root)
+        await store.updatePolicy { policy in
+            policy.autoLockPolicy = .minutes(5)
+            policy.lockOnSleep = true
+            policy.lockOnScreenLock = true
+            policy.timeoutAction = .lock
+        }
+
+        let clock = FakeClock()
+        let workspaceCenter = NotificationCenter()
+        let coordinator = SessionTimeoutCoordinator(store: store, now: { clock.now() })
+        let adapter = MacSystemActivityAdapter(
+            coordinator: coordinator,
+            workspaceNotificationCenter: workspaceCenter,
+            appNotificationCenter: NotificationCenter(),
+            distributedNotificationCenter: NotificationCenter(),
+            installLocalEventMonitor: false
+        )
+        adapter.start()
+        defer { adapter.stop() }
+        coordinator.recordUserActivity()
+
+        // Display sleeps and wakes after 2 minutes: still below 5-minute idle timeout.
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        clock.advance(by: .seconds(120))
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(store.isUnlocked)
+
+        // Advance past 5-minute idle timeout and wake display: catch-up idle evaluation MUST lock.
+        clock.advance(by: .seconds(200))
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        var locked = false
+        for _ in 0..<40 {
+            if !store.isUnlocked { locked = true; break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(locked)
+    }
     #endif
 
     @Test("SessionTimeoutCoordinator start() after stop() preserves lastActivityAt while unlocked")
