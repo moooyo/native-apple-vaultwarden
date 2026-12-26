@@ -23,7 +23,7 @@ public enum TOTPAlgorithm: String, Sendable, Equatable, Hashable, CaseIterable, 
 }
 
 /// Errors thrown when parsing a TOTP secret or URI.
-public enum TOTPError: Error, Equatable, Sendable {
+public enum TOTPError: Error, LocalizedError, Equatable, Sendable {
     case emptyInput
     case invalidURI
     case unsupportedScheme(String)
@@ -34,6 +34,29 @@ public enum TOTPError: Error, Equatable, Sendable {
     case invalidDigits(Int)
     case invalidPeriod(Int)
     case invalidParameter(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyInput:
+            return "Authenticator key is empty."
+        case .invalidURI:
+            return "Invalid otpauth:// URI format."
+        case .unsupportedScheme(let scheme):
+            return "Unsupported URI scheme \"\(scheme)\". Expected otpauth:// or steam://."
+        case .missingSecret, .emptySecret:
+            return "Authenticator URI is missing a secret key."
+        case .invalidSecret:
+            return "Secret must contain valid Base32 characters (A–Z, 2–7)."
+        case .unsupportedAlgorithm(let algorithm):
+            return "Unsupported TOTP algorithm \"\(algorithm)\"."
+        case .invalidDigits(let digits):
+            return "Unsupported code length (\(digits) digits)."
+        case .invalidPeriod(let period):
+            return "Unsupported refresh period (\(period) seconds)."
+        case .invalidParameter(let name):
+            return "Invalid TOTP parameter \"\(name)\"."
+        }
+    }
 }
 
 /// Parsed configuration for generating time-based (TOTP) or Steam Guard one-time passwords.

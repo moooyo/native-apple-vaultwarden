@@ -23,6 +23,13 @@ enum IOSDestination: Hashable {
         case .vault, .codes, .send, .generator, .account: false
         }
     }
+
+    var isVaultDestination: Bool {
+        switch self {
+        case .vault, .type, .folder, .unfiled, .archived, .trashed: true
+        case .codes, .send, .generator, .account: false
+        }
+    }
 }
 
 struct IOSUnlockedWorkspace: View {
@@ -32,6 +39,9 @@ struct IOSUnlockedWorkspace: View {
     let onActivity: () -> Void
 
     @State private var selectedTab: IOSDestination = .vault
+    @State private var vaultPath: [IOSVaultRoute] = []
+    @State private var vaultActiveChip: IOSVaultFilterChip = .all
+    @State private var userSelectedItemByDestination: [IOSDestination: String] = [:]
     @State private var editSheetToken: EditSheetToken?
     @State private var deferredEditTask: Task<Void, Never>?
 
@@ -82,6 +92,12 @@ struct IOSUnlockedWorkspace: View {
             scopedQuery: scopedQuery,
             forcedTitleKey: forcedTitleKey,
             forcedVerbatimTitle: forcedVerbatimTitle,
+            externalPath: destination == .vault ? $vaultPath : nil,
+            externalActiveChip: destination == .vault ? $vaultActiveChip : nil,
+            onSelectDestination: destination == .vault ? { selectedTab = $0 } : nil,
+            onUserSelectedItem: { itemID in
+                userSelectedItemByDestination[destination] = itemID
+            },
             onPresentEdit: { presentEdit($0) },
             onActivity: onActivity
         )
@@ -102,11 +118,32 @@ struct IOSUnlockedWorkspace: View {
                     .tabBarMinimizeBehavior(.never)
             }
         }
-        .onChange(of: selectedTab) { _, _ in
+        .onChange(of: selectedTab) { oldTab, _ in
             onActivity()
+            userSelectedItemByDestination[oldTab] = nil
         }
         .onChange(of: horizontalSizeClass) { _, newClass in
             if newClass != .regular, selectedTab.isSidebarOnly {
+                let selectedItem = userSelectedItemByDestination[selectedTab]
+                switch selectedTab {
+                case .folder(let fid):
+                    vaultActiveChip = .all
+                    vaultPath = selectedItem.map { [.folder(fid), .item($0)] } ?? [.folder(fid)]
+                case .unfiled:
+                    vaultActiveChip = .all
+                    vaultPath = selectedItem.map { [.unfiled, .item($0)] } ?? [.unfiled]
+                case .archived:
+                    vaultActiveChip = .all
+                    vaultPath = selectedItem.map { [.archived, .item($0)] } ?? [.archived]
+                case .trashed:
+                    vaultActiveChip = .all
+                    vaultPath = selectedItem.map { [.trashed, .item($0)] } ?? [.trashed]
+                case .type(let cipherType):
+                    vaultActiveChip = .type(cipherType)
+                    vaultPath = selectedItem.map { [.item($0)] } ?? []
+                case .vault, .codes, .send, .generator, .account:
+                    break
+                }
                 selectedTab = .vault
             }
         }
@@ -120,9 +157,21 @@ struct IOSUnlockedWorkspace: View {
             deferredEditTask?.cancel()
             deferredEditTask = nil
         }
-        .vaultToastHost(coordinator: store.toastCoordinator)
-        .vaultItemEditSheet(token: $editSheetToken, store: store)
-        .workspaceAlertsAndReprompt(store: store, isActive: true)
+        .vaultToastHost(coordinator: store.toastCoordinator, bottomInset: isPadDevice ? 20 : 68)
+        .vaultItemEditSheet(token: $editSheetToken, store: store) { saved in
+            if selectedTab.isVaultDestination {
+                if let savedID = saved.id {
+                    store.selectedCipherID = savedID
+                }
+            } else if store.selectedCipherID == saved.id {
+                store.selectedCipherID = nil
+            }
+        }
+        .workspaceAlertsAndReprompt(
+            store: store,
+            isActive: true,
+            isModalSheetPresented: editSheetToken != nil
+        )
     }
 
     private var tabViewContent: some View {

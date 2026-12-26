@@ -6,31 +6,18 @@ import VaultUI
 // MARK: - List Column (`Mac-Vault.dc.html`, `Mac-Trash.dc.html`)
 
 struct MacVaultListColumnView: View {
-    @Environment(\.locale) private var locale
     let appState: MacAppState
     @Bindable var store: VaultStore
     var isSidebarCollapsed: Bool = false
+    @State private var lastVaultRevision: UInt64 = 0
+    @State private var lastReconciledSidebar: MacSidebarDestination?
 
     var body: some View {
         let displayed = store.items(matching: appState.currentQuery)
+        let displayedIDs = displayed.map(\.id)
         let showHiddenSubtitles = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
 
         VStack(spacing: 0) {
-            if isSidebarCollapsed && appState.sidebarSelection != .archive {
-                HStack(spacing: 8) {
-                    Spacer(minLength: 0)
-                    if appState.sidebarSelection == .trash {
-                        emptyTrashButton(compact: true)
-                    } else {
-                        sortOrderMenu(compact: true)
-                        newItemButton(compact: true)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                Divider()
-            }
-
             List(selection: $store.selectedCipherIDs) {
                 ForEach(displayed) { item in
                     listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
@@ -47,20 +34,62 @@ struct MacVaultListColumnView: View {
             .listStyle(.inset)
             .overlay { listEmptyOverlay(displayedCount: displayed.count) }
         }
-        .navigationTitle(listColumnTitle)
+        .navigationTitle(listColumnTitleText)
         .toolbar {
-            if !isSidebarCollapsed {
+            ToolbarItemGroup(placement: .primaryAction) {
+                sortOrderMenu(compact: false)
                 if appState.sidebarSelection == .trash {
-                    ToolbarItem(placement: .primaryAction) {
-                        emptyTrashButton(compact: false)
-                    }
+                    emptyTrashButton(compact: false)
                 } else if appState.sidebarSelection != .archive {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        sortOrderMenu(compact: false)
-                        newItemButton(compact: false)
-                    }
+                    newItemButton(compact: false)
                 }
             }
+        }
+        .onAppear {
+            lastVaultRevision = store.vaultRevision
+            lastReconciledSidebar = appState.sidebarSelection
+            reconcileSelection(oldIDs: displayedIDs, newIDs: displayedIDs, allowAdjacentFallback: false)
+        }
+        .onChange(of: displayedIDs) { oldIDs, newIDs in
+            let mutatedInSameSection = store.vaultRevision != lastVaultRevision
+                && lastReconciledSidebar == appState.sidebarSelection
+            reconcileSelection(oldIDs: oldIDs, newIDs: newIDs, allowAdjacentFallback: mutatedInSameSection)
+            lastVaultRevision = store.vaultRevision
+            lastReconciledSidebar = appState.sidebarSelection
+        }
+        .onChange(of: store.vaultRevision) { _, newRevision in
+            lastVaultRevision = newRevision
+        }
+        .onChange(of: appState.sidebarSelection) { _, newSelection in
+            lastReconciledSidebar = newSelection
+        }
+    }
+
+    private func reconcileSelection(
+        oldIDs: [String],
+        newIDs: [String],
+        allowAdjacentFallback: Bool
+    ) {
+        let currentSelected = store.selectedCipherIDs
+        guard !currentSelected.isEmpty else { return }
+        let newIDSet = Set(newIDs)
+        let remaining = currentSelected.intersection(newIDSet)
+        if remaining == currentSelected { return }
+
+        if !remaining.isEmpty {
+            store.selectedCipherIDs = remaining
+            return
+        }
+
+        if allowAdjacentFallback,
+           currentSelected.count == 1,
+           let removedID = currentSelected.first,
+           let oldIndex = oldIDs.firstIndex(of: removedID),
+           !newIDs.isEmpty {
+            let nextIndex = min(oldIndex, newIDs.count - 1)
+            store.selectedCipherIDs = [newIDs[nextIndex]]
+        } else {
+            store.selectedCipherIDs = []
         }
     }
 
@@ -159,11 +188,31 @@ struct MacVaultListColumnView: View {
         if store.isSyncing && displayedCount == 0 {
             ProgressView { Text("Syncing vault…", bundle: .vaultUI) }
         } else if displayedCount == 0 {
-            let empty = emptyStateContent(isSearching: !appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let isSearching = !appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let empty = emptyStateContent(isSearching: isSearching)
             ContentUnavailableView {
                 Label { Text(empty.title, bundle: .vaultUI) } icon: { Image(systemName: empty.symbol) }
             } description: {
                 Text(empty.description, bundle: .vaultUI)
+            } actions: {
+                if isSearching {
+                    Button {
+                        appState.searchQuery = ""
+                        appState.isSearchPresented = false
+                    } label: {
+                        Text("Clear Search", bundle: .vaultUI)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                } else if appState.sidebarSelection != .trash && appState.sidebarSelection != .archive {
+                    Button {
+                        appState.beginCreatingNewItem()
+                    } label: {
+                        Label { Text("New Item", bundle: .vaultUI) } icon: { Image(systemName: "plus") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                }
             }
         }
     }
@@ -181,17 +230,20 @@ struct MacVaultListColumnView: View {
         }
     }
 
-    private var listColumnTitle: String {
+    private var listColumnTitleText: Text {
         switch appState.sidebarSelection {
         case .folder(let folderID):
-            if let name = store.folderNamesByID[folderID] { name }
-            else { String(localized: "Folder", bundle: .vaultUI, locale: locale) }
+            if let name = store.folderNamesByID[folderID] {
+                Text(verbatim: name)
+            } else {
+                Text("Folder", bundle: .vaultUI)
+            }
         case .some(let destination):
             destination.isWorkspaceOnly
-                ? String(localized: "Vault", bundle: .vaultUI, locale: locale)
-                : destination.localizedTitle(locale: locale)
+                ? Text("Vault", bundle: .vaultUI)
+                : Text(destination.title, bundle: .vaultUI)
         case .none:
-            String(localized: "All Items", bundle: .vaultUI, locale: locale)
+            Text("All Items", bundle: .vaultUI)
         }
     }
 
@@ -261,19 +313,28 @@ struct MacVaultListColumnView: View {
                 Button { appState.beginEditingItem(item) } label: { Text("Edit…", bundle: .vaultUI) }
             }
             Button { Task { await store.toggleFavorite(id: item.id) } } label: { Text(item.favorite ? "Unpin" : "Pin", bundle: .vaultUI) }
+            Menu {
+                MacBulkFolderMenuContent(store: store, ids: [item.id], disabled: store.isMutating)
+            } label: {
+                Text("Move to Folder", bundle: .vaultUI)
+            }
+            .disabled(store.isMutating)
             Button {
                 store.clone(item: item) { clonedID in appState.selectClonedItem(clonedID) }
             } label: { Text("Clone Item", bundle: .vaultUI) }
 
             Divider()
 
-            Button(role: .destructive) { store.softDelete(item: item) } label: { Text("Move to Trash", bundle: .vaultUI) }
             Button {
                 Task {
                     if item.isArchived { await store.unarchive(id: item.id) }
                     else { await store.archive(id: item.id) }
                 }
             } label: { Text(item.isArchived ? "Unarchive" : "Archive", bundle: .vaultUI) }
+
+            Divider()
+
+            Button(role: .destructive) { store.softDelete(item: item) } label: { Text("Move to Trash", bundle: .vaultUI) }
         }
     }
 }
@@ -303,7 +364,9 @@ struct MacVaultDetailColumnView: View {
         default:
             if store.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(store: store, selectedIDs: store.selectedCipherIDs)
-                    .macDetailToolbarSearch(toolbarSearch)
+                    .macDetailToolbarSearch(toolbarSearch) {
+                        appState.selectFirstDisplayedItem()
+                    }
             } else if let selectedID = store.selectedCipherID {
                 ItemDetailScreen(
                     store: store,
@@ -331,7 +394,10 @@ struct MacVaultDetailColumnView: View {
                 ContentUnavailableView {
                     Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
                 }
-                .macDetailToolbarSearch(toolbarSearch)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .macDetailToolbarSearch(toolbarSearch) {
+                    appState.selectFirstDisplayedItem()
+                }
             }
         }
     }
@@ -384,12 +450,20 @@ private struct MacBulkFolderMenuContent: View {
 }
 
 private extension View {
-    func macDetailToolbarSearch(_ search: MacToolbarSearchConfig?) -> some View {
+    func macDetailToolbarSearch(
+        _ search: MacToolbarSearchConfig?,
+        onSubmitOrArrowDown: (() -> Void)? = nil
+    ) -> some View {
         toolbar {
             ToolbarSpacer(.flexible, placement: .primaryAction)
             if let search {
                 ToolbarItem(placement: .primaryAction) {
-                    MacToolbarSearchField(text: search.text, isPresented: search.isPresented, prompt: search.prompt)
+                    MacToolbarSearchField(
+                        text: search.text,
+                        isPresented: search.isPresented,
+                        prompt: search.prompt,
+                        onSubmitOrArrowDown: onSubmitOrArrowDown
+                    )
                 }
             }
         }
@@ -462,6 +536,7 @@ private struct MacBulkSelectionDetailView: View {
 
                     Button { store.clearSelection() } label: { Text("Clear Selection", bundle: .vaultUI) }
                         .buttonStyle(.borderless)
+                        .keyboardShortcut(.cancelAction)
                         .padding(.top, VaultTokens.Spacing.xs)
                 }
             }

@@ -102,9 +102,19 @@ extension VaultEngine {
                     default: break
                     }
                 }
-                if case .httpStatus(400, let msg) = netError,
-                   msg?.localizedCaseInsensitiveContains("invalid") == true || msg?.localizedCaseInsensitiveContains("username") == true {
-                    throw VaultCoreError.invalidCredentials
+                if case .httpStatus(400, let msg) = netError {
+                    if effectiveTwoFactor == nil,
+                       msg?.localizedCaseInsensitiveContains("invalid") == true
+                           || msg?.localizedCaseInsensitiveContains("username") == true {
+                        throw VaultCoreError.invalidCredentials
+                    }
+                    if effectiveTwoFactor != nil {
+                        let detail = msg.map(LogRedaction.redact)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let detail, !detail.isEmpty {
+                            throw VaultCoreError.invalidInput(detail)
+                        }
+                        throw VaultCoreError.invalidInput("Invalid verification code. Please try again.")
+                    }
                 }
                 throw VaultCoreError.map(netError)
             } catch {

@@ -72,7 +72,11 @@ extension VaultEngine {
 
     // MARK: - Discovery & Search
 
-    public func candidates(forDomains rawDomains: [String], kind: CredentialKind) async throws -> [CredentialCandidate] {
+    public func candidates(
+        forDomains rawDomains: [String],
+        kind: CredentialKind,
+        includeReprompt: Bool = false
+    ) async throws -> [CredentialCandidate] {
         let (_, _, expectedEpoch) = try requireAutoFillUnlocked()
         let items = try await loadAutoFillLoginItems(for: kind)
         try requireAutoFillEpoch(expectedEpoch)
@@ -82,7 +86,7 @@ extension VaultEngine {
             let rpQueries = Set(rawDomains.compactMap(DomainNormalizer.normalizeRPID))
             guard !rpQueries.isEmpty else { return [] }
             var results: [CredentialCandidate] = []
-            for item in items where item.isActive && item.reprompt == 0 {
+            for item in items where item.isActive && (includeReprompt || item.reprompt == 0) {
                 for pk in item.passkeys where pk.hasValidPrivateKey && rpQueries.contains(pk.rpID) {
                     results.append(makeAutoFillPasskeyCandidate(item, passkey: pk, isExact: true))
                 }
@@ -100,7 +104,7 @@ extension VaultEngine {
         try requireAutoFillEpoch(expectedEpoch)
 
         var results: [CredentialCandidate] = []
-        for item in items where item.isActive && item.reprompt == 0 {
+        for item in items where item.isActive && (includeReprompt || item.reprompt == 0) {
             if kind == .password && !item.hasPassword { continue }
             if kind == .oneTimeCode && !item.hasValidTOTP { continue }
             var best: URIMatchResult?
@@ -125,7 +129,8 @@ extension VaultEngine {
         query: String,
         kind: CredentialKind,
         rpID: String? = nil,
-        limit: Int = 25
+        limit: Int = 25,
+        includeReprompt: Bool = false
     ) async throws -> [CredentialCandidate] {
         let (_, _, expectedEpoch) = try requireAutoFillUnlocked()
         let items = try await loadAutoFillLoginItems(for: kind)
@@ -140,7 +145,7 @@ extension VaultEngine {
         let normalizedRP = rpID.flatMap(DomainNormalizer.normalizeRPID)
 
         var results: [CredentialCandidate] = []
-        for item in items where item.isActive && item.reprompt == 0 {
+        for item in items where item.isActive && (includeReprompt || item.reprompt == 0) {
             if !tokens.isEmpty && !tokens.allSatisfy({ tok in item.searchTerms.contains { $0.contains(tok) } }) {
                 continue
             }
@@ -159,6 +164,15 @@ extension VaultEngine {
             }
         }
         return Array(sortAutoFillCandidates(results).prefix(max(1, limit)))
+    }
+
+    public func autoFillFolders() async throws -> [FolderSummary] {
+        let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
+        let rawFolders = try await database.allFolders()
+        try requireAutoFillEpoch(expectedEpoch)
+        return rawFolders
+            .map { VaultCrypto.decryptFolder($0, itemCount: 0, using: key) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     /// Lightweight streaming lookup for attaching a newly registered passkey to an existing login item.
@@ -250,12 +264,24 @@ extension VaultEngine {
         return matches.first
     }
 
+    private func verifyAutoFillRepromptIfNeeded(
+        reprompt: Int,
+        password: String?,
+        expectedEpoch: UInt64
+    ) async throws {
+        guard reprompt != 0 else { return }
+        guard let password, !password.isEmpty else { throw AutoFillError.repromptRequired }
+        guard try await verifyMasterPassword(password) else { throw VaultCoreError.invalidCredentials }
+        try requireAutoFillEpoch(expectedEpoch)
+    }
+
     // MARK: - Single-Row Decryption & Fill
 
     public func fillPassword(
         cipherID: String,
         expectedDomains: [String] = [],
-        includeTOTP: Bool = false
+        includeTOTP: Bool = false,
+        repromptPassword: String? = nil
     ) async throws -> FilledPasswordCredential {
         let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let raw = try await database.cipher(id: cipherID),
@@ -263,7 +289,7 @@ extension VaultEngine {
             throw AutoFillError.itemNotFound
         }
         try requireAutoFillEpoch(expectedEpoch)
-        guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
+        try await verifyAutoFillRepromptIfNeeded(reprompt: raw.reprompt, password: repromptPassword, expectedEpoch: expectedEpoch)
 
         // Decrypt ONLY login fields (username, password, totp, uris) so passkey private keys never materialize.
         let login = try VaultCrypto.decryptLoginForPasswordFill(raw, using: key)
@@ -292,7 +318,8 @@ extension VaultEngine {
     public func fillTOTP(
         cipherID: String,
         expectedDomains: [String] = [],
-        at date: Date = Date()
+        at date: Date = Date(),
+        repromptPassword: String? = nil
     ) async throws -> FilledTOTPCredential {
         let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let raw = try await database.cipher(id: cipherID),
@@ -300,7 +327,7 @@ extension VaultEngine {
             throw AutoFillError.itemNotFound
         }
         try requireAutoFillEpoch(expectedEpoch)
-        guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
+        try await verifyAutoFillRepromptIfNeeded(reprompt: raw.reprompt, password: repromptPassword, expectedEpoch: expectedEpoch)
 
         let secret: String?
         if !expectedDomains.isEmpty {
@@ -328,7 +355,8 @@ extension VaultEngine {
         cipherID: String,
         credentialID: Data,
         rpID: String,
-        clientDataHash: Data
+        clientDataHash: Data,
+        repromptPassword: String? = nil
     ) async throws -> FilledPasskeyAssertion {
         let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
         guard let normalizedRP = DomainNormalizer.normalizeRPID(rpID) else { throw AutoFillError.domainMismatch }
@@ -337,7 +365,7 @@ extension VaultEngine {
             throw AutoFillError.itemNotFound
         }
         try requireAutoFillEpoch(expectedEpoch)
-        guard raw.reprompt == 0 else { throw AutoFillError.repromptRequired }
+        try await verifyAutoFillRepromptIfNeeded(reprompt: raw.reprompt, password: repromptPassword, expectedEpoch: expectedEpoch)
 
         // Decrypt ONLY the matching passkey's PKCS#8 private key into an erasable `SecretBox`
         // (never materializing a Swift `String` copy of the private key).
@@ -429,7 +457,9 @@ extension VaultEngine {
         username: String,
         password: String,
         title: String? = nil,
-        existingCipherID: String? = nil
+        folderID: String? = nil,
+        existingCipherID: String? = nil,
+        repromptPassword: String? = nil
     ) async throws -> String {
         let (account, key, expectedEpoch) = try requireAutoFillUnlocked()
         let trimmedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -447,7 +477,7 @@ extension VaultEngine {
             guard existingRaw.deletedDate == nil, existingRaw.archivedDate == nil else {
                 throw AutoFillError.itemNotFound
             }
-            guard existingRaw.reprompt == 0 else { throw AutoFillError.repromptRequired }
+            try await verifyAutoFillRepromptIfNeeded(reprompt: existingRaw.reprompt, password: repromptPassword, expectedEpoch: expectedEpoch)
             var detail = try VaultCrypto.decryptCipher(existingRaw, using: key)
             guard case .login(var login) = detail.body else { throw AutoFillError.itemNotFound }
 
@@ -491,6 +521,7 @@ extension VaultEngine {
                 passwordRevisionDate: Date()
             )),
             name: itemTitle,
+            folderID: folderID,
             usesPerItemKey: true
         )
         let created = try await autoFillCreateCipherOnline(account: account, request: try VaultCrypto.encryptCipher(draft, using: key))
@@ -731,11 +762,10 @@ extension VaultEngine {
             let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
             let keyCopy = key.isolatedCopy()
             defer { keyCopy.erase() }
-            let built: [VaultItemIndex] = try await database.mapActiveAutoFillLogins(requirePasskeys: true) { cipher in
+            let built: [VaultItemIndex] = try await database.mapActiveAutoFillLogins(requirePasskeys: true, includeReprompt: true) { cipher in
                 guard cipher.organizationId == nil,
                       cipher.deletedDate == nil,
-                      cipher.archivedDate == nil,
-                      cipher.reprompt == 0 else {
+                      cipher.archivedDate == nil else {
                     return nil
                 }
                 return try VaultCrypto.buildItemIndex(from: cipher, using: keyCopy)
@@ -748,11 +778,10 @@ extension VaultEngine {
         let (_, key, expectedEpoch) = try requireAutoFillUnlocked()
         let keyCopy = key.isolatedCopy()
         defer { keyCopy.erase() }
-        let built: [VaultItemIndex] = try await database.mapActiveAutoFillLogins { cipher in
+        let built: [VaultItemIndex] = try await database.mapActiveAutoFillLogins(includeReprompt: true) { cipher in
             guard cipher.organizationId == nil,
                   cipher.deletedDate == nil,
-                  cipher.archivedDate == nil,
-                  cipher.reprompt == 0 else {
+                  cipher.archivedDate == nil else {
                 return nil
             }
             return try VaultCrypto.buildItemIndex(from: cipher, using: keyCopy)

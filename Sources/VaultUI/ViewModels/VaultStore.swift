@@ -129,6 +129,14 @@ public final class VaultStore {
     public private(set) var recentServers: [RecentServerRecord] = []
     public private(set) var vaultRevision: UInt64 = 0
 
+    /// True once the host platform's foreground resume sequence (including SQLite reopen on iOS)
+    /// has completed and vault queries may safely run.
+    public var isForegroundReady: Bool = true
+
+    /// True on macOS when the user enabled Global Lock Shortcut (⇧⌘L) but Carbon registration failed
+    /// because another application already owns the hotkey.
+    public var globalLockHotKeyConflict: Bool = false
+
     /// Shared user-preferred list sort order across vault lists.
     public var sortOrder: VaultSortOrder = .nameAscending
 
@@ -616,7 +624,7 @@ public final class VaultStore {
     }
 
     @discardableResult
-    public func sync(forceFullSync: Bool = false) async -> SyncOutcome? {
+    public func sync(forceFullSync: Bool = false, isUserInitiated: Bool = true) async -> SyncOutcome? {
         guard isUnlocked else { return nil }
         isSyncing = true
         defer { isSyncing = false }
@@ -627,7 +635,9 @@ public final class VaultStore {
         } catch let err as VaultCoreError where err == .cancelled {
             return nil
         } catch {
-            errorMessage = VaultCoreError.map(error).localizedDescription
+            if isUserInitiated {
+                errorMessage = VaultCoreError.map(error).localizedDescription
+            }
             syncStatus = await engine.syncStatus()
             return nil
         }
@@ -754,8 +764,13 @@ public final class VaultStore {
     }
 
     public func archive(id: String) async {
-        await performMutation(toast: String(localized: "Archived", bundle: .module)) {
+        await performMutation {
             try await self.engine.archiveCipher(id: id)
+            self.toastCoordinator.show(
+                message: String(localized: "Archived", bundle: .module),
+                undoTitle: String(localized: "Undo", bundle: .module),
+                onUndo: { Task { @MainActor in await self.unarchive(id: id) } }
+            )
         }
     }
 
@@ -831,7 +846,10 @@ public final class VaultStore {
         ) { pw in
             try await self.engine.deleteCipherPermanently(id: item.id, repromptPassword: pw)
             await self.ensureSyncedIfNotStreaming()
-            self.toastCoordinator.show(message: String(localized: "Deleted permanently", bundle: .module))
+            self.toastCoordinator.show(
+                message: String(localized: "Deleted permanently", bundle: .module),
+                style: .destructive
+            )
         }
     }
 
@@ -860,7 +878,10 @@ public final class VaultStore {
                 try await self.engine.bulkDeleteCiphersPermanently(ids: items.map(\.id), repromptPassword: pw)
                 self.selectedCipherIDs.removeAll()
             }
-            self.toastCoordinator.show(message: String(localized: "Deleted \(items.count) items", bundle: .module))
+            let message = items.count == 1
+                ? String(localized: "Deleted 1 item", bundle: .module)
+                : String(localized: "Deleted \(items.count) items", bundle: .module)
+            self.toastCoordinator.show(message: message, style: .destructive)
         }
     }
 
@@ -872,7 +893,10 @@ public final class VaultStore {
     public func bulkMove(ids: Set<String>, toFolderID: String?) async {
         let targets = Array(ids)
         guard !targets.isEmpty else { return }
-        await performMutation(toast: String(localized: "Moved \(targets.count) items", bundle: .module)) {
+        let msg = targets.count == 1
+            ? String(localized: "Moved 1 item", bundle: .module)
+            : String(localized: "Moved \(targets.count) items", bundle: .module)
+        await performMutation(toast: msg) {
             try await self.withCoalescedBulkRefresh {
                 for id in targets { _ = try await self.engine.moveCipher(id: id, toFolderID: toFolderID) }
                 self.selectedCipherIDs.removeAll()
@@ -883,16 +907,31 @@ public final class VaultStore {
     public func bulkArchive(ids: Set<String>, archived: Bool) async {
         let targets = Array(ids)
         guard !targets.isEmpty else { return }
-        let msg = archived
-            ? String(localized: "Archived \(targets.count) items", bundle: .module)
-            : String(localized: "Unarchived \(targets.count) items", bundle: .module)
-        await performMutation(toast: msg) {
+        let msg: String = if archived {
+            targets.count == 1
+                ? String(localized: "Archived 1 item", bundle: .module)
+                : String(localized: "Archived \(targets.count) items", bundle: .module)
+        } else {
+            targets.count == 1
+                ? String(localized: "Unarchived 1 item", bundle: .module)
+                : String(localized: "Unarchived \(targets.count) items", bundle: .module)
+        }
+        await performMutation {
             try await self.withCoalescedBulkRefresh {
                 for id in targets {
                     if archived { try await self.engine.archiveCipher(id: id) }
                     else { try await self.engine.unarchiveCipher(id: id) }
                 }
                 self.selectedCipherIDs.removeAll()
+            }
+            if archived {
+                self.toastCoordinator.show(
+                    message: msg,
+                    undoTitle: String(localized: "Undo", bundle: .module),
+                    onUndo: { Task { @MainActor in await self.bulkArchive(ids: ids, archived: false) } }
+                )
+            } else {
+                self.toastCoordinator.show(message: msg)
             }
         }
     }
@@ -906,14 +945,24 @@ public final class VaultStore {
                 try await self.engine.bulkSoftDeleteCiphers(ids: items.map(\.id), repromptPassword: pw)
                 self.selectedCipherIDs.removeAll()
             }
-            self.toastCoordinator.show(message: String(localized: "Moved \(items.count) items to Trash", bundle: .module))
+            let msg = items.count == 1
+                ? String(localized: "Moved 1 item to Trash", bundle: .module)
+                : String(localized: "Moved \(items.count) items to Trash", bundle: .module)
+            self.toastCoordinator.show(
+                message: msg,
+                undoTitle: String(localized: "Undo", bundle: .module),
+                onUndo: { Task { @MainActor in await self.bulkRestore(ids: ids) } }
+            )
         }
     }
 
     public func bulkRestore(ids: Set<String>) async {
         let targets = Array(ids)
         guard !targets.isEmpty else { return }
-        await performMutation(toast: String(localized: "Restored \(targets.count) items", bundle: .module)) {
+        let msg = targets.count == 1
+            ? String(localized: "Restored 1 item", bundle: .module)
+            : String(localized: "Restored \(targets.count) items", bundle: .module)
+        await performMutation(toast: msg) {
             try await self.withCoalescedBulkRefresh {
                 for id in targets { try await self.engine.restoreCipher(id: id) }
                 self.selectedCipherIDs.removeAll()

@@ -2,9 +2,18 @@ import Foundation
 import Synchronization
 
 /// Errors thrown during Diceware passphrase generation.
-public enum PassphraseGeneratorError: Error, Equatable, Sendable {
+public enum PassphraseGeneratorError: Error, LocalizedError, Equatable, Sendable {
     case invalidWordCount(Int)
     case wordlistUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidWordCount(let count):
+            return "Word count (\(count)) is out of range."
+        case .wordlistUnavailable:
+            return "Passphrase wordlist is unavailable."
+        }
+    }
 }
 
 /// Configuration for EFF large wordlist passphrase generation.

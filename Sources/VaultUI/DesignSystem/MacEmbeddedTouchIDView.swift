@@ -58,11 +58,18 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
             self.onKeyStateChanged = onKeyStateChanged
         }
 
+        private static func effectiveKeyState(for window: NSWindow) -> Bool {
+            if let panel = window as? NSPanel, panel.styleMask.contains(.nonactivatingPanel) {
+                return window.isKeyWindow
+            }
+            return window.isKeyWindow && NSApp.isActive
+        }
+
         func attach(to window: NSWindow?) {
             guard !isDismantled else { return }
             guard observedWindow !== window else {
                 if let window {
-                    onKeyStateChanged(window.isKeyWindow && NSApp.isActive)
+                    onKeyStateChanged(Self.effectiveKeyState(for: window))
                 }
                 return
             }
@@ -75,28 +82,36 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
             }
 
             let center = NotificationCenter.default
+            let isNonActivatingPanel = (window as? NSPanel)?.styleMask.contains(.nonactivatingPanel) == true
             let sync: @MainActor () -> Void = { [weak self, weak window] in
                 guard let self, let window else { return }
-                self.onKeyStateChanged(window.isKeyWindow && NSApp.isActive)
+                self.onKeyStateChanged(Self.effectiveKeyState(for: window))
             }
             let resign: @MainActor () -> Void = { [weak self] in
                 self?.onKeyStateChanged(false)
             }
 
-            observers = [
+            var newObservers: [NSObjectProtocol] = [
                 center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { _ in
                     MainActor.assumeIsolated { sync() }
                 },
                 center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { _ in
                     MainActor.assumeIsolated { resign() }
                 },
-                center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { _ in
-                    MainActor.assumeIsolated { sync() }
-                },
-                center.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { _ in
-                    MainActor.assumeIsolated { resign() }
-                },
             ]
+            if !isNonActivatingPanel {
+                newObservers.append(
+                    center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { _ in
+                        MainActor.assumeIsolated { sync() }
+                    }
+                )
+                newObservers.append(
+                    center.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { _ in
+                        MainActor.assumeIsolated { resign() }
+                    }
+                )
+            }
+            observers = newObservers
             sync()
         }
 
@@ -193,6 +208,7 @@ public final class MacEmbeddedBiometricController {
     public enum Outcome: Sendable {
         case succeeded
         case cancelled
+        case userFallback
         case embeddedUnavailable
         case authFailed(String?)
         case otherError(String?)
@@ -320,7 +336,7 @@ public final class MacEmbeddedBiometricController {
                     }
                 }
 
-            case .succeeded, .cancelled, .otherError:
+            case .succeeded, .cancelled, .userFallback, .otherError:
                 onOutcome(outcome, false)
             }
 

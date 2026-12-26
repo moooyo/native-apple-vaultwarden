@@ -29,6 +29,17 @@ struct IOSSearchScreen: View {
             }
         }
 
+        var localizedTitle: String {
+            switch self {
+            case .login: String(localized: "Login", bundle: .vaultUI)
+            case .totp: String(localized: "Codes", bundle: .vaultUI)
+            case .card: String(localized: "Card", bundle: .vaultUI)
+            case .identity: String(localized: "Identity", bundle: .vaultUI)
+            case .secureNote: String(localized: "Secure Note", bundle: .vaultUI)
+            case .sshKey: String(localized: "SSH Key", bundle: .vaultUI)
+            }
+        }
+
         var icon: String {
             switch self {
             case .login: "key.fill"
@@ -43,6 +54,8 @@ struct IOSSearchScreen: View {
 
     @State private var searchText = ""
     @State private var selectedChip: SearchTypeChip?
+    @State private var isSearchPresented = false
+    @State private var didAutoFocusSearch = false
 
     private var hasActiveFilter: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedChip != nil
@@ -89,9 +102,16 @@ struct IOSSearchScreen: View {
         }
         .searchable(
             text: $searchText,
+            isPresented: $isSearchPresented,
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: Text("Name, username, or website", bundle: .vaultUI)
         )
+        .onAppear {
+            if !didAutoFocusSearch {
+                didAutoFocusSearch = true
+                isSearchPresented = true
+            }
+        }
         .onChange(of: searchText) { _, _ in onActivity() }
     }
 
@@ -123,6 +143,28 @@ struct IOSSearchScreen: View {
                             )
                             .equatable()
                         }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if item.hasPassword {
+                                Button {
+                                    onActivity()
+                                    store.copyPassword(for: item)
+                                } label: {
+                                    Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+                                }
+                                .tint(.blue)
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                onActivity()
+                                store.softDelete(item: item)
+                            } label: {
+                                Label { Text("Delete", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+                            }
+                        }
+                        .contextMenu {
+                            itemContextMenu(for: item)
+                        }
                     }
                 }
             } header: {
@@ -130,6 +172,7 @@ struct IOSSearchScreen: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     /// iPad centered 680pt search layout (`iPad-Search.dc.html`).
@@ -168,6 +211,9 @@ struct IOSSearchScreen: View {
                                     .padding(.horizontal, 16)
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    itemContextMenu(for: item)
+                                }
                             }
                         }
                         .background(VaultTokens.Colors.cardBackground, in: shape)
@@ -180,7 +226,42 @@ struct IOSSearchScreen: View {
             .padding(.bottom, 40)
             .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for item: VaultItemIndex) -> some View {
+        if item.hasPassword {
+            Button {
+                onActivity()
+                store.copyPassword(for: item)
+            } label: {
+                Label { Text("Copy Password", bundle: .vaultUI) } icon: { Image(systemName: "key.fill") }
+            }
+        }
+        Button {
+            onActivity()
+            Task { await store.toggleFavorite(id: item.id) }
+        } label: {
+            Label {
+                Text(item.favorite ? "Unpin" : "Pin", bundle: .vaultUI)
+            } icon: {
+                Image(systemName: item.favorite ? "star.slash" : "star")
+            }
+        }
+        Button {
+            onActivity()
+            Task { await store.archive(id: item.id) }
+        } label: {
+            Label { Text("Archive", bundle: .vaultUI) } icon: { Image(systemName: "archivebox") }
+        }
+        Button(role: .destructive) {
+            onActivity()
+            store.softDelete(item: item)
+        } label: {
+            Label { Text("Move to Trash", bundle: .vaultUI) } icon: { Image(systemName: "trash") }
+        }
     }
 
     private var browseByTypeChips: some View {
@@ -222,7 +303,11 @@ struct IOSSearchScreen: View {
     private func resultsHeader(count: Int) -> some View {
         Group {
             if hasActiveFilter {
-                Text("\(count) results", bundle: .vaultUI)
+                if count == 1 {
+                    Text("1 result", bundle: .vaultUI)
+                } else {
+                    Text("\(count) results", bundle: .vaultUI)
+                }
             } else {
                 Text("All Items", bundle: .vaultUI)
             }
@@ -233,12 +318,29 @@ struct IOSSearchScreen: View {
     }
 
     private var emptySearchView: some View {
-        ContentUnavailableView {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ContentUnavailableView {
             Label { Text("No Results", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
         } description: {
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty {
+            if let chip = selectedChip, !q.isEmpty {
+                let chipName = chip.localizedTitle
+                Text("No \(chipName) items match \"\(q)\".", bundle: .vaultUI)
+            } else if let chip = selectedChip {
+                let chipName = chip.localizedTitle
+                Text("No items match the \(chipName) filter.", bundle: .vaultUI)
+            } else if !q.isEmpty {
                 Text("No items have a name, username, or website containing \"\(q)\".", bundle: .vaultUI)
+            }
+        } actions: {
+            if selectedChip != nil {
+                Button {
+                    onActivity()
+                    selectedChip = nil
+                } label: {
+                    Text("Clear Filter", bundle: .vaultUI)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
             }
         }
     }

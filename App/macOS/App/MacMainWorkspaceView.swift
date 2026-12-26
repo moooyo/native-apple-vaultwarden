@@ -10,69 +10,95 @@ struct MacMainWorkspaceView: View {
     @Bindable var appState: MacAppState
     let store: VaultStore
     let account: AccountInfo
-    @State private var isSidebarCollapsed = false
-
-    private var twoColumnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: { isSidebarCollapsed ? .detailOnly : .all },
-            set: { isSidebarCollapsed = ($0 == .detailOnly) }
-        )
-    }
-
-    private var threeColumnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: { isSidebarCollapsed ? .doubleColumn : .all },
-            set: { isSidebarCollapsed = ($0 == .doubleColumn || $0 == .detailOnly) }
-        )
-    }
+    @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
 
     private var searchPrompt: Text {
         let dest = appState.sidebarSelection ?? .allItems
         return Text(dest.searchPromptKey, bundle: .vaultUI)
     }
 
+    private var isModalSheetPresented: Bool {
+        appState.editSheetToken != nil
+            || appState.isImportSheetPresented
+            || appState.isExportSheetPresented
+    }
+
+    private func doesSavedCipherMatchCurrentView(_ saved: PlaintextCipher) -> Bool {
+        let dest = appState.sidebarSelection ?? .allItems
+        switch dest {
+        case .allItems:
+            break
+        case .favorites:
+            if !saved.favorite { return false }
+        case .type(let cipherType):
+            if saved.type != cipherType { return false }
+        case .folder(let folderID):
+            if saved.folderID != folderID { return false }
+        case .unfiled:
+            if saved.folderID != nil { return false }
+        case .archive, .trash:
+            return false
+        case .codes:
+            return saved.type == .login && saved.login?.totp?.isEmpty == false
+        case .generator, .send:
+            return false
+        }
+
+        let tokens = VaultStore.searchTokens(from: appState.searchQuery)
+        guard !tokens.isEmpty else { return true }
+        if let savedID = saved.id, let indexed = store.item(for: savedID) {
+            return VaultStore.matchesSearch(indexed, tokens: tokens)
+        }
+        return VaultStore.matchesText([saved.name, saved.login?.username, saved.notes], tokens: tokens)
+    }
+
     var body: some View {
-        Group {
-            if appState.sidebarSelection?.isWorkspaceOnly == true {
-                NavigationSplitView(columnVisibility: twoColumnVisibility) {
-                    MacSidebarColumnView(appState: appState, store: store, account: account)
-                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
-                } detail: {
+        NavigationSplitView(columnVisibility: $sidebarVisibility) {
+            MacSidebarColumnView(appState: appState, store: store, account: account)
+                .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+        } detail: {
+            Group {
+                if appState.sidebarSelection?.isWorkspaceOnly == true {
                     MacVaultDetailColumnView(appState: appState, store: store)
-                        .navigationSplitViewColumnWidth(min: 540, ideal: 960)
-                }
-            } else {
-                NavigationSplitView(columnVisibility: threeColumnVisibility) {
-                    MacSidebarColumnView(appState: appState, store: store, account: account)
-                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
-                } content: {
-                    MacVaultListColumnView(
-                        appState: appState,
-                        store: store,
-                        isSidebarCollapsed: isSidebarCollapsed
-                    )
-                    .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
-                } detail: {
-                    MacVaultDetailColumnView(
-                        appState: appState,
-                        store: store,
-                        toolbarSearch: MacToolbarSearchConfig(
-                            text: $appState.searchQuery,
-                            isPresented: $appState.isSearchPresented,
-                            prompt: searchPrompt
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .vaultToastHost(coordinator: store.toastCoordinator)
+                } else {
+                    HSplitView {
+                        MacVaultListColumnView(
+                            appState: appState,
+                            store: store,
+                            isSidebarCollapsed: sidebarVisibility == .detailOnly
                         )
-                    )
-                    .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+                        .frame(minWidth: 240, idealWidth: 300, maxWidth: 420, maxHeight: .infinity)
+
+                        MacVaultDetailColumnView(
+                            appState: appState,
+                            store: store,
+                            toolbarSearch: MacToolbarSearchConfig(
+                                text: $appState.searchQuery,
+                                isPresented: $appState.isSearchPresented,
+                                prompt: searchPrompt,
+                                onSubmitOrArrowDown: {
+                                    appState.selectFirstDisplayedItem()
+                                }
+                            )
+                        )
+                        .frame(minWidth: 360, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
+                        .vaultToastHost(coordinator: store.toastCoordinator)
+                    }
                 }
             }
+            .navigationSplitViewColumnWidth(min: 560, ideal: 960)
         }
-        .vaultToastHost(coordinator: store.toastCoordinator)
-        .workspaceAlertsAndReprompt(store: store, isActive: controlActiveState == .key)
+        .workspaceAlertsAndReprompt(
+            store: store,
+            isActive: controlActiveState == .key,
+            isModalSheetPresented: isModalSheetPresented
+        )
         .vaultItemEditSheet(token: $appState.editSheetToken, store: store) { saved in
-            let shouldLeaveWorkspace = appState.sidebarSelection?.isWorkspaceOnly == true
-                && !(appState.sidebarSelection == .codes && saved.login?.totp?.isEmpty == false)
-            let isHiddenScope = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
-            if shouldLeaveWorkspace || isHiddenScope {
+            if !doesSavedCipherMatchCurrentView(saved) {
+                appState.searchQuery = ""
+                appState.isSearchPresented = false
                 appState.switchSidebarPreservingSelection(to: .allItems)
             }
         }
@@ -82,7 +108,13 @@ struct MacMainWorkspaceView: View {
         .sheet(isPresented: $appState.isExportSheetPresented) {
             MacExportSheet(store: store, onDismiss: { appState.isExportSheetPresented = false })
         }
-        .onChange(of: appState.sidebarSelection) { _, _ in
+        .onChange(of: appState.sidebarSelection) { oldSelection, newSelection in
+            let crossedWorkspace = (oldSelection?.isWorkspaceOnly == true) != (newSelection?.isWorkspaceOnly == true)
+            let enteredHiddenScope = newSelection == .archive || newSelection == .trash
+            if crossedWorkspace || enteredHiddenScope {
+                appState.searchQuery = ""
+                appState.isSearchPresented = false
+            }
             if appState.consumePreserveSelectionOnSidebarChange() {
                 return
             }
@@ -233,6 +265,13 @@ private struct MacSidebarAccountButton: View {
     @State private var isAccountMenuOpen = false
     @State private var isHovering = false
 
+    private var accountTooltip: String {
+        if let host = URL(string: account.serverURL)?.host, !host.isEmpty {
+            return "\(account.email) · \(host)"
+        }
+        return account.email
+    }
+
     var body: some View {
         Button {
             isAccountMenuOpen.toggle()
@@ -256,6 +295,7 @@ private struct MacSidebarAccountButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(Text(verbatim: accountTooltip))
         .onHover { isHovering = $0 }
         .popover(isPresented: $isAccountMenuOpen, arrowEdge: .top) {
             accountPopoverContent
@@ -293,7 +333,12 @@ private struct MacSidebarAccountButton: View {
                 isAccountMenuOpen = false
                 appState.isExportSheetPresented = true
             }
-            SidebarAccountMenuRow(title: "Sync Now", systemImage: "arrow.triangle.2.circlepath", shortcut: nil) {
+            SidebarAccountMenuRow(
+                title: store.isSyncing ? "Syncing…" : "Sync Now",
+                systemImage: "arrow.triangle.2.circlepath",
+                shortcut: "⌘R",
+                isDisabled: store.isSyncing
+            ) {
                 isAccountMenuOpen = false
                 Task { _ = await store.sync(forceFullSync: true) }
             }
@@ -341,36 +386,40 @@ private struct SidebarAccountMenuRow: View {
     let title: LocalizedStringKey
     let systemImage: String
     let shortcut: String?
+    var isDisabled: Bool = false
     let action: () -> Void
 
     @State private var isHovering = false
 
     var body: some View {
+        let highlighted = isHovering && !isDisabled
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .font(.system(size: 12))
-                    .foregroundStyle(isHovering ? Color.white : Color.secondary)
+                    .foregroundStyle(highlighted ? Color.white : Color.secondary)
                     .frame(width: 16)
                 Text(title, bundle: .vaultUI)
                     .font(.system(size: 13))
-                    .foregroundStyle(isHovering ? Color.white : Color.primary)
+                    .foregroundStyle(highlighted ? Color.white : Color.primary)
                 Spacer()
                 if let shortcut {
                     Text(shortcut)
                         .font(.system(size: 11))
-                        .foregroundStyle(isHovering ? Color.white.opacity(0.85) : Color.secondary)
+                        .foregroundStyle(highlighted ? Color.white.opacity(0.85) : Color.secondary)
                 }
             }
+            .opacity(isDisabled ? 0.45 : 1.0)
             .padding(.horizontal, 8)
             .frame(height: 28)
             .background(
-                isHovering ? Color.accentColor : Color.clear,
+                highlighted ? Color.accentColor : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
         .onHover { isHovering = $0 }
     }
 }

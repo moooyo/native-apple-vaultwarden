@@ -1299,4 +1299,81 @@ struct VaultUIScreenTests {
         #expect(store.biometricAvailable == false)
         #expect(store.activeAccount?.biometricUnlockEnabled == false)
     }
+
+    @Test("UX walkthrough contracts: plus-address/catch-all alias, pristine type switch, TOTP autofill, SSH keygen, localized errors, and undo toast queue")
+    func uxWalkthroughContracts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ov-ux-contracts-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. GeneratorViewModel: RFC 5233 + subaddressing, Catch-All mode, @ sanitization, and clearTransientSecrets preservation.
+        let gen = GeneratorViewModel(engine: nil, defaultEmail: "alice@gmail.com")
+        gen.mode = .username
+        #expect(gen.aliasMode == .plusAddress)
+        #expect(gen.generatedValue.hasPrefix("alice+"))
+        #expect(gen.generatedValue.hasSuffix("@gmail.com"))
+        gen.aliasBaseName = "bob@other.org"
+        #expect(gen.aliasBaseName == "bob")
+        #expect(gen.generatedValue.hasPrefix("bob+"))
+        gen.aliasMode = .catchAll
+        gen.aliasDomain = "alias.example.org"
+        #expect(gen.generatedValue.hasPrefix("bob-"))
+        #expect(gen.generatedValue.hasSuffix("@alias.example.org"))
+        gen.clearTransientSecrets()
+        #expect(gen.generatedValue.isEmpty)
+        #expect(gen.aliasBaseName == "bob")
+        #expect(gen.aliasDomain == "alias.example.org")
+
+        // 2. Human-readable LocalizedError descriptions for TOTP & PasswordGenerator.
+        #expect(!TOTPError.invalidSecret.localizedDescription.contains("TOTPError error"))
+        #expect(!PasswordGeneratorError.noCharacterSetsSelected.localizedDescription.contains("PasswordGeneratorError error"))
+
+        // 3. ItemEditViewModel: pristine type switch keeps hasUnsavedChanges == false, TOTP autofills name/username, card expiration validates, Ed25519 keygen produces SHA256 fingerprint.
+        let store = try await makeUnlockedStore(rootDir: root)
+        let edit = ItemEditViewModel(store: store, type: .login)
+        #expect(!edit.hasUnsavedChanges)
+        edit.setType(.card)
+        #expect(!edit.hasUnsavedChanges)
+        edit.name = "My Card"
+        edit.cardExpMonth = "99"
+        #expect(edit.validationError == .invalidCardExpiration)
+        edit.cardExpMonth = "09"
+        edit.cardExpYear = "28"
+        #expect(edit.validationError == .invalidCardExpiration)
+        edit.cardExpYear = "2028"
+        #expect(edit.validationError == nil)
+
+        let totpEdit = ItemEditViewModel(store: store, type: .login)
+        try totpEdit.applyScannedTOTP("otpauth://totp/GitHub:alice@company.dev?secret=JBSWY3DPEHPK3PXP&issuer=GitHub")
+        #expect(totpEdit.name == "GitHub")
+        #expect(totpEdit.username == "alice@company.dev")
+
+        let sshEdit = ItemEditViewModel(store: store, type: .sshKey)
+        sshEdit.name = "Deploy Key"
+        sshEdit.generateEd25519SSHKey(comment: "alice@mac")
+        #expect(sshEdit.sshPrivateKey.contains("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        #expect(sshEdit.sshPublicKey.hasPrefix("ssh-ed25519 "))
+        #expect(sshEdit.sshKeyFingerprint.hasPrefix("SHA256:"))
+        #expect(sshEdit.validationError == nil)
+
+        // 4. VaultToastCoordinator preserves active undoable toast and queues result-only toast.
+        let coordinator = VaultToastCoordinator()
+        coordinator.show(message: "Moved to Trash", undoTitle: "Undo", onUndo: {})
+        let undoID = coordinator.activeToast?.id
+        coordinator.show(message: "Copied Password")
+        #expect(coordinator.activeToast?.id == undoID)
+        #expect(coordinator.activeToast?.message == "Moved to Trash")
+        coordinator.dismiss(id: undoID)
+        #expect(coordinator.activeToast?.message == "Copied Password")
+
+        // 5. LoginViewModel: serverHostDisplay preserves subpaths, selectServer rejects invalid URLs.
+        let suiteName = "ov-ux-login-\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+        let loginVM = LoginViewModel(store: store, preferences: prefs, initialServerURL: "")
+        #expect(loginVM.selectServer(url: "https://home.example.com/vault") == true)
+        #expect(loginVM.serverHostDisplay == "home.example.com/vault")
+        #expect(loginVM.selectServer(url: "http://bad host with spaces") == false)
+        #expect(loginVM.errorMessage != nil)
+    }
 }

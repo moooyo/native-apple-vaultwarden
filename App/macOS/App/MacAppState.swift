@@ -127,6 +127,16 @@ final class MacAppState {
     @ObservationIgnored private var preserveSelectionOnNextSidebarChange = false
     @ObservationIgnored private var isSendScreenMounted = false
     @ObservationIgnored private var pendingNewSendOnAppear = false
+    @ObservationIgnored private var windowFocusObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private weak var observedKeyWindow: NSWindow?
+    @ObservationIgnored private var keyWindowFirstResponderObservation: NSKeyValueObservation?
+    @ObservationIgnored weak var mainWindow: NSWindow? {
+        didSet { refreshWindowFocusState() }
+    }
+
+    private(set) var isMainWindowKey = false
+    private(set) var isFirstResponderTextInput = false
+    private(set) var hasAttachedWindowSheet = false
 
     var sidebarSelection: MacSidebarDestination? = .allItems
     var searchQuery: String = ""
@@ -139,6 +149,40 @@ final class MacAppState {
     var newSendCommandTrigger = 0
     var pendingAutoOpenEditCipherID: String?
     var pendingAutoOpenInfoCipherID: String?
+
+    isolated deinit {
+        stopObservingWindowFocus()
+    }
+
+    var hasModalSheetOpen: Bool {
+        editSheetToken != nil
+            || isImportSheetPresented
+            || isExportSheetPresented
+            || store?.pendingReprompt != nil
+            || store?.activeDialog != nil
+            || hasAttachedWindowSheet
+            || !(mainWindow?.sheets.isEmpty ?? true)
+    }
+
+    var canRunMainWorkspaceItemCommand: Bool {
+        guard store?.isUnlocked == true,
+              isMainWindowKey,
+              !hasModalSheetOpen,
+              sidebarSelection?.isWorkspaceOnly != true else {
+            return false
+        }
+        let liveKeyWindow = NSApp.keyWindow
+        if let mainWindow, liveKeyWindow !== mainWindow {
+            return false
+        }
+        if liveKeyWindow == nil {
+            return false
+        }
+        if liveKeyWindow?.firstResponder is NSTextView || isFirstResponderTextInput {
+            return false
+        }
+        return true
+    }
 
     var currentQuery: VaultQuery {
         let dest = sidebarSelection ?? .allItems
@@ -216,6 +260,7 @@ final class MacAppState {
             }
 
             activity.start()
+            startObservingWindowFocus()
             startObservingStoreLifecycle()
             handlePhaseChanged()
             Self.logger.notice("OpenVault macOS composition root initialized.")
@@ -227,6 +272,7 @@ final class MacAppState {
 
     func shutdownForTermination() async {
         isObservingStore = false
+        stopObservingWindowFocus()
         initialSyncTask?.cancel()
         initialSyncTask = nil
         deferredEditTask?.cancel()
@@ -237,6 +283,82 @@ final class MacAppState {
         await engine?.stopAutoFillSessionBridgeForTeardown()
         await database?.closeConnection()
         await engine?.stopSSHAgentForTeardown()
+    }
+
+    private func startObservingWindowFocus() {
+        guard windowFocusObservers.isEmpty else {
+            refreshWindowFocusState()
+            return
+        }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willBeginSheetNotification,
+            NSWindow.didEndSheetNotification,
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+        ]
+        windowFocusObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshWindowFocusState()
+                }
+            }
+        }
+        refreshWindowFocusState()
+    }
+
+    private func stopObservingWindowFocus() {
+        keyWindowFirstResponderObservation?.invalidate()
+        keyWindowFirstResponderObservation = nil
+        observedKeyWindow = nil
+        for observer in windowFocusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowFocusObservers.removeAll()
+    }
+
+    func refreshWindowFocusState() {
+        let keyWindow = NSApp.keyWindow
+        if observedKeyWindow !== keyWindow {
+            keyWindowFirstResponderObservation?.invalidate()
+            keyWindowFirstResponderObservation = nil
+            observedKeyWindow = keyWindow
+            if let keyWindow {
+                keyWindowFirstResponderObservation = keyWindow.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated {
+                        self?.updateFirstResponderFlag()
+                    }
+                }
+            }
+        }
+        let mainIsKey: Bool
+        if let keyWindow {
+            if let mainWindow {
+                mainIsKey = (keyWindow === mainWindow)
+            } else {
+                mainIsKey = keyWindow.identifier?.rawValue == "main"
+                    || (!(keyWindow is NSPanel) && !keyWindow.isSheet)
+            }
+        } else {
+            mainIsKey = false
+        }
+        if isMainWindowKey != mainIsKey {
+            isMainWindowKey = mainIsKey
+        }
+        let attachedSheet = !(mainWindow?.sheets.isEmpty ?? true)
+        if hasAttachedWindowSheet != attachedSheet {
+            hasAttachedWindowSheet = attachedSheet
+        }
+        updateFirstResponderFlag()
+    }
+
+    private func updateFirstResponderFlag() {
+        let editing = NSApp.keyWindow?.firstResponder is NSTextView
+        if isFirstResponderTextInput != editing {
+            isFirstResponderTextInput = editing
+        }
     }
 
     /// Observes `VaultStore` session/policy transitions directly on `MacAppState` so clipboard clearing,
@@ -325,10 +447,18 @@ final class MacAppState {
         guard let store else { return }
         if store.isUnlocked && store.policy.globalLockHotKeyEnabled {
             if !globalHotKeyManager.isRegistered {
-                let registered = globalHotKeyManager.registerLockVaultHotKey { [weak self] in
-                    guard let self, let store = self.store, store.isUnlocked else { return }
-                    Task { await store.lock() }
-                }
+                let registered = globalHotKeyManager.registerLockVaultHotKey(
+                    handler: { [weak self] in
+                        guard let self, let store = self.store, store.isUnlocked else { return }
+                        Task { await store.lock() }
+                    },
+                    onRegistrationChanged: { [weak self] isRegistered in
+                        guard let self, let store = self.store else { return }
+                        store.globalLockHotKeyConflict = store.isUnlocked
+                            && store.policy.globalLockHotKeyEnabled
+                            && !isRegistered
+                    }
+                )
                 if !registered {
                     Self.logger.warning("Failed to register global lock vault hotkey (⇧⌘L); another app may already hold it.")
                 }
@@ -336,16 +466,17 @@ final class MacAppState {
         } else {
             globalHotKeyManager.unregister()
         }
+        store.globalLockHotKeyConflict = store.isUnlocked
+            && store.policy.globalLockHotKeyEnabled
+            && !globalHotKeyManager.isRegistered
     }
 
     func handleContentGenerationChanged() {
-        NSApp.keyWindow?.makeFirstResponder(nil)
-        VaultClipboard.shared.clearIfOwned()
-        if store?.isUnlocked == true {
-            syncGlobalHotKeyRegistration()
-        } else {
-            globalHotKeyManager.unregister()
+        if store?.isUnlocked != true {
+            NSApp.keyWindow?.makeFirstResponder(nil)
         }
+        VaultClipboard.shared.clearIfOwned()
+        syncGlobalHotKeyRegistration()
 
         deferredEditTask?.cancel()
         deferredEditTask = nil
@@ -370,19 +501,21 @@ final class MacAppState {
                 initialSyncTask?.cancel()
                 initialSyncTask = Task { @MainActor [weak store] in
                     guard let store, store.isUnlocked else { return }
-                    _ = await store.sync(forceFullSync: false)
+                    _ = await store.sync(forceFullSync: false, isUserInitiated: false)
                 }
             }
         case .locked:
             initialSyncTask?.cancel()
             initialSyncTask = nil
             globalHotKeyManager.unregister()
+            store.globalLockHotKeyConflict = false
         case .signedOut:
             initialSyncTask?.cancel()
             initialSyncTask = nil
             sidebarSelection = .allItems
             searchQuery = ""
             globalHotKeyManager.unregister()
+            store.globalLockHotKeyConflict = false
         }
     }
 
@@ -453,11 +586,12 @@ final class MacAppState {
 
     func beginShowingItemInfo(_ item: VaultItemIndex) {
         guard let store, item.isActive else { return }
-        let alreadyPending = pendingAutoOpenInfoCipherID == item.id
-        pendingAutoOpenInfoCipherID = item.id
-        store.selectedCipherID = item.id
-        if alreadyPending {
+        if store.selectedCipherID == item.id {
+            pendingAutoOpenInfoCipherID = nil
             infoCommandTrigger &+= 1
+        } else {
+            pendingAutoOpenInfoCipherID = item.id
+            store.selectedCipherID = item.id
         }
     }
 
@@ -522,7 +656,36 @@ final class MacAppState {
         if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
             isSearchPresented = true
-        } else if isSearchPresented {
+        } else {
+            presentVaultToolbarSearch()
+        }
+    }
+
+    func focusSearchInCurrentView() {
+        guard store?.isUnlocked == true else { return }
+        switch sidebarSelection {
+        case .codes, .send:
+            let targetWindow = mainWindow ?? NSApp.keyWindow
+            if let searchItem = targetWindow?.toolbar?.items.compactMap({ $0 as? NSSearchToolbarItem }).first {
+                searchItem.beginSearchInteraction()
+            }
+        case .generator:
+            break
+        default:
+            presentVaultToolbarSearch()
+        }
+    }
+
+    func selectFirstDisplayedItem() {
+        guard let store, store.isUnlocked, sidebarSelection?.isWorkspaceOnly != true else { return }
+        let displayed = store.items(matching: currentQuery)
+        if let first = displayed.first {
+            store.selectedCipherID = first.id
+        }
+    }
+
+    private func presentVaultToolbarSearch() {
+        if isSearchPresented {
             isSearchPresented = false
             Task { @MainActor [weak self] in
                 guard let self, self.store?.isUnlocked == true else { return }

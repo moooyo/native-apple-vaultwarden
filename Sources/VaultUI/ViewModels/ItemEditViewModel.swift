@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import SwiftUI
@@ -50,16 +51,19 @@ public final class ItemEditViewModel {
     public enum ValidationError: Error, Equatable, Sendable, LocalizedError {
         case emptyName
         case invalidTOTPSeed(String)
+        case invalidCardExpiration
         case incompleteSSHKey
 
         public var errorDescription: String? {
             switch self {
             case .emptyName:
-                return "Name is required."
+                return String(localized: "Name is required.", bundle: .module)
             case .invalidTOTPSeed(let detail):
-                return "Authenticator key is invalid: \(detail)"
+                return String(localized: "Authenticator key is invalid: \(detail)", bundle: .module)
+            case .invalidCardExpiration:
+                return String(localized: "Expiration must be a valid month (01–12) and 4-digit year.", bundle: .module)
             case .incompleteSSHKey:
-                return "SSH Key requires both a private key and a public key."
+                return String(localized: "SSH Key requires both a private key and a public key.", bundle: .module)
             }
         }
     }
@@ -142,13 +146,25 @@ public final class ItemEditViewModel {
         get { draft.card?.code ?? "" }
         set { var c = draft.card ?? PlaintextCard(); c.code = newValue; draft.card = c }
     }
+    public var identityTitle: String {
+        get { draft.identity?.title ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.title = newValue; draft.identity = i }
+    }
     public var identityFirstName: String {
         get { draft.identity?.firstName ?? "" }
         set { var i = draft.identity ?? PlaintextIdentity(); i.firstName = newValue; draft.identity = i }
     }
+    public var identityMiddleName: String {
+        get { draft.identity?.middleName ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.middleName = newValue; draft.identity = i }
+    }
     public var identityLastName: String {
         get { draft.identity?.lastName ?? "" }
         set { var i = draft.identity ?? PlaintextIdentity(); i.lastName = newValue; draft.identity = i }
+    }
+    public var identityUsername: String {
+        get { draft.identity?.username ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.username = newValue; draft.identity = i }
     }
     public var identityCompany: String {
         get { draft.identity?.company ?? "" }
@@ -162,13 +178,45 @@ public final class ItemEditViewModel {
         get { draft.identity?.phone ?? "" }
         set { var i = draft.identity ?? PlaintextIdentity(); i.phone = newValue; draft.identity = i }
     }
-    public var identityPassportNumber: String {
-        get { draft.identity?.passportNumber ?? "" }
-        set { var i = draft.identity ?? PlaintextIdentity(); i.passportNumber = newValue; draft.identity = i }
+    public var identityAddress1: String {
+        get { draft.identity?.address1 ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.address1 = newValue; draft.identity = i }
+    }
+    public var identityAddress2: String {
+        get { draft.identity?.address2 ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.address2 = newValue; draft.identity = i }
+    }
+    public var identityAddress3: String {
+        get { draft.identity?.address3 ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.address3 = newValue; draft.identity = i }
+    }
+    public var identityCity: String {
+        get { draft.identity?.city ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.city = newValue; draft.identity = i }
+    }
+    public var identityState: String {
+        get { draft.identity?.state ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.state = newValue; draft.identity = i }
+    }
+    public var identityPostalCode: String {
+        get { draft.identity?.postalCode ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.postalCode = newValue; draft.identity = i }
     }
     public var identityCountry: String {
         get { draft.identity?.country ?? "" }
         set { var i = draft.identity ?? PlaintextIdentity(); i.country = newValue; draft.identity = i }
+    }
+    public var identitySSN: String {
+        get { draft.identity?.ssn ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.ssn = newValue; draft.identity = i }
+    }
+    public var identityPassportNumber: String {
+        get { draft.identity?.passportNumber ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.passportNumber = newValue; draft.identity = i }
+    }
+    public var identityLicenseNumber: String {
+        get { draft.identity?.licenseNumber ?? "" }
+        set { var i = draft.identity ?? PlaintextIdentity(); i.licenseNumber = newValue; draft.identity = i }
     }
     public var sshPrivateKey: String {
         get { draft.sshKey?.privateKey ?? "" }
@@ -176,18 +224,103 @@ public final class ItemEditViewModel {
     }
     public var sshPublicKey: String {
         get { draft.sshKey?.publicKey ?? "" }
-        set { var s = draft.sshKey ?? PlaintextSshKey(); s.publicKey = newValue; draft.sshKey = s }
+        set {
+            var s = draft.sshKey ?? PlaintextSshKey()
+            s.publicKey = newValue
+            if (s.keyFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+               let fp = Self.computeOpenSSHFingerprint(from: newValue) {
+                s.keyFingerprint = fp
+            }
+            draft.sshKey = s
+        }
     }
     public var sshKeyFingerprint: String {
         get { draft.sshKey?.keyFingerprint ?? "" }
         set { var s = draft.sshKey ?? PlaintextSshKey(); s.keyFingerprint = newValue; draft.sshKey = s }
     }
 
-    public func generateStrongPassword() {
-        let generated = (try? PasswordGenerator.generate(options: PasswordOptions(length: 20))) ?? UUID().uuidString
+    public func generateStrongPassword(options: PasswordOptions = PasswordOptions(length: 20)) {
+        let generated = (try? PasswordGenerator.generate(options: options)) ?? UUID().uuidString
         var login = draft.login ?? PlaintextLogin()
         login.password = generated
         draft.login = login
+    }
+
+    public func generatePassphrase(options: PassphraseOptions = PassphraseOptions()) {
+        guard let generated = try? PassphraseGenerator.generate(options: options), !generated.isEmpty else { return }
+        var login = draft.login ?? PlaintextLogin()
+        login.password = generated
+        draft.login = login
+    }
+
+    /// Computes an OpenSSH `SHA256:...` fingerprint from an authorized public key line.
+    public static func computeOpenSSHFingerprint(from authorizedKeyLine: String) -> String? {
+        let trimmed = authorizedKeyLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard parts.count >= 2, let blob = Data(base64Encoded: String(parts[1])), !blob.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: blob)
+        let b64 = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        return "SHA256:\(b64)"
+    }
+
+    /// Generates a new Ed25519 SSH key pair in standard unencrypted OpenSSH PEM format.
+    public func generateEd25519SSHKey(comment: String = "openvault") {
+        func appendUInt32(_ value: UInt32, to data: inout Data) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+        }
+        func appendChunk(_ chunk: Data, to data: inout Data) {
+            appendUInt32(UInt32(chunk.count), to: &data)
+            data.append(chunk)
+        }
+        func appendString(_ text: String, to data: inout Data) {
+            appendChunk(Data(text.utf8), to: &data)
+        }
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubRaw = priv.publicKey.rawRepresentation
+        var pubBlob = Data()
+        appendString("ssh-ed25519", to: &pubBlob)
+        appendChunk(pubRaw, to: &pubBlob)
+
+        let checkInt = UInt32.random(in: 0...UInt32.max)
+        var privSection = Data()
+        appendUInt32(checkInt, to: &privSection)
+        appendUInt32(checkInt, to: &privSection)
+        appendString("ssh-ed25519", to: &privSection)
+        appendChunk(pubRaw, to: &privSection)
+        appendChunk(priv.rawRepresentation + pubRaw, to: &privSection)
+        appendString(comment, to: &privSection)
+        var pad: UInt8 = 1
+        while privSection.count % 8 != 0 {
+            privSection.append(pad)
+            pad &+= 1
+        }
+
+        var body = Data("openssh-key-v1\0".utf8)
+        appendString("none", to: &body)
+        appendString("none", to: &body)
+        appendChunk(Data(), to: &body)
+        appendUInt32(1, to: &body)
+        appendChunk(pubBlob, to: &body)
+        appendChunk(privSection, to: &body)
+
+        let b64 = body.base64EncodedString()
+        var wrappedLines: [String] = []
+        var idx = b64.startIndex
+        while idx < b64.endIndex {
+            let next = b64.index(idx, offsetBy: 70, limitedBy: b64.endIndex) ?? b64.endIndex
+            wrappedLines.append(String(b64[idx..<next]))
+            idx = next
+        }
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n\(wrappedLines.joined(separator: "\n"))\n-----END OPENSSH PRIVATE KEY-----\n"
+        let pubLine = "ssh-ed25519 \(pubBlob.base64EncodedString()) \(comment)"
+        let digest = SHA256.hash(data: pubBlob)
+        let fp = "SHA256:\(Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: ""))"
+
+        draft.sshKey = PlaintextSshKey(privateKey: pem, publicKey: pubLine, keyFingerprint: fp)
     }
 
     public private(set) var isSaving: Bool = false
@@ -227,6 +360,20 @@ public final class ItemEditViewModel {
                 return .invalidTOTPSeed(errorDesc)
             }
         }
+        if draft.type == .card {
+            let month = draft.card?.expMonth?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let year = draft.card?.expYear?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !month.isEmpty {
+                guard let m = Int(month), (1...12).contains(m), month.allSatisfy(\.isASCII), month.allSatisfy(\.isNumber) else {
+                    return .invalidCardExpiration
+                }
+            }
+            if !year.isEmpty {
+                guard year.count == 4, let y = Int(year), (1900...2199).contains(y), year.allSatisfy(\.isASCII), year.allSatisfy(\.isNumber) else {
+                    return .invalidCardExpiration
+                }
+            }
+        }
         if draft.type == .sshKey {
             let priv = draft.sshKey?.privateKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let pub = draft.sshKey?.publicKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -235,6 +382,12 @@ public final class ItemEditViewModel {
             }
         }
         return nil
+    }
+
+    /// True when the current type's specific fields contain non-empty user input.
+    public var hasTypeSpecificContent: Bool {
+        let normalized = materializedCipher()
+        return normalized.body != .defaultBody(for: normalized.type)
     }
 
     public init(
@@ -281,21 +434,38 @@ public final class ItemEditViewModel {
     }
 
     public func setType(_ newType: CipherType) {
-        guard !isEditing else { return }
+        guard !isEditing, newType != draft.type else { return }
+        let wasPristine = !hasUnsavedChanges
         draft.type = newType
         if newType != .login {
             loginURIs = []
             cachedTOTPValidation = nil
+        }
+        if wasPristine {
+            initialSnapshot = materializedCipher()
         }
     }
 
     public func applyScannedTOTP(_ raw: String) throws {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        _ = try TOTP.parse(trimmed)
+        var parsed = try TOTP.parse(trimmed)
+        defer { parsed.eraseSecret() }
         var login = draft.login ?? PlaintextLogin()
         login.totp = trimmed
+        if (login.username?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+           let account = parsed.accountName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !account.isEmpty {
+            login.username = account
+        }
         draft.login = login
+        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let candidate = parsed.issuer?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? parsed.accountName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let candidate, !candidate.isEmpty {
+                draft.name = candidate
+            }
+        }
     }
 
     public func addURI() {

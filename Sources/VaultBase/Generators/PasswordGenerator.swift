@@ -1,10 +1,21 @@
 import Foundation
 
 /// Errors thrown during password generation.
-public enum PasswordGeneratorError: Error, Equatable, Sendable {
+public enum PasswordGeneratorError: Error, LocalizedError, Equatable, Sendable {
     case invalidLength(Int)
     case noCharacterSetsSelected
     case invalidMinimumCount
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidLength(let length):
+            return "Password length (\(length)) is out of range."
+        case .noCharacterSetsSelected:
+            return "Select at least one character type."
+        case .invalidMinimumCount:
+            return "Minimum character requirements exceed the password length."
+        }
+    }
 }
 
 /// Configuration for random password generation.

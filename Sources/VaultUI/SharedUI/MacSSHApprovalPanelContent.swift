@@ -43,6 +43,7 @@ public struct MacSSHApprovalPrompt: Sendable {
 public enum MacSSHApprovalAuthResult: Sendable, Equatable {
     case approved
     case cancelled
+    case userFallback
     case embeddedPresentationUnavailable
     case failed(String)
 }
@@ -149,12 +150,6 @@ public struct MacSSHApprovalPanelContent: View {
         .padding(.bottom, 18)
         .frame(width: 400, height: 444)
         .background(VaultTokens.Colors.groupedBackground)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if canReturnToTouchID {
-                returnToTouchID()
-            }
-        }
         .ignoresSafeArea(.container, edges: .top)
         .focusable(!isPasswordFieldVisible)
         .focused($isKeyCaptureFocused)
@@ -252,11 +247,17 @@ public struct MacSSHApprovalPanelContent: View {
         return VStack(spacing: 0) {
             // Row 1: Calling app 44pt icon + request headline & command
             HStack(alignment: .center, spacing: 14) {
+                let iconShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                 Image(nsImage: callingAppIcon)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(iconShape)
+                    .overlay {
+                        if colorScheme == .dark {
+                            iconShape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        }
+                    }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(prompt.callingAppName)
@@ -286,14 +287,14 @@ public struct MacSSHApprovalPanelContent: View {
 
             Divider().padding(.horizontal, 16)
 
-            // Row 2: Key name · algorithm + full wrapping SHA256 fingerprint
+            // Row 2: Key name · algorithm + full SHA256 fingerprint
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(prompt.keyName) · \(prompt.keyAlgorithm)")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(prompt.fingerprint)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -334,22 +335,50 @@ public struct MacSSHApprovalPanelContent: View {
         )
     }
 
+    private var authActionTitleKey: LocalizedStringKey {
+        if prompt.isVaultLocked {
+            return "Unlock with Touch ID & Approve"
+        }
+        return canUseBiometrics ? "Approve with Touch ID" : "Authenticate to Approve"
+    }
+
     private var authSection: some View {
         VStack(spacing: 10) {
             if isPasswordFieldVisible {
                 passwordFieldCapsule
+
+                if canReturnToTouchID {
+                    Button {
+                        returnToTouchID()
+                    } label: {
+                        Text("Use Touch ID", bundle: .module)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     touchIDGlyphView
 
-                    Text(
-                        prompt.isVaultLocked
-                            ? "Unlock with Touch ID & Approve"
-                            : "Approve with Touch ID",
-                        bundle: .module
-                    )
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
+                    Text(authActionTitleKey, bundle: .module)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    if prompt.isVaultLocked {
+                        Button {
+                            biometrics.cancel()
+                            errorMessage = nil
+                            showPasswordField = true
+                            passwordFocusTrigger &+= 1
+                        } label: {
+                            Text("Use Master Password", bundle: .module)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
@@ -374,14 +403,7 @@ public struct MacSSHApprovalPanelContent: View {
                 .id(ObjectIdentifier(box.context))
                 .frame(width: 64, height: 64)
                 .transaction { $0.animation = nil }
-                .accessibilityLabel(
-                    Text(
-                        prompt.isVaultLocked
-                            ? "Unlock with Touch ID & Approve"
-                            : "Approve with Touch ID",
-                        bundle: .module
-                    )
-                )
+                .accessibilityLabel(Text(authActionTitleKey, bundle: .module))
         } else {
             Button {
                 biometrics.resetRetries()
@@ -397,7 +419,7 @@ public struct MacSSHApprovalPanelContent: View {
                 ZStack {
                     if isBusy {
                         ProgressView().controlSize(.regular)
-                    } else {
+                    } else if canUseBiometrics {
                         Image(systemName: "touchid")
                             .font(.system(size: 46, weight: .light))
                             .foregroundStyle(
@@ -412,6 +434,14 @@ public struct MacSSHApprovalPanelContent: View {
                             )
                             .opacity(isWindowForeground ? 1.0 : 0.32)
                             .saturation(isWindowForeground ? 1.0 : 0.0)
+                    } else {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 56, height: 56)
+                            .background(Color.accentColor.opacity(0.12), in: Circle())
+                            .opacity(isWindowForeground ? 1.0 : 0.32)
+                            .saturation(isWindowForeground ? 1.0 : 0.0)
                     }
                 }
                 .frame(width: 64, height: 64)
@@ -420,14 +450,7 @@ public struct MacSSHApprovalPanelContent: View {
             }
             .buttonStyle(.plain)
             .disabled(isBusy)
-            .accessibilityLabel(
-                Text(
-                    prompt.isVaultLocked
-                        ? "Unlock with Touch ID & Approve"
-                        : "Approve with Touch ID",
-                    bundle: .module
-                )
-            )
+            .accessibilityLabel(Text(authActionTitleKey, bundle: .module))
         }
     }
 
@@ -495,8 +518,6 @@ public struct MacSSHApprovalPanelContent: View {
                 .strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture {}
         .vaultShake(trigger: shakeTrigger)
     }
 
@@ -549,6 +570,7 @@ public struct MacSSHApprovalPanelContent: View {
                 switch result {
                 case .approved: return .succeeded
                 case .cancelled: return .cancelled
+                case .userFallback: return .userFallback
                 case .embeddedPresentationUnavailable: return .embeddedUnavailable
                 case .failed(let message): return .authFailed(message)
                 }
@@ -560,6 +582,11 @@ public struct MacSSHApprovalPanelContent: View {
                     onApprove(selectedTTL)
                 case .cancelled, .embeddedUnavailable:
                     break
+                case .userFallback:
+                    if prompt.isVaultLocked {
+                        showPasswordField = true
+                        passwordFocusTrigger &+= 1
+                    }
                 case .authFailed(let message), .otherError(let message):
                     errorMessage = message
                     shakeTrigger &+= 1

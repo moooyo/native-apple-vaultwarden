@@ -24,11 +24,13 @@ public struct MacMenuBarPopoverContent: View {
     internal enum InlineRepromptAction: Sendable, Equatable {
         case copyPassword
         case copyTOTP
+        case copyPrimaryField
 
         var reasonKey: LocalizedStringKey {
             switch self {
             case .copyPassword: "Confirm master password to copy password"
             case .copyTOTP: "Confirm master password to copy verification code"
+            case .copyPrimaryField: "Confirm master password to copy item"
             }
         }
 
@@ -36,8 +38,15 @@ public struct MacMenuBarPopoverContent: View {
             switch self {
             case .copyPassword: "p"
             case .copyTOTP: "c"
+            case .copyPrimaryField: "primary"
             }
         }
+    }
+
+    private struct PrimaryCopyField {
+        let value: String
+        let label: String
+        let isSensitive: Bool
     }
 
     private struct InlineRepromptRequest {
@@ -48,6 +57,8 @@ public struct MacMenuBarPopoverContent: View {
 
     @State private var quickQuery = ""
     @State private var selectedRowID: String?
+    @State private var keyboardScrollTrigger = 0
+    @State private var searchFocusTrigger = 0
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var liveTOTPCodes: [String: CachedTOTP] = [:]
@@ -152,6 +163,9 @@ public struct MacMenuBarPopoverContent: View {
         .macWindowKeyFocusObserver(window: $hostWindow, isKey: $hostWindowIsKey)
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
+                if store.isUnlocked && pendingReprompt == nil {
+                    searchFocusTrigger &+= 1
+                }
                 if !biometrics.fallbackActive {
                     biometrics.resetRetries()
                     armBiometricsIfForeground()
@@ -165,7 +179,12 @@ public struct MacMenuBarPopoverContent: View {
         }
         .onChange(of: store.phase) { _, newPhase in
             switch newPhase {
-            case .unlocked, .signedOut:
+            case .unlocked:
+                biometrics.cancel()
+                if isPopoverVisible && isWindowForeground {
+                    searchFocusTrigger &+= 1
+                }
+            case .signedOut:
                 biometrics.cancel()
             case .locked:
                 biometrics.resetRetries()
@@ -238,6 +257,7 @@ public struct MacMenuBarPopoverContent: View {
                 } catch let error as VaultCoreError {
                     switch error {
                     case .securityBridge(.embeddedPresentationUnavailable): return .embeddedUnavailable
+                    case .securityBridge(.userFallback): return .userFallback
                     case .cancelled, .securityBridge(.userCancelled): return .cancelled
                     case .securityBridge(.authenticationFailed): return .authFailed(nil)
                     default: return .otherError(error.localizedDescription)
@@ -250,6 +270,9 @@ public struct MacMenuBarPopoverContent: View {
                 switch outcome {
                 case .succeeded, .cancelled, .embeddedUnavailable:
                     break
+                case .userFallback:
+                    biometrics.cancel()
+                    onOpenMainWindow()
                 case .authFailed:
                     unlockError = String(localized: "Touch ID not recognized", bundle: .module)
                     shakeTrigger &+= 1
@@ -338,6 +361,15 @@ public struct MacMenuBarPopoverContent: View {
 
     @ViewBuilder
     private var unlockedMenuContent: some View {
+        let items = displayedQuickItems
+        let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let activeRowID = resolvedActiveRowID(in: items)
+        let activeItem = items.first { $0.id == activeRowID }
+        let activeUsername = (activeItem?.type == .login)
+            ? activeItem?.subtitle.flatMap { $0.isEmpty ? nil : $0 }
+            : nil
+        let useGlobalLockHint = store.policy.globalLockHotKeyEnabled && !store.globalLockHotKeyConflict
+
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .medium))
@@ -346,8 +378,17 @@ public struct MacMenuBarPopoverContent: View {
 
             MenuBarVaultSearchField(
                 query: $quickQuery,
+                focusTrigger: searchFocusTrigger,
                 onMoveSelection: moveSelection,
-                onSubmit: copyActiveRowPrimarySecret
+                onSubmit: copyActiveRowPrimarySecret,
+                onCancel: {
+                    if !quickQuery.isEmpty {
+                        quickQuery = ""
+                        searchFocusTrigger &+= 1
+                    } else {
+                        hostWindow?.close()
+                    }
+                }
             )
             .frame(maxWidth: .infinity)
             .frame(height: 20)
@@ -357,7 +398,10 @@ public struct MacMenuBarPopoverContent: View {
             }
 
             if !quickQuery.isEmpty {
-                Button { quickQuery = "" } label: {
+                Button {
+                    quickQuery = ""
+                    searchFocusTrigger &+= 1
+                } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -374,35 +418,54 @@ public struct MacMenuBarPopoverContent: View {
             selectedRowID = nil
         }
 
-        let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        Text(isSearching ? "Results" : "Recent", bundle: .module)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
-            .accessibilityAddTraits(.isHeader)
+        if !isSearching && items.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "tray")
+                    .font(.system(size: 24, weight: .regular))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+                Text("No recent items", bundle: .module)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 160)
+        } else {
+            Text(isSearching ? "Results" : "Recent", bundle: .module)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
 
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                let items = displayedQuickItems
-                if items.isEmpty {
-                    Text(isSearching ? "No matching items" : "No recent items", bundle: .module)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
-                } else {
-                    let activeRowID = resolvedActiveRowID(in: items)
-                    ForEach(items) { item in
-                        quickItemRow(item: item, isActive: item.id == activeRowID)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if items.isEmpty {
+                            Text("No matching items", bundle: .module)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(items) { item in
+                                quickItemRow(item: item, isActive: item.id == activeRowID)
+                                    .id(item.id)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(height: 338)
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .onChange(of: keyboardScrollTrigger) { _, _ in
+                    if let id = selectedRowID {
+                        proxy.scrollTo(id)
                     }
                 }
             }
-            .padding(.horizontal, 8)
         }
-        .frame(height: 338)
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
 
         Divider().padding(.top, 4)
 
@@ -423,14 +486,45 @@ public struct MacMenuBarPopoverContent: View {
             MenuBarFooterButton(
                 title: "Lock Vault",
                 systemImage: "lock.fill",
-                shortcutHint: "⇧⌘L"
+                shortcutHint: useGlobalLockHint ? "⇧⌘L" : "⌘L"
             ) {
                 Task { await store.lock() }
             }
-            .keyboardShortcut("l", modifiers: [.shift, .command])
+            .keyboardShortcut("l", modifiers: .command)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+        .background {
+            Group {
+                Button("") {
+                    if let item = activeItem, let username = activeUsername {
+                        copyQuickUsername(username, cipherID: item.id)
+                    }
+                }
+                .keyboardShortcut("u", modifiers: [.shift, .command])
+                .disabled(activeItem == nil || activeUsername == nil)
+
+                Button("") {
+                    if let item = activeItem, item.hasPassword {
+                        copyQuickPassword(item: item)
+                    }
+                }
+                .keyboardShortcut("c", modifiers: [.shift, .command])
+                .disabled(activeItem?.hasPassword != true)
+
+                Button("") {
+                    if let item = activeItem, item.hasValidTOTP {
+                        copyQuickTOTP(item: item)
+                    }
+                }
+                .keyboardShortcut("c", modifiers: [.option, .command])
+                .disabled(activeItem?.hasValidTOTP != true)
+            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 
     private func resolvedActiveRowID(in items: [VaultItemIndex]) -> String? {
@@ -442,7 +536,10 @@ public struct MacMenuBarPopoverContent: View {
         let username = (item.type == .login) ? item.subtitle.flatMap { $0.isEmpty ? nil : $0 } : nil
 
         return HStack(spacing: 6) {
-            Button { selectedRowID = item.id } label: {
+            Button {
+                selectedRowID = item.id
+                copyPrimarySecret(for: item)
+            } label: {
                 HStack(spacing: 10) {
                     item.tileBadge(size: 28, showWebsiteIcons: store.policy.showWebsiteIcons)
                     VStack(alignment: .leading, spacing: 1) {
@@ -476,30 +573,60 @@ public struct MacMenuBarPopoverContent: View {
                 if item.hasValidTOTP {
                     Button { copyQuickTOTP(item: item) } label: { Text("Copy Verification Code", bundle: .module) }
                 }
+                if item.type != .login {
+                    Button { copyQuickPrimaryField(item: item) } label: { Text("Copy", bundle: .module) }
+                }
+                Button {
+                    onNavigateToCipher(item.id)
+                    onOpenMainWindow()
+                } label: {
+                    Text("Open in OpenVault", bundle: .module)
+                }
+            }
+
+            if copiedKey == "\(item.id)-primary" {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .frame(width: 24, height: 28)
+                    .accessibilityLabel(Text("Copied", bundle: .module))
             }
 
             if isActive {
-                if let username {
-                    quickActionButton(
-                        symbol: copiedKey == "\(item.id)-u" ? "checkmark" : "person",
-                        help: "Copy Username"
-                    ) { copyQuickUsername(username, cipherID: item.id) }
-                }
+                HStack(spacing: 4) {
+                    if let username {
+                        quickActionButton(
+                            symbol: copiedKey == "\(item.id)-u" ? "checkmark" : "person",
+                            help: "Copy Username"
+                        ) { copyQuickUsername(username, cipherID: item.id) }
+                    }
 
-                if item.hasPassword {
-                    quickActionButton(
-                        symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
-                        help: "Copy Password"
-                    ) { copyQuickPassword(item: item) }
-                }
+                    if item.hasPassword {
+                        quickActionButton(
+                            symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
+                            help: "Copy Password"
+                        ) { copyQuickPassword(item: item) }
+                    }
 
-                if item.hasValidTOTP && isPopoverVisible {
-                    if item.reprompt != 0 {
-                        quickActionButton(symbol: "lock.fill", help: "Copy Verification Code") {
-                            copyQuickTOTP(item: item)
+                    if item.hasValidTOTP && isPopoverVisible {
+                        if item.reprompt != 0 {
+                            quickActionButton(
+                                symbol: copiedKey == "\(item.id)-c" ? "checkmark" : "lock.fill",
+                                help: "Copy Verification Code"
+                            ) {
+                                copyQuickTOTP(item: item)
+                            }
+                        } else {
+                            quickTOTPButton(item: item)
                         }
-                    } else {
-                        quickTOTPButton(item: item)
+                    }
+
+                    quickActionButton(
+                        symbol: "arrow.up.forward.square",
+                        help: "Open in OpenVault"
+                    ) {
+                        onNavigateToCipher(item.id)
+                        onOpenMainWindow()
                     }
                 }
             }
@@ -519,7 +646,7 @@ public struct MacMenuBarPopoverContent: View {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(symbol == "checkmark" ? VaultTokens.Colors.strong : .primary)
-                .frame(width: 30, height: 30)
+                .frame(width: 28, height: 28)
                 .background(VaultTokens.Colors.cardBackground, in: shape)
                 .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
         }
@@ -552,7 +679,7 @@ public struct MacMenuBarPopoverContent: View {
             .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
             .monospacedDigit()
             .lineLimit(1)
-            .frame(width: 68, height: 30)
+            .frame(width: 64, height: 28)
             .background(VaultTokens.Colors.cardBackground, in: shape)
             .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
         }
@@ -591,18 +718,89 @@ public struct MacMenuBarPopoverContent: View {
         guard !items.isEmpty else { return }
         let idx = items.firstIndex { $0.id == resolvedActiveRowID(in: items) } ?? 0
         selectedRowID = items[max(0, min(items.count - 1, idx + delta))].id
+        keyboardScrollTrigger &+= 1
     }
 
     private func copyActiveRowPrimarySecret() {
         let items = displayedQuickItems
         guard let target = items.first(where: { $0.id == resolvedActiveRowID(in: items) }) else { return }
-        if target.hasPassword {
-            copyQuickPassword(item: target)
-        } else if target.hasValidTOTP {
-            copyQuickTOTP(item: target)
+        copyPrimarySecret(for: target)
+    }
+
+    private func copyPrimarySecret(for item: VaultItemIndex) {
+        if item.type == .login {
+            if item.hasPassword {
+                copyQuickPassword(item: item)
+            } else if item.hasValidTOTP {
+                copyQuickTOTP(item: item)
+            } else if let username = item.subtitle, !username.isEmpty {
+                copyQuickUsername(username, cipherID: item.id)
+            } else {
+                onNavigateToCipher(item.id)
+                onOpenMainWindow()
+            }
         } else {
-            onNavigateToCipher(target.id)
-            onOpenMainWindow()
+            copyQuickPrimaryField(item: item)
+        }
+    }
+
+    private static func primaryCopyableField(from detail: PlaintextCipher) -> PrimaryCopyField? {
+        switch detail.type {
+        case .login:
+            if let password = detail.login?.password, !password.isEmpty {
+                return PrimaryCopyField(value: password, label: String(localized: "Password", bundle: .module), isSensitive: true)
+            }
+            if let username = detail.login?.username, !username.isEmpty {
+                return PrimaryCopyField(value: username, label: String(localized: "Username", bundle: .module), isSensitive: false)
+            }
+            return nil
+
+        case .card:
+            if let number = detail.card?.number, !number.isEmpty {
+                return PrimaryCopyField(value: number, label: String(localized: "Card Number", bundle: .module), isSensitive: true)
+            }
+            if let code = detail.card?.code, !code.isEmpty {
+                return PrimaryCopyField(value: code, label: String(localized: "Security Code", bundle: .module), isSensitive: true)
+            }
+            if let holder = detail.card?.cardholderName, !holder.isEmpty {
+                return PrimaryCopyField(value: holder, label: String(localized: "Cardholder Name", bundle: .module), isSensitive: false)
+            }
+            return nil
+
+        case .secureNote:
+            if let notes = detail.notes, !notes.isEmpty {
+                return PrimaryCopyField(value: notes, label: String(localized: "Content", bundle: .module), isSensitive: true)
+            }
+            return nil
+
+        case .sshKey:
+            if let publicKey = detail.sshKey?.publicKey, !publicKey.isEmpty {
+                return PrimaryCopyField(value: publicKey, label: String(localized: "Public Key", bundle: .module), isSensitive: false)
+            }
+            if let fingerprint = detail.sshKey?.keyFingerprint, !fingerprint.isEmpty {
+                return PrimaryCopyField(value: fingerprint, label: String(localized: "Fingerprint", bundle: .module), isSensitive: false)
+            }
+            return nil
+
+        case .identity:
+            if let email = detail.identity?.email, !email.isEmpty {
+                return PrimaryCopyField(value: email, label: String(localized: "Email", bundle: .module), isSensitive: false)
+            }
+            if let identity = detail.identity {
+                let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
+                    .compactMap { $0?.isEmpty == false ? $0 : nil }
+                    .joined(separator: " ")
+                if !fullName.isEmpty {
+                    return PrimaryCopyField(value: fullName, label: String(localized: "Name", bundle: .module), isSensitive: false)
+                }
+                if let phone = identity.phone, !phone.isEmpty {
+                    return PrimaryCopyField(value: phone, label: String(localized: "Phone", bundle: .module), isSensitive: false)
+                }
+                if let username = identity.username, !username.isEmpty {
+                    return PrimaryCopyField(value: username, label: String(localized: "Username", bundle: .module), isSensitive: false)
+                }
+            }
+            return nil
         }
     }
 
@@ -720,12 +918,16 @@ public struct MacMenuBarPopoverContent: View {
     }
 
     private func cancelReprompt() {
+        let wasPending = pendingReprompt != nil
         repromptTask?.cancel()
         repromptTask = nil
         pendingReprompt = nil
         repromptPassword = ""
         isVerifyingReprompt = false
         repromptError = nil
+        if wasPending && isPopoverVisible && isWindowForeground {
+            searchFocusTrigger &+= 1
+        }
     }
 
     private func submitReprompt() {
@@ -762,7 +964,11 @@ public struct MacMenuBarPopoverContent: View {
                 repromptError = nil
                 if didCopy {
                     flashCopied("\(pending.item.id)-\(pending.action.copiedBadgeSuffix)")
+                } else if pending.action == .copyPrimaryField {
+                    onNavigateToCipher(pending.item.id)
+                    onOpenMainWindow()
                 }
+                searchFocusTrigger &+= 1
             } catch {
                 guard !Task.isCancelled,
                       store.contentGeneration == startGeneration,
@@ -817,6 +1023,51 @@ public struct MacMenuBarPopoverContent: View {
                   !code.isEmpty else { return false }
             deliverCopy(code, String(localized: "Verification Code", bundle: .module), item.id)
             return true
+
+        case .copyPrimaryField:
+            let detail = try await store.engine.cipherDetail(id: item.id, repromptPassword: password)
+            guard !Task.isCancelled,
+                  store.isUnlocked,
+                  store.contentGeneration == generation,
+                  let primary = primaryCopyableField(from: detail) else { return false }
+            if let copySecret {
+                copySecret(primary.value, primary.label, item.id)
+            } else {
+                store.copyPlaintext(
+                    primary.value,
+                    label: primary.label,
+                    cipherID: item.id,
+                    isSensitive: primary.isSensitive,
+                    showToast: false
+                )
+            }
+            return true
+        }
+    }
+
+    private func copyQuickPrimaryField(item: VaultItemIndex) {
+        if item.reprompt != 0 {
+            beginInlineReprompt(for: item, action: .copyPrimaryField)
+            return
+        }
+        let startGeneration = store.contentGeneration
+        Task {
+            guard let detail = try? await store.engine.cipherDetail(id: item.id),
+                  store.isUnlocked,
+                  store.contentGeneration == startGeneration else { return }
+            if let primary = Self.primaryCopyableField(from: detail) {
+                store.copyPlaintext(
+                    primary.value,
+                    label: primary.label,
+                    cipherID: item.id,
+                    isSensitive: primary.isSensitive,
+                    showToast: false
+                )
+                flashCopied("\(item.id)-primary")
+            } else {
+                onNavigateToCipher(item.id)
+                onOpenMainWindow()
+            }
         }
     }
 
@@ -913,15 +1164,17 @@ private struct MenuBarFooterButton: View {
 }
 
 /// Borderless AppKit text field inside the Menu Bar capsule search bar for auto-focus
-/// and Up/Down/Return keyboard selection without `NSSearchFieldCell` icon/text overlap.
+/// and Up/Down/Return/Escape keyboard selection without `NSSearchFieldCell` icon/text overlap.
 private struct MenuBarVaultSearchField: NSViewRepresentable {
     @Binding var query: String
+    var focusTrigger: Int = 0
     let onMoveSelection: (Int) -> Void
     let onSubmit: () -> Void
+    let onCancel: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeNSView(context: Context) -> NSTextField {
+    func makeNSView(context: Context) -> AutoFocusTextField {
         let field = AutoFocusTextField()
         field.isBordered = false
         field.drawsBackground = false
@@ -933,19 +1186,24 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
         field.cell?.isScrollable = true
         field.delegate = context.coordinator
         field.setAccessibilityLabel(Self.localizedPrompt(for: context.environment.locale))
+        context.coordinator.lastFocusTrigger = focusTrigger
         return field
     }
 
     @MainActor
     private static var localizedPromptCache: [String: String] = [:]
 
-    func updateNSView(_ field: NSTextField, context: Context) {
+    func updateNSView(_ field: AutoFocusTextField, context: Context) {
         context.coordinator.parent = self
         let prompt = Self.localizedPrompt(for: context.environment.locale)
         if field.accessibilityLabel() != prompt {
             field.setAccessibilityLabel(prompt)
         }
         if field.stringValue != query { field.stringValue = query }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            field.focusWithRetry()
+        }
     }
 
     @MainActor
@@ -973,13 +1231,29 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
     final class AutoFocusTextField: NSTextField {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            window?.makeFirstResponder(self)
+            focusWithRetry()
+        }
+
+        func focusWithRetry() {
+            guard let window else { return }
+            if window.firstResponder !== currentEditor() {
+                window.makeFirstResponder(self)
+            }
+            if window.firstResponder !== currentEditor() {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let window = self.window else { return }
+                    if window.firstResponder !== self.currentEditor() {
+                        window.makeFirstResponder(self)
+                    }
+                }
+            }
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: MenuBarVaultSearchField
+        var lastFocusTrigger = 0
 
         init(_ parent: MenuBarVaultSearchField) { self.parent = parent }
 
@@ -993,6 +1267,7 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
             case #selector(NSResponder.moveDown(_:)): parent.onMoveSelection(1)
             case #selector(NSResponder.moveUp(_:)): parent.onMoveSelection(-1)
             case #selector(NSResponder.insertNewline(_:)): parent.onSubmit()
+            case #selector(NSResponder.cancelOperation(_:)): parent.onCancel()
             default: return false
             }
             return true

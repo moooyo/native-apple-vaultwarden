@@ -6,6 +6,7 @@ import VaultCore
 public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @Bindable var store: VaultStore
     let isActive: Bool
+    let isModalSheetPresented: Bool
     let onFolderDeleted: (@MainActor () -> Void)?
 
     @State private var presenterID = UUID()
@@ -13,9 +14,15 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @State private var ownsErrorPresentation = false
     @State private var ownsRepromptPresentation = false
 
-    public init(store: VaultStore, isActive: Bool = true, onFolderDeleted: (@MainActor () -> Void)? = nil) {
+    public init(
+        store: VaultStore,
+        isActive: Bool = true,
+        isModalSheetPresented: Bool = false,
+        onFolderDeleted: (@MainActor () -> Void)? = nil
+    ) {
         self.store = store
         self.isActive = isActive
+        self.isModalSheetPresented = isModalSheetPresented
         self.onFolderDeleted = onFolderDeleted
     }
 
@@ -24,7 +31,11 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     }
 
     private var canPresentError: Bool {
-        store.activeDialog == nil && ownsErrorPresentation && store.errorPresentationOwnerID == presenterID
+        store.activeDialog == nil
+            && store.pendingReprompt == nil
+            && !isModalSheetPresented
+            && ownsErrorPresentation
+            && store.errorPresentationOwnerID == presenterID
     }
 
     private var canPresentReprompt: Bool {
@@ -100,11 +111,18 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
             if store.errorPresentationOwnerID == presenterID {
                 store.errorPresentationOwnerID = nil
             }
-        } else if isActive && store.activeDialog == nil && (store.errorPresentationOwnerID == nil || store.errorPresentationOwnerID == presenterID) {
+        } else if isActive
+            && store.activeDialog == nil
+            && store.pendingReprompt == nil
+            && !isModalSheetPresented
+            && (store.errorPresentationOwnerID == nil || store.errorPresentationOwnerID == presenterID) {
             store.errorPresentationOwnerID = presenterID
             ownsErrorPresentation = true
-        } else if store.errorPresentationOwnerID != presenterID {
+        } else {
             ownsErrorPresentation = false
+            if store.errorPresentationOwnerID == presenterID {
+                store.errorPresentationOwnerID = nil
+            }
         }
 
         if store.pendingReprompt == nil {
@@ -158,8 +176,12 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 switch dialog {
                 case .createFolder, .renameFolder:
                     EmptyView()
-                case .deleteFolder:
-                    Text("Items inside this folder will become unfiled and will not be deleted.", bundle: .module)
+                case .deleteFolder(let folder):
+                    if folder.itemCount == 1 {
+                        Text("The 1 item in \"\(folder.name)\" will not be deleted and will be moved to \"No Folder\".", bundle: .module)
+                    } else {
+                        Text("The \(folder.itemCount) items in \"\(folder.name)\" will not be deleted and will be moved to \"No Folder\".", bundle: .module)
+                    }
                 case .permanentDelete:
                     Text("This item will be permanently deleted from the server and cannot be undone.", bundle: .module)
                 case .bulkPermanentDelete(let items):
@@ -176,6 +198,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
             .onAppear { syncPresentationOwnership() }
             .onDisappear { releasePresentationOwnership() }
             .onChange(of: isActive) { _, _ in syncPresentationOwnership() }
+            .onChange(of: isModalSheetPresented) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.activeDialog?.id) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.errorMessage) { _, _ in syncPresentationOwnership() }
             .onChange(of: store.pendingReprompt?.id) { _, _ in syncPresentationOwnership() }
@@ -238,8 +261,16 @@ public extension View {
     func workspaceAlertsAndReprompt(
         store: VaultStore,
         isActive: Bool = true,
+        isModalSheetPresented: Bool = false,
         onFolderDeleted: (@MainActor () -> Void)? = nil
     ) -> some View {
-        modifier(WorkspaceAlertsAndRepromptModifier(store: store, isActive: isActive, onFolderDeleted: onFolderDeleted))
+        modifier(
+            WorkspaceAlertsAndRepromptModifier(
+                store: store,
+                isActive: isActive,
+                isModalSheetPresented: isModalSheetPresented,
+                onFolderDeleted: onFolderDeleted
+            )
+        )
     }
 }

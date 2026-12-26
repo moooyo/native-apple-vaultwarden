@@ -38,7 +38,7 @@ public enum VaultCoreError: Error, LocalizedError, Sendable, Equatable {
         case .storage(let msg): return "Storage error: \(msg)"
         case .securityBridge(let err): return err.localizedDescription
         case .attachmentTooLarge(let maxBytes):
-            return "Attachment exceeds the \(max(1, maxBytes / (1024 * 1024))) MB limit."
+            return "File exceeds the \(max(1, maxBytes / (1024 * 1024))) MB limit."
         case .cancelled: return "The operation was cancelled."
         }
     }

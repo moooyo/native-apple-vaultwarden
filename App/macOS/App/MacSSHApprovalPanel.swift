@@ -47,11 +47,68 @@ final class MacSSHApprovalCoordinator {
     private var activeRequestID: UUID?
     private var activeFinish: (@MainActor (SSHApprovalDecision) -> Void)?
     private var activeObservers: [NSObjectProtocol] = []
+    private var isPromptSlotOccupied = false
+    private var promptWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var savedPreviousApp: NSRunningApplication?
 
     private init() {}
 
     func cancelActivePrompt() {
+        let queued = promptWaiters
+        promptWaiters.removeAll()
+        for waiter in queued {
+            waiter.continuation.resume(returning: false)
+        }
         activeFinish?(SSHApprovalDecision(approved: false))
+    }
+
+    private func acquirePromptSlot() async -> Bool {
+        if !isPromptSlotOccupied {
+            if Task.isCancelled { return false }
+            isPromptSlotOccupied = true
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if !isPromptSlotOccupied {
+                    isPromptSlotOccupied = true
+                    continuation.resume(returning: true)
+                    return
+                }
+                promptWaiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = promptWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = promptWaiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
+    }
+
+    private func releasePromptSlot() {
+        if !promptWaiters.isEmpty {
+            let next = promptWaiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        isPromptSlotOccupied = false
+        if let previousApp = savedPreviousApp {
+            savedPreviousApp = nil
+            let hasVisibleNormalWindow = NSApp.windows.contains { $0.isVisible && !($0 is NSPanel) }
+            if !hasVisibleNormalWindow {
+                previousApp.activate()
+            }
+        }
     }
 
     private func observeStoreLifecycleForActivePrompt(
@@ -108,10 +165,15 @@ final class MacSSHApprovalCoordinator {
     }
 
     func requestApproval(_ request: SSHApprovalRequest, store: VaultStore) async -> SSHApprovalDecision {
-        // Safely deny any superseded request so its continuation never leaks.
-        cancelActivePrompt()
+        // Serialize concurrent approval requests in FIFO order instead of cancelling earlier prompts.
+        guard await acquirePromptSlot() else {
+            return SSHApprovalDecision(approved: false)
+        }
+        defer { releasePromptSlot() }
+
         let requestID = UUID()
         let initialGeneration = store.contentGeneration
+        let effectiveIsVaultLocked = request.isVaultLocked && !store.isUnlocked
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -151,7 +213,7 @@ final class MacSSHApprovalCoordinator {
                     keyName: request.keyName,
                     keyAlgorithm: request.keyAlgorithm,
                     fingerprint: request.fingerprint,
-                    isVaultLocked: request.isVaultLocked,
+                    isVaultLocked: effectiveIsVaultLocked,
                     requiresReprompt: request.requiresReprompt,
                     defaultPolicy: request.defaultPolicy
                 )
@@ -159,7 +221,7 @@ final class MacSSHApprovalCoordinator {
                 if request.requiresReprompt {
                     canBioUnlock = false
                 } else {
-                    canBioUnlock = request.isVaultLocked
+                    canBioUnlock = effectiveIsVaultLocked
                         ? (store.activeAccount?.biometricUnlockEnabled == true && store.biometricAvailable)
                         : SSHDeviceOwnerAuth.canEvaluateEmbeddedBiometrics()
                 }
@@ -182,12 +244,30 @@ final class MacSSHApprovalCoordinator {
                 panel.canHide = false
                 panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
+                let hasNoOtherVisibleNormalWindow = NSApp.windows.filter {
+                    $0 !== panel && $0.isVisible && !($0 is NSPanel)
+                }.isEmpty
+                if hasNoOtherVisibleNormalWindow,
+                   self.savedPreviousApp == nil,
+                   let frontmost = NSWorkspace.shared.frontmostApplication,
+                   frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    self.savedPreviousApp = frontmost
+                }
+
                 let focusState = SSHApprovalPanelFocusState()
                 let bringPanelToFront: @MainActor () -> Void = { [weak panel, weak focusState] in
                     guard let panel, !hasResumed else { return }
-                    panel.orderFrontRegardless()
-                    panel.makeKey()
-                    focusState?.isKey = panel.isKeyWindow && NSApp.isActive
+                    let noOtherVisibleNormalWindow = NSApp.windows.filter {
+                        $0 !== panel && $0.isVisible && !($0 is NSPanel)
+                    }.isEmpty
+                    if noOtherVisibleNormalWindow {
+                        NSApp.activate(ignoringOtherApps: true)
+                        panel.makeKeyAndOrderFront(nil)
+                    } else {
+                        panel.orderFrontRegardless()
+                        panel.makeKey()
+                    }
+                    focusState?.isKey = panel.isKeyWindow
                 }
 
                 let rootView = MacSSHApprovalPanelHostView(
@@ -219,6 +299,8 @@ final class MacSSHApprovalCoordinator {
                             switch error {
                             case .securityBridge(.embeddedPresentationUnavailable):
                                 return .embeddedPresentationUnavailable
+                            case .securityBridge(.userFallback):
+                                return .userFallback
                             case .cancelled, .securityBridge(.userCancelled):
                                 return .cancelled
                             default:
@@ -230,7 +312,7 @@ final class MacSSHApprovalCoordinator {
                     },
                     onUnlockWithPassword: { pw in
                         do {
-                            if request.isVaultLocked || !store.isUnlocked {
+                            if effectiveIsVaultLocked || !store.isUnlocked {
                                 try await store.unlockWithPassword(pw)
                             } else {
                                 let valid = try await store.engine.verifyMasterPassword(pw)
@@ -247,18 +329,13 @@ final class MacSSHApprovalCoordinator {
                         }
                     },
                     onApprove: { ttl in
-                        Task { @MainActor in
-                            let effectiveTTL: SSHApprovalPolicyPreference = request.requiresReprompt ? .askEveryTime : ttl
-                            if !request.requiresReprompt && effectiveTTL != request.defaultPolicy {
-                                await store.setSSHApprovalPolicy(effectiveTTL)
-                            }
-                            let forwardedPassword = request.requiresReprompt ? verifiedRepromptPassword : nil
-                            finish(SSHApprovalDecision(
-                                approved: true,
-                                ttl: effectiveTTL,
-                                repromptPassword: forwardedPassword
-                            ))
-                        }
+                        let effectiveTTL: SSHApprovalPolicyPreference = request.requiresReprompt ? .askEveryTime : ttl
+                        let forwardedPassword = request.requiresReprompt ? verifiedRepromptPassword : nil
+                        finish(SSHApprovalDecision(
+                            approved: true,
+                            ttl: effectiveTTL,
+                            repromptPassword: forwardedPassword
+                        ))
                     },
                     onCancel: {
                         finish(SSHApprovalDecision(approved: false))
@@ -278,21 +355,12 @@ final class MacSSHApprovalCoordinator {
                 ) { [weak panel, weak focusState] _ in
                     MainActor.assumeIsolated {
                         guard let panel else { return }
-                        focusState?.isKey = panel.isKeyWindow && NSApp.isActive
+                        focusState?.isKey = panel.isKeyWindow
                     }
                 }
                 let didResignKey = center.addObserver(
                     forName: NSWindow.didResignKeyNotification,
                     object: panel,
-                    queue: .main
-                ) { [weak focusState] _ in
-                    MainActor.assumeIsolated {
-                        focusState?.isKey = false
-                    }
-                }
-                let appDidResignActive = center.addObserver(
-                    forName: NSApplication.didResignActiveNotification,
-                    object: NSApp,
                     queue: .main
                 ) { [weak focusState] _ in
                     MainActor.assumeIsolated {
@@ -308,7 +376,7 @@ final class MacSSHApprovalCoordinator {
                         guard let panel, panel.isVisible else { return }
                         panel.orderFrontRegardless()
                         panel.makeKey()
-                        focusState?.isKey = panel.isKeyWindow && NSApp.isActive
+                        focusState?.isKey = panel.isKeyWindow
                     }
                 }
                 let willClose = center.addObserver(
@@ -324,7 +392,7 @@ final class MacSSHApprovalCoordinator {
                 self.activeRequestID = requestID
                 self.activePanel = panel
                 self.activeFinish = finish
-                self.activeObservers = [didBecomeKey, didResignKey, appDidResignActive, appDidBecomeActive, willClose]
+                self.activeObservers = [didBecomeKey, didResignKey, appDidBecomeActive, willClose]
 
                 if Task.isCancelled {
                     finish(SSHApprovalDecision(approved: false))
@@ -335,8 +403,8 @@ final class MacSSHApprovalCoordinator {
                     requestID: requestID,
                     store: store,
                     initialGeneration: initialGeneration,
-                    wasInitiallyLocked: request.isVaultLocked,
-                    hasUnlockedDuringPrompt: !request.isVaultLocked && store.isUnlocked
+                    wasInitiallyLocked: effectiveIsVaultLocked,
+                    hasUnlockedDuringPrompt: !effectiveIsVaultLocked && store.isUnlocked
                 )
                 guard !hasResumed else { return }
 

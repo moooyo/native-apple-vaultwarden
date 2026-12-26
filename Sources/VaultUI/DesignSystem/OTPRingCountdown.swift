@@ -159,7 +159,7 @@ public struct OTPRingCountdown: View {
                     .monospacedDigit()
                     .foregroundStyle(
                         expiring
-                            ? VaultTokens.Colors.expiring
+                            ? VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
                             : ((centerLabel != nil || primaryLabelColor) ? .primary : .secondary)
                     )
                     .contentTransition(
@@ -180,6 +180,7 @@ public struct OTPRingCountdown: View {
 /// Shared live-updating TOTP code + optional countdown display.
 public struct TOTPLiveCodeDisplay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     public let code: String
     public let remainingSeconds: TimeInterval
@@ -213,7 +214,7 @@ public struct TOTPLiveCodeDisplay: View {
             Text(OTPRingMath.formattedCode(code))
                 .font(font)
                 .monospacedDigit()
-                .foregroundStyle((tintOnExpiring && expiring) ? VaultTokens.Colors.expiring : .primary)
+                .foregroundStyle((tintOnExpiring && expiring) ? VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme) : .primary)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .environment(\.layoutDirection, .leftToRight)
                 .privacySensitive()

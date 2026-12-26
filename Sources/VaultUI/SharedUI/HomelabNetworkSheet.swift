@@ -9,7 +9,7 @@ struct HomelabNetworkSheet: View {
         case preLogin(LoginViewModel)
     }
 
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     private let mode: Mode
     private let onDismiss: () -> Void
@@ -20,6 +20,7 @@ struct HomelabNetworkSheet: View {
     @State private var shouldClearHeaders = false
     @State private var isSaving = false
     @State private var localError: String?
+    @FocusState private var isHeadersEditorFocused: Bool
 
     init(store: VaultStore, onDismiss: @escaping () -> Void) {
         self.mode = .accountSettings(store)
@@ -36,7 +37,7 @@ struct HomelabNetworkSheet: View {
         if shouldReplaceHeaders {
             return !replacementHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return true
+        return shouldClearHeaders
     }
 
     var body: some View {
@@ -57,10 +58,8 @@ struct HomelabNetworkSheet: View {
                     activeHeaderNames = parsed.keys.sorted()
                 }
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                replacementHeadersText = ""
+            if activeHeaderNames.isEmpty {
+                shouldReplaceHeaders = true
             }
         }
         .onDisappear { replacementHeadersText = "" }
@@ -77,93 +76,116 @@ struct HomelabNetworkSheet: View {
                 .padding(.top, 18)
                 .padding(.bottom, 12)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let error = localError {
-                        ErrorBannerView(message: error, isInline: true)
+            VStack(alignment: .leading, spacing: 12) {
+                if let error = localError {
+                    ErrorBannerView(message: error, isInline: true)
+                }
+
+                Text("Custom HTTP Headers", bundle: .module)
+                    .font(VaultTokens.Typography.macSectionHeader)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+
+                VStack(spacing: 0) {
+                    if !activeHeaderNames.isEmpty && !shouldClearHeaders {
+                        HStack(spacing: 12) {
+                            Text("Active Headers", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(activeHeaderNames.joined(separator: ", "))
+                                .font(VaultTokens.Typography.macBody)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        Divider().padding(.horizontal, 12)
                     }
 
-                    Text("Custom HTTP Headers", bundle: .module)
-                        .font(VaultTokens.Typography.macSectionHeader)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-
-                    VStack(spacing: 0) {
-                        if !activeHeaderNames.isEmpty && !shouldClearHeaders {
-                            HStack(spacing: 12) {
-                                Text("Active Headers", bundle: .module)
-                                    .font(VaultTokens.Typography.macBody)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(activeHeaderNames.joined(separator: ", "))
-                                    .font(VaultTokens.Typography.macBody)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 38)
-                            Divider().padding(.leading, 12)
+                    HStack {
+                        Toggle(isOn: $shouldReplaceHeaders) {
+                            Text("Set or Replace Custom Headers", bundle: .module)
+                                .font(VaultTokens.Typography.macBody)
                         }
+                        .toggleStyle(.checkbox)
+                        .onChange(of: shouldReplaceHeaders) { _, replacing in if replacing { shouldClearHeaders = false } }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
 
+                    if shouldReplaceHeaders {
+                        Divider().padding(.horizontal, 12)
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextEditor(text: $replacementHeadersText)
+                                .scrollContentBackground(.hidden)
+                                .font(.system(size: 12, design: .monospaced))
+                                .autocorrectionDisabled()
+                                .privacySensitive()
+                                .focused($isHeadersEditorFocused)
+                                .macPlaceholder(when: replacementHeadersText.isEmpty, alignment: .topLeading, singleLine: false) {
+                                    Text(verbatim: "CF-Access-Client-Id: value")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .padding(.top, 1)
+                                        .padding(.leading, 4)
+                                }
+                                .frame(height: 82)
+                                .accessibilityLabel(Text("Headers (Name: Value)", bundle: .module))
+
+                            Text("One header per line (Name: Value)", bundle: .module)
+                                .font(VaultTokens.Typography.macFootnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+
+                    if shouldClearHeaders {
+                        Divider().padding(.horizontal, 12)
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                                .accessibilityHidden(true)
+                            Text("Custom headers will be removed when you save.", bundle: .module)
+                                .font(VaultTokens.Typography.macFootnote)
+                                .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+
+                    if !activeHeaderNames.isEmpty && !shouldClearHeaders {
+                        Divider().padding(.horizontal, 12)
                         HStack {
-                            Toggle(isOn: $shouldReplaceHeaders) {
-                                Text("Set or Replace Custom Headers", bundle: .module)
-                                    .font(VaultTokens.Typography.macBody)
+                            Button(role: .destructive) {
+                                shouldClearHeaders = true
+                                shouldReplaceHeaders = false
+                                replacementHeadersText = ""
+                            } label: {
+                                Text("Clear Custom Headers", bundle: .module)
                             }
-                            .toggleStyle(.checkbox)
-                            .onChange(of: shouldReplaceHeaders) { _, replacing in if replacing { shouldClearHeaders = false } }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.red)
                             Spacer()
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 38)
-
-                        if shouldReplaceHeaders {
-                            Divider().padding(.leading, 12)
-                            TextField("", text: $replacementHeadersText, axis: .vertical)
-                                .labelsHidden()
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12, design: .monospaced))
-                                .lineLimit(3...5)
-                                .autocorrectionDisabled()
-                                .privacySensitive()
-                                .macPlaceholder(when: replacementHeadersText.isEmpty, alignment: .topLeading, singleLine: false) {
-                                    Text(verbatim: "CF-Access-Client-Id: value")
-                                        .font(.system(size: 12, design: .monospaced))
-                                }
-                                .accessibilityLabel(Text("Headers (Name: Value)", bundle: .module))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                        }
-
-                        if !activeHeaderNames.isEmpty && !shouldClearHeaders {
-                            Divider().padding(.leading, 12)
-                            HStack {
-                                Button(role: .destructive) {
-                                    shouldClearHeaders = true
-                                    shouldReplaceHeaders = false
-                                    replacementHeadersText = ""
-                                } label: {
-                                    Text("Clear Custom Headers", bundle: .module)
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.red)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(height: 38)
-                        }
                     }
-                    .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                    .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
-
-                    Text("Header values (such as Cloudflare Access service tokens) are stored exclusively in Keychain and are never displayed back.", bundle: .module)
-                        .font(VaultTokens.Typography.macFootnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
+                .background(VaultTokens.Colors.cardBackground, in: cardShape)
+                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+
+                Text("Header values (such as Cloudflare Access service tokens) are stored exclusively in Keychain and are never displayed back.", bundle: .module)
+                    .font(VaultTokens.Typography.macFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
             }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
 
             Divider()
 
@@ -191,12 +213,13 @@ struct HomelabNetworkSheet: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .disabled(!canSave)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(isHeadersEditorFocused ? nil : .defaultAction)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .frame(width: 480, height: 320)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
         .background(VaultTokens.Colors.groupedBackground)
     }
     #else
@@ -222,16 +245,33 @@ struct HomelabNetworkSheet: View {
                     .onChange(of: shouldReplaceHeaders) { _, replacing in if replacing { shouldClearHeaders = false } }
 
                     if shouldReplaceHeaders {
-                        TextField(text: $replacementHeadersText, prompt: Text(verbatim: "CF-Access-Client-Id: value"), axis: .vertical) {
-                            Text("Headers (Name: Value)", bundle: .module)
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField(text: $replacementHeadersText, prompt: Text(verbatim: "CF-Access-Client-Id: value"), axis: .vertical) {
+                                Text("Headers (Name: Value)", bundle: .module)
+                            }
+                            .font(VaultTokens.Typography.footnote.monospaced())
+                            .lineLimit(2...5)
+                            .autocorrectionDisabled()
+                            .privacySensitive()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+
+                            Text("One header per line (Name: Value)", bundle: .module)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .font(VaultTokens.Typography.footnote.monospaced())
-                        .lineLimit(2...5)
-                        .autocorrectionDisabled()
-                        .privacySensitive()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
+                    }
+
+                    if shouldClearHeaders {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                                .accessibilityHidden(true)
+                            Text("Custom headers will be removed when you save.", bundle: .module)
+                                .font(.footnote)
+                                .foregroundStyle(VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme))
+                        }
                     }
 
                     if !activeHeaderNames.isEmpty && !shouldClearHeaders {
