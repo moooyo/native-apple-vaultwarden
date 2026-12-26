@@ -328,7 +328,7 @@ private struct AutoFillCandidateListView: View {
                             .disabled(model.isFilling)
                         }
 
-                        if !model.isSearchingAll && !model.canUnlock {
+                        if model.kind != .passkey && !model.isSearchingAll && !model.canUnlock {
                             Divider().padding(.leading, 16)
                             Button(action: onEnterSearchAll) {
                                 HStack(spacing: 10) {
@@ -355,7 +355,7 @@ private struct AutoFillCandidateListView: View {
                     .padding(.horizontal, 16)
                 }
 
-                if model.candidates.isEmpty && !model.isSearchingAll && !model.canUnlock {
+                if model.kind != .passkey && model.candidates.isEmpty && !model.isSearchingAll && !model.canUnlock {
                     Button(action: onEnterSearchAll) {
                         Label { Text("Search Other Credentials", bundle: .vaultUI) } icon: { Image(systemName: "magnifyingglass") }
                     }

@@ -59,6 +59,7 @@ public actor VaultEngine {
 
     // Lazy AutoFill & identity-ranking state
     var cachedAutoFillLoginItems: [VaultItemIndex]?
+    var cachedAutoFillPasskeyItems: [VaultItemIndex]?
     var didLoadAutoFillLocalState = false
     var rawEquivalentDomainGroups: [[String]] = []
     var didBuildEquivalentMatcher = false
