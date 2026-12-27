@@ -55,6 +55,7 @@ enum IOSVaultRoute: Hashable {
 struct IOSVaultTab: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let store: VaultStore
     let isActiveTab: Bool
@@ -589,7 +590,8 @@ struct IOSVaultTab: View {
 
     // Use Buttons (not NavigationLinks) inside List so UIKit does not inject disclosure chevrons (`>`).
     private var phonePinnedGrid: some View {
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 4), count: 4)
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let cols = Array(repeating: GridItem(.flexible(), spacing: isAccessibility ? 10 : 4), count: isAccessibility ? 2 : 4)
         return LazyVGrid(columns: cols, spacing: 12) {
             ForEach(pinnedItems.prefix(8)) { item in
                 Button {
@@ -601,7 +603,8 @@ struct IOSVaultTab: View {
                         Text(item.name)
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(isAccessibility ? 2 : 1)
                             .truncationMode(.tail)
                     }
                     .frame(maxWidth: .infinity)
@@ -822,9 +825,9 @@ struct IOSVaultTab: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
                 padLeftColumnTitle
-                    .font(.system(size: 28, weight: .bold))
+                    .font(.title.bold())
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
 
                 Spacer(minLength: 8)
 
@@ -837,6 +840,8 @@ struct IOSVaultTab: View {
                         .foregroundStyle(.primary)
                         .frame(width: 40, height: 40)
                         .glassEffect(.regular.interactive(), in: Circle())
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Search", bundle: .vaultUI))
@@ -861,6 +866,8 @@ struct IOSVaultTab: View {
                             .foregroundStyle(.primary)
                             .frame(width: 40, height: 40)
                             .glassEffect(.regular.interactive(), in: Circle())
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text("Folder Actions", bundle: .vaultUI))
@@ -874,7 +881,8 @@ struct IOSVaultTab: View {
                         Text("Empty", bundle: .vaultUI)
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
-                            .frame(height: 40)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(items.isEmpty ? Color.secondary : Color.red)
@@ -899,11 +907,11 @@ struct IOSVaultTab: View {
                             Image(systemName: "arrow.up.arrow.down")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(.primary)
-                                .frame(width: 38, height: 40)
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
+                        .accessibilityLabel(Text("Sort By", bundle: .vaultUI))
 
                         Button {
                             onActivity()
@@ -912,7 +920,7 @@ struct IOSVaultTab: View {
                             Image(systemName: "plus")
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(.primary)
-                                .frame(width: 38, height: 40)
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -978,6 +986,7 @@ struct IOSVaultTab: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .contextMenu {
                                 if item.isActive {
                                     if item.hasPassword {
@@ -1111,9 +1120,9 @@ struct IOSVaultTab: View {
                     }
                 }
             } label: {
-                Image(systemName: "line.3.horizontal.decrease")
+                Image(systemName: "arrow.up.arrow.down")
             }
-            .accessibilityLabel(Text("Sort & Filter", bundle: .vaultUI))
+            .accessibilityLabel(Text("Sort By", bundle: .vaultUI))
 
             Button {
                 onActivity()
@@ -1196,7 +1205,8 @@ struct IOSVaultFilterChipStrip: View {
                     .foregroundStyle(isSelected ? onFill : Color.secondary)
             }
             .padding(.horizontal, 14)
-            .frame(height: 36)
+            .padding(.vertical, 8)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             .background(
                 isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
                 in: Capsule()

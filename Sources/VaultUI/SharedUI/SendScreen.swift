@@ -363,7 +363,7 @@ public struct SendScreen: View {
                 // Independent left-column header: "Send" 28pt Bold + trailing circular glass "+" (`iPad-Send.dc.html:20-22`)
                 HStack(alignment: .center) {
                     Text("Send", bundle: .module)
-                        .font(.system(size: 28, weight: .bold))
+                        .font(.title.bold())
                         .foregroundStyle(.primary)
                     Spacer()
                     Button { isPresentingNewSend = true } label: {
@@ -372,6 +372,8 @@ public struct SendScreen: View {
                             .foregroundStyle(.primary)
                             .frame(width: 40, height: 40)
                             .glassEffect(.regular.interactive(), in: Circle())
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text("New Send", bundle: .module))
@@ -394,13 +396,16 @@ public struct SendScreen: View {
                             Button { searchQuery = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
+                                    .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(Text("Clear search", bundle: .module))
                         }
                     }
                     .padding(.horizontal, 12)
-                    .frame(height: 36)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                     .background(VaultTokens.Colors.subtleFill, in: Capsule())
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
@@ -506,7 +511,8 @@ public struct SendScreen: View {
                                 .foregroundStyle(isSelected ? onFill : Color.secondary)
                         }
                         .padding(.horizontal, 14)
-                        .frame(height: 36)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                         .background(
                             isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
                             in: Capsule()

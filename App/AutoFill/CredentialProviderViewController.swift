@@ -473,6 +473,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 return
             }
             do {
+                self.pickerModel.autoCopyTOTPOnFill = (await engine.policy()).autoCopyTOTPOnFill
                 let results: [CredentialCandidate]
                 if let params = self.activePasskeyParams, self.pickerModel.kind == .passkey {
                     let rpID = params.relyingPartyIdentifier

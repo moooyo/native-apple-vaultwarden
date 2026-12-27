@@ -361,6 +361,8 @@ public struct ItemTileBadge: View {
 
 /// Reusable 4-segment password strength indicator bar aligned with Generator and New Item screens.
 public struct PasswordStrengthBar: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     public let segmentsFilled: Int
     public let tint: Color
     private let labelText: Text
@@ -377,21 +379,36 @@ public struct PasswordStrengthBar: View {
         self.labelText = labelText
     }
 
-    public var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 4) {
-                ForEach(0..<4, id: \.self) { idx in
-                    Capsule()
-                        .fill(idx < segmentsFilled ? tint : VaultTokens.Colors.secondaryFill)
-                        .frame(height: 4)
-                }
+    private var segmentsRow: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<4, id: \.self) { idx in
+                Capsule()
+                    .fill(idx < segmentsFilled ? tint : VaultTokens.Colors.secondaryFill)
+                    .frame(height: 4)
             }
-            .accessibilityHidden(true)
+        }
+        .frame(minWidth: 72)
+        .accessibilityHidden(true)
+    }
 
-            labelText
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .fixedSize()
+    public var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                segmentsRow
+                labelText
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            HStack(spacing: 10) {
+                segmentsRow
+                labelText
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+            }
         }
     }
 }
