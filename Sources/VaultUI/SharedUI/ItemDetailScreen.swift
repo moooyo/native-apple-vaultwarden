@@ -240,8 +240,12 @@ public struct ItemDetailScreen: View {
                 cancelPendingTasks()
                 needsReloadAfterInlineEdit = false
                 dismissInlineEditor(reloadIfNeeded: false)
-                cipher = nil
-                currentTOTP = nil
+                let nextItem = store.item(for: cipherID)
+                let nextRequiresReprompt = (nextItem?.reprompt ?? 1) != 0
+                if nextRequiresReprompt || !store.isForegroundReady {
+                    cipher = nil
+                    currentTOTP = nil
+                }
                 pinnedRevealedFields.removeAll()
                 clearTransientState()
                 verifiedRepromptPassword = nil
@@ -2601,7 +2605,7 @@ public struct ItemDetailScreen: View {
     }
 
     private func beginEditingFlow() {
-        if let cipher {
+        if let cipher, cipher.id == cipherID {
             openInlineEditor(for: cipher, repromptPassword: verifiedRepromptPassword)
             return
         }

@@ -230,9 +230,11 @@ public struct CodesScreen: View {
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItem(placement: .primaryAction) {
                 sortMenuButton
-                if let onAddCodeLogin {
+            }
+            if let onAddCodeLogin {
+                ToolbarItem(placement: .primaryAction) {
                     addCodeButton(action: onAddCodeLogin)
                 }
             }

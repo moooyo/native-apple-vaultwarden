@@ -164,7 +164,7 @@ public struct SendScreen: View {
                                 Button {
                                     inspectedPhoneSend = InspectedSendToken(id: send.id)
                                 } label: {
-                                    sendListRow(send, isSelected: false, inlineBadge: true)
+                                    sendListRow(send, inlineBadge: true)
                                 }
                                 .buttonStyle(.plain)
 
@@ -424,7 +424,7 @@ public struct SendScreen: View {
                                 Button {
                                     selectedSendID = send.id
                                 } label: {
-                                    sendListRow(send, isSelected: send.id == active?.id, inlineBadge: false)
+                                    sendListRow(send, inlineBadge: false)
                                         .background(
                                             send.id == active?.id ? Color.accentColor.opacity(0.14) : Color.clear,
                                             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -586,7 +586,7 @@ public struct SendScreen: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             List(displayed, selection: $selectedSendID) { send in
-                                sendListRow(send, isSelected: send.id == selectedSendID)
+                                sendListRow(send)
                                     .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
                                     .listRowSeparator(.hidden)
                                     .tag(send.id)
@@ -643,7 +643,8 @@ public struct SendScreen: View {
                     }
                     .accessibilityLabel(Text("Delete Send", bundle: .module))
                     .help(Text("Delete Send", bundle: .module))
-
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Menu {
                         sendContextMenu(active)
                     } label: {
@@ -702,18 +703,7 @@ public struct SendScreen: View {
         }
     }
 
-    private func sendListRow(_ send: SendSummary, isSelected: Bool, inlineBadge: Bool = false) -> some View {
-        #if os(macOS)
-        let macSelected = isSelected
-        let onFill = VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast)
-        let primaryColor: Color = isSelected ? onFill : .primary
-        let secondaryColor: Color = isSelected ? onFill.opacity(0.85) : .secondary
-        #else
-        let macSelected = false
-        let onFill = Color.white
-        let primaryColor: Color = .primary
-        let secondaryColor: Color = .secondary
-        #endif
+    private func sendListRow(_ send: SendSummary, inlineBadge: Bool = false) -> some View {
         let accessibleOrange = VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
 
         return HStack(spacing: 12) {
@@ -725,14 +715,11 @@ public struct SendScreen: View {
             let tileShape = RoundedRectangle(cornerRadius: tileSize * VaultTokens.tileCornerFraction, style: .continuous)
             Image(systemName: send.type == .file ? "doc.fill" : "text.alignleft")
                 .font(.system(size: tileSize * 0.44, weight: .semibold))
-                .foregroundStyle(macSelected ? onFill : Color.secondary)
+                .foregroundStyle(.secondary)
                 .frame(width: tileSize, height: tileSize)
-                .background(
-                    macSelected ? onFill.opacity(0.18) : VaultTokens.Colors.subtleFill,
-                    in: tileShape
-                )
+                .background(VaultTokens.Colors.subtleFill, in: tileShape)
                 .overlay {
-                    if !macSelected && colorScheme == .dark {
+                    if colorScheme == .dark {
                         tileShape.strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                     }
                 }
@@ -744,7 +731,7 @@ public struct SendScreen: View {
                     #else
                     .font(.body)
                     #endif
-                    .foregroundStyle(primaryColor)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 sendSubtitleText(send)
                     #if os(macOS)
@@ -752,7 +739,7 @@ public struct SendScreen: View {
                     #else
                     .font(.subheadline)
                     #endif
-                    .foregroundStyle(secondaryColor)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 if inlineBadge {
                     if send.isExpired {
@@ -768,38 +755,11 @@ public struct SendScreen: View {
 
             if !inlineBadge {
                 if send.isExpired {
-                    if macSelected {
-                        Text("Expired", bundle: .module)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(onFill)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(onFill.opacity(0.18), in: Capsule())
-                    } else {
-                        StatusPillBadge(text: Text("Expired", bundle: .module), tint: accessibleOrange)
-                    }
+                    StatusPillBadge(text: Text("Expired", bundle: .module), tint: accessibleOrange)
                 } else if send.disabled {
-                    if macSelected {
-                        Text("Disabled", bundle: .module)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(onFill)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(onFill.opacity(0.18), in: Capsule())
-                    } else {
-                        StatusPillBadge(text: Text("Disabled", bundle: .module), tint: accessibleOrange)
-                    }
+                    StatusPillBadge(text: Text("Disabled", bundle: .module), tint: accessibleOrange)
                 } else if send.hasPassword {
-                    if macSelected {
-                        Text("Password Protected", bundle: .module)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(onFill)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(onFill.opacity(0.18), in: Capsule())
-                    } else {
-                        StatusPillBadge(text: Text("Password Protected", bundle: .module), tint: .secondary)
-                    }
+                    StatusPillBadge(text: Text("Password Protected", bundle: .module), tint: .secondary)
                 }
             }
         }
