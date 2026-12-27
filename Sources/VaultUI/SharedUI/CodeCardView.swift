@@ -170,7 +170,6 @@ public struct CodeCardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(
                     minHeight: isCompact ? VaultTokens.codeCardHeightCompact : VaultTokens.codeCardHeightRegular,
-                    maxHeight: isCompact ? nil : VaultTokens.codeCardHeightRegular,
                     alignment: .topLeading
                 )
                 .background(cardSurfaceColor, in: cardShape)
@@ -331,7 +330,6 @@ public struct CodeCardView: View {
             period: TimeInterval(entry.snapshot.period),
             size: isCompact ? 18 : 20,
             lineWidth: 1.6,
-            centerLabel: "\(entry.snapshot.period)",
             accessibilityLabel: Text("Period \(entry.snapshot.period) seconds", bundle: .module)
         )
     }
@@ -484,9 +482,19 @@ public struct CodeCardView: View {
     }
 
     private var accessibilityLabelText: Text {
+        let subtitle = accountSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName = subtitle.isEmpty ? entry.item.name : "\(entry.item.name), \(subtitle)"
         if isLocked {
-            return Text("\(entry.item.name), master password required", bundle: .module)
+            return Text("\(targetName), master password required", bundle: .module)
         }
-        return Text("Copy \(entry.item.name) verification code, \(wholeSecondsRemaining) seconds remaining", bundle: .module)
+        let codeToSpeak = (isExpiring ? (entry.snapshot.nextCode ?? entry.snapshot.code) : entry.snapshot.code)
+            .map(OTPRingMath.formattedCode) ?? ""
+        if isExpiring && !codeToSpeak.isEmpty {
+            return Text("Copy next verification code for \(targetName), \(codeToSpeak)", bundle: .module)
+        }
+        if !codeToSpeak.isEmpty {
+            return Text("Copy verification code for \(targetName), \(codeToSpeak)", bundle: .module)
+        }
+        return Text("Copy \(targetName) verification code", bundle: .module)
     }
 }

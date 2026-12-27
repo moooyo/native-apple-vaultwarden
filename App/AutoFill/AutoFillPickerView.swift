@@ -40,6 +40,7 @@ final class AutoFillPickerModel {
     var canUnlock: Bool = false
     var showPasswordUnlock: Bool = false
     var isBiometricAvailable: Bool = false
+    var autoCopyTOTPOnFill: Bool = true
     var isFilling: Bool = false
     var fillingCandidateID: String?
 
@@ -229,13 +230,16 @@ private struct AutoFillInlineSearchBar: View {
                     Button { model.searchText = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text("Clear search", bundle: .vaultUI))
                 }
             }
             .padding(.horizontal, 14)
-            .frame(height: 44)
+            .padding(.vertical, 6)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             .background(VaultTokens.Colors.subtleFill, in: Capsule())
 
             Button {
@@ -248,7 +252,8 @@ private struct AutoFillInlineSearchBar: View {
                 Text("Cancel", bundle: .vaultUI)
                     .font(.body)
                     .padding(.horizontal, 14)
-                    .frame(height: 44)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                     .glassEffect(.regular.interactive(), in: Capsule())
             }
             .buttonStyle(.plain)
@@ -417,6 +422,7 @@ private struct AutoFillUnlockPlaceholderView: View {
 /// Isolated candidate list child view observing only candidate/fill state (never `searchText` or password `@State`).
 private struct AutoFillCandidateListView: View {
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let model: AutoFillPickerModel
     let onEnterSearchAll: () -> Void
     @State private var selectionTrigger = 0
@@ -569,7 +575,7 @@ private struct AutoFillCandidateListView: View {
         case .oneTimeCode:
             String(localized: "Verification Code", bundle: .vaultUI)
         case .password:
-            candidate.hasTOTP
+            (candidate.hasTOTP && model.autoCopyTOTPOnFill)
                 ? String(localized: "Password & Code", bundle: .vaultUI)
                 : String(localized: "Password", bundle: .vaultUI)
         }
@@ -582,6 +588,8 @@ private struct AutoFillCandidateListView: View {
             }
             return hasUsername ? "\(candidate.title) · \(kindLabel)" : kindLabel
         }()
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let rowLineLimit = isAccessibility ? 3 : 1
 
         return HStack(spacing: 12) {
             if candidate.kind == .passkey {
@@ -606,11 +614,20 @@ private struct AutoFillCandidateListView: View {
                 Text(primaryLine)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(rowLineLimit)
                 Text(secondaryLine)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(rowLineLimit)
+                if isAccessibility && isRecentlyUsed && !isFillingRow {
+                    Text("Recently Used", bundle: .vaultUI)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                        .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -625,7 +642,7 @@ private struct AutoFillCandidateListView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel(Text("Master password reprompt", bundle: .vaultUI))
                     }
-                    if isRecentlyUsed {
+                    if isRecentlyUsed && !isAccessibility {
                         Text("Recently Used", bundle: .vaultUI)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)

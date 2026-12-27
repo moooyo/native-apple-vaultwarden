@@ -151,6 +151,7 @@ public struct ImportExportScreen: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     private let store: VaultStore
     private let embedded: Bool
@@ -456,6 +457,41 @@ public struct ImportExportScreen: View {
         }
     }
 
+    private func adaptivePasswordRow(
+        labelKey: LocalizedStringKey,
+        promptKey: LocalizedStringKey,
+        text: Binding<String>
+    ) -> some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(labelKey, bundle: .module)
+                        .font(.body)
+                    SecureField("", text: text, prompt: Text(promptKey, bundle: .module))
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                        .disablePasswordAutoFill()
+                        .privacySensitive()
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Text(labelKey, bundle: .module)
+                        .font(.body)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 112, alignment: .leading)
+                    SecureField("", text: text, prompt: Text(promptKey, bundle: .module))
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                        .disablePasswordAutoFill()
+                        .privacySensitive()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+    }
+
     private var exportSection: some View {
         let shape = RoundedRectangle(cornerRadius: VaultTokens.cardCornerRadius, style: .continuous)
         let warningShape = RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
@@ -468,7 +504,8 @@ public struct ImportExportScreen: View {
         return VStack(alignment: .leading, spacing: 10) {
             if isVaultEmptyForExport {
                 StatusNoticeBannerView(
-                    message: String(localized: "Your vault has no items to export.", bundle: .module)
+                    localizedKey: "Your vault has no items to export.",
+                    bundle: .module
                 )
             }
 
@@ -490,47 +527,26 @@ public struct ImportExportScreen: View {
 
                 if exportFormat == .encryptedJSON {
                     Divider().padding(.leading, 16)
-                    HStack(spacing: 12) {
-                        Text("File Password", bundle: .module)
-                            .font(.body)
-                            .frame(width: 112, alignment: .leading)
-                        SecureField("", text: $filePassword, prompt: Text("Required", bundle: .module))
-                            .labelsHidden()
-                            .textFieldStyle(.plain)
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
+                    adaptivePasswordRow(
+                        labelKey: "File Password",
+                        promptKey: "Required",
+                        text: $filePassword
+                    )
 
                     Divider().padding(.leading, 16)
-                    HStack(spacing: 12) {
-                        Text("Confirm File Password", bundle: .module)
-                            .font(.body)
-                            .frame(width: 112, alignment: .leading)
-                        SecureField("", text: $confirmFilePassword, prompt: Text("Re-enter to confirm", bundle: .module))
-                            .labelsHidden()
-                            .textFieldStyle(.plain)
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
+                    adaptivePasswordRow(
+                        labelKey: "Confirm File Password",
+                        promptKey: "Re-enter to confirm",
+                        text: $confirmFilePassword
+                    )
                 }
 
                 Divider().padding(.leading, 16)
-                HStack(spacing: 12) {
-                    Text("Master Password", bundle: .module)
-                        .font(.body)
-                        .frame(width: 112, alignment: .leading)
-                    SecureField("", text: $masterPassword, prompt: Text("Re-enter to confirm", bundle: .module))
-                        .labelsHidden()
-                        .textFieldStyle(.plain)
-                        .disablePasswordAutoFill()
-                        .privacySensitive()
-                }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 52)
+                adaptivePasswordRow(
+                    labelKey: "Master Password",
+                    promptKey: "Re-enter to confirm",
+                    text: $masterPassword
+                )
             }
             .background(VaultTokens.Colors.cardBackground, in: shape)
 

@@ -282,7 +282,8 @@ struct IOSSearchScreen: View {
                             .foregroundStyle(isSelected ? onFill : Color.primary)
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 36)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                     .background(
                         isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
                         in: Capsule()

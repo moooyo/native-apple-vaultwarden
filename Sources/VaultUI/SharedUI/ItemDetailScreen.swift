@@ -1215,7 +1215,7 @@ public struct ItemDetailScreen: View {
                 } label: {
                     Image(systemName: "qrcode")
                         .foregroundStyle(Color.accentColor)
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(Text("Import authenticator QR code", bundle: .module))
@@ -1226,7 +1226,7 @@ public struct ItemDetailScreen: View {
                 } label: {
                     Image(systemName: "qrcode")
                         .foregroundStyle(Color.accentColor)
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)

@@ -34,6 +34,8 @@ enum IOSDestination: Hashable {
 
 struct IOSUnlockedWorkspace: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     let store: VaultStore
     let onActivity: () -> Void
@@ -235,12 +237,17 @@ struct IOSUnlockedWorkspace: View {
                     )
                 }
             } label: {
+                let avatarTraits = UITraitCollection { traits in
+                    traits.userInterfaceStyle = colorScheme == .dark ? .dark : .light
+                    traits.accessibilityContrast = contrast == .increased ? .high : .normal
+                }
                 Image(
                     uiImage: AccountInitialsAvatar.renderTabImage(
                         email: store.activeAccount?.email ?? "OV",
                         name: store.activeAccount?.name,
                         size: 30,
-                        isSelected: selectedTab == .account
+                        isSelected: selectedTab == .account,
+                        traits: avatarTraits
                     )
                 )
                 .renderingMode(.original)

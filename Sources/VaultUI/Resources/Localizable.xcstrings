@@ -3201,6 +3201,16 @@
         }
       }
     },
+    "Copy next verification code for %@, %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝 %1$@ 的下一期验证码，%2$@"
+          }
+        }
+      }
+    },
     "Copy verification code %@, %lld seconds remaining": {
       "localizations": {
         "en": {
@@ -3213,6 +3223,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "拷贝验证码 %@，剩余 %lld 秒"
+          }
+        }
+      }
+    },
+    "Copy verification code for %@, %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝 %1$@ 的验证码，%2$@"
           }
         }
       }
@@ -12603,6 +12623,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "保险库已导出"
+          }
+        }
+      }
+    },
+    "Vault hidden while screen recording or mirroring is active.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在录屏或屏幕镜像，保险库内容已隐藏。"
           }
         }
       }

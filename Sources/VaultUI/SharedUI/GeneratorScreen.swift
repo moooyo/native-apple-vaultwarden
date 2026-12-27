@@ -7,6 +7,7 @@ import VaultCore
 public struct GeneratorScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -388,39 +389,78 @@ public struct GeneratorScreen: View {
 
                 Divider().padding(.leading, 16)
 
-                HStack(spacing: 12) {
-                    Text("Base Name", bundle: .module)
-                        .font(.body)
-                        .frame(width: 96, alignment: .leading)
-                    TextField(
-                        "",
-                        text: $viewModel.aliasBaseName,
-                        prompt: viewModel.aliasMode == .plusAddress
-                            ? Text(verbatim: "user")
-                            : Text("Optional", bundle: .module)
-                    )
-                        .labelsHidden()
-                        .textFieldStyle(.plain)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Base Name", bundle: .module)
+                                .font(.body)
+                            TextField(
+                                "",
+                                text: $viewModel.aliasBaseName,
+                                prompt: viewModel.aliasMode == .plusAddress
+                                    ? Text(verbatim: "user")
+                                    : Text("Optional", bundle: .module)
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            Text("Base Name", bundle: .module)
+                                .font(.body)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(minWidth: 96, alignment: .leading)
+                            TextField(
+                                "",
+                                text: $viewModel.aliasBaseName,
+                                prompt: viewModel.aliasMode == .plusAddress
+                                    ? Text(verbatim: "user")
+                                    : Text("Optional", bundle: .module)
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
+                .padding(.vertical, 10)
                 .frame(minHeight: 52)
 
                 Divider().padding(.leading, 16)
 
-                HStack(spacing: 12) {
-                    Text("Email Domain", bundle: .module)
-                        .font(.body)
-                        .frame(width: 96, alignment: .leading)
-                    TextField("", text: $viewModel.aliasDomain, prompt: Text(verbatim: "example.com"))
-                        .labelsHidden()
-                        .textFieldStyle(.plain)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Email Domain", bundle: .module)
+                                .font(.body)
+                            TextField("", text: $viewModel.aliasDomain, prompt: Text(verbatim: "example.com"))
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                .autocorrectionDisabled()
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            Text("Email Domain", bundle: .module)
+                                .font(.body)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(minWidth: 96, alignment: .leading)
+                            TextField("", text: $viewModel.aliasDomain, prompt: Text(verbatim: "example.com"))
+                                .labelsHidden()
+                                .textFieldStyle(.plain)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                                .autocorrectionDisabled()
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
+                .padding(.vertical, 10)
                 .frame(minHeight: 52)
 
                 Divider().padding(.leading, 16)

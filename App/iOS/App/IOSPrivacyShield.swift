@@ -2,19 +2,29 @@ import SwiftUI
 import UIKit
 import VaultUI
 
-private struct IOSPrivacyShieldContent: View {
+fileprivate struct IOSPrivacyShieldContent: View {
+    let isScreenCaptureBlocked: Bool
+
     var body: some View {
         ZStack {
             VaultTokens.Colors.groupedBackground.ignoresSafeArea()
             VStack(spacing: VaultTokens.Spacing.md) {
                 OpenVaultAppIconTile(size: 76)
                 Text("OpenVault").font(VaultTokens.Typography.title)
+                if isScreenCaptureBlocked {
+                    Text("Vault hidden while screen recording or mirroring is active.", bundle: .vaultUI)
+                        .font(VaultTokens.Typography.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                        .frame(maxWidth: 360)
+                }
             }
         }
         .contentShape(Rectangle())
         .allowsHitTesting(true)
-        .accessibilityElement(children: .ignore)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: isScreenCaptureBlocked ? .combine : .ignore)
+        .accessibilityHidden(!isScreenCaptureBlocked)
     }
 }
 
@@ -31,11 +41,13 @@ struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {
     @MainActor
     final class Coordinator {
         var shieldWindow: UIWindow?
+        fileprivate var hostingController: UIHostingController<IOSPrivacyShieldContent>?
         weak var currentScene: UIWindowScene?
         var isCurrentlyVisible = false
         var lastIsVisible = false
         var lastProtectScreenCapture = false
         var lastReduceMotion = false
+        var lastScreenCaptureBlocked = false
         var didDismissKeyboard = false
         var lastReportedCaptured: Bool?
         var onScreenCaptureChanged: ((Bool) -> Void)?
@@ -88,9 +100,11 @@ struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {
                 }
             }
 
+            let screenCaptureBlocked = protectScreenCapture && captured
             applyVisibility(
                 scene: scene,
-                effectiveVisible: isVisible || (protectScreenCapture && captured),
+                effectiveVisible: isVisible || screenCaptureBlocked,
+                isScreenCaptureBlocked: screenCaptureBlocked,
                 reduceMotion: reduceMotion
             )
         }
@@ -115,27 +129,42 @@ struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {
                 lastReportedCaptured = captured
                 onScreenCaptureChanged?(captured)
             }
+            let screenCaptureBlocked = lastProtectScreenCapture && captured
             applyVisibility(
                 scene: scene,
-                effectiveVisible: lastIsVisible || (lastProtectScreenCapture && captured),
+                effectiveVisible: lastIsVisible || screenCaptureBlocked,
+                isScreenCaptureBlocked: screenCaptureBlocked,
                 reduceMotion: lastReduceMotion
             )
         }
 
-        private func applyVisibility(scene: UIWindowScene, effectiveVisible: Bool, reduceMotion: Bool) {
+        private func applyVisibility(
+            scene: UIWindowScene,
+            effectiveVisible: Bool,
+            isScreenCaptureBlocked: Bool,
+            reduceMotion: Bool
+        ) {
             if effectiveVisible {
                 let window = shieldWindow ?? {
                     let created = UIWindow(windowScene: scene)
                     created.windowLevel = .alert + 1
                     created.backgroundColor = .systemGroupedBackground
                     created.accessibilityViewIsModal = true
-                    let controller = UIHostingController(rootView: IOSPrivacyShieldContent())
+                    let controller = UIHostingController(
+                        rootView: IOSPrivacyShieldContent(isScreenCaptureBlocked: isScreenCaptureBlocked)
+                    )
                     controller.view.backgroundColor = .systemGroupedBackground
                     created.rootViewController = controller
                     created.layoutIfNeeded()
+                    hostingController = controller
+                    lastScreenCaptureBlocked = isScreenCaptureBlocked
                     shieldWindow = created
                     return created
                 }()
+                if lastScreenCaptureBlocked != isScreenCaptureBlocked {
+                    lastScreenCaptureBlocked = isScreenCaptureBlocked
+                    hostingController?.rootView = IOSPrivacyShieldContent(isScreenCaptureBlocked: isScreenCaptureBlocked)
+                }
                 window.layer.removeAllAnimations()
                 window.alpha = 1
                 window.isHidden = false
