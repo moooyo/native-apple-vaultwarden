@@ -534,8 +534,8 @@ public struct UnlockScreen: View {
                 .padding(.top, canUseBiometrics ? 8 : 32)
                 .animation(VaultMotion.smooth(reduceMotion: reduceMotion), value: passwordVisible)
 
-                // Error line & Touch ID -> Master Password fallback slot
-                VStack(spacing: 8) {
+                // Error line slot (master password entry remains implicit via typing)
+                Group {
                     if let displayError = macVisibleErrorMessage {
                         Text(displayError)
                             .font(VaultTokens.Typography.macSubheadline)
@@ -544,27 +544,8 @@ public struct UnlockScreen: View {
                             .frame(maxWidth: 320)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    if canUseBiometrics && !passwordVisible && !didUnlock {
-                        Button {
-                            cancelBiometricAttempt()
-                            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                                showPasswordInput = true
-                                biometricFailed = false
-                                passwordFailed = false
-                                errorMessage = nil
-                            }
-                            macPasswordFocusTrigger &+= 1
-                        } label: {
-                            Text("Use Master Password", bundle: .module)
-                                .font(VaultTokens.Typography.macSubheadline)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.small)
-                    }
                 }
-                .frame(minHeight: 36, alignment: .top)
+                .frame(minHeight: 24, alignment: .top)
                 .padding(.top, 8)
 
                 Spacer()
@@ -607,6 +588,8 @@ public struct UnlockScreen: View {
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
                         showPasswordInput = true
                         biometricFailed = false
+                        passwordFailed = false
+                        errorMessage = nil
                     }
                     return .handled
                 }
