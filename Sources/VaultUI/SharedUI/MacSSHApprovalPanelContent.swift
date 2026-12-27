@@ -201,8 +201,10 @@ public struct MacSSHApprovalPanelContent: View {
                ch.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
                 if prompt.isVaultLocked || prompt.requiresReprompt {
                     biometrics.cancel()
+                    errorMessage = nil
                     password = ch
                     showPasswordField = true
+                    passwordFocusTrigger &+= 1
                 } else if !isShowingEmbeddedTouchID {
                     startBiometricAuth(automatic: false)
                 }
@@ -364,21 +366,6 @@ public struct MacSSHApprovalPanelContent: View {
                     Text(authActionTitleKey, bundle: .module)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.primary)
-
-                    if prompt.isVaultLocked {
-                        Button {
-                            biometrics.cancel()
-                            errorMessage = nil
-                            showPasswordField = true
-                            passwordFocusTrigger &+= 1
-                        } label: {
-                            Text("Use Master Password", bundle: .module)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 2)
-                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
