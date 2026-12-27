@@ -18,6 +18,21 @@ struct MacVaultListColumnView: View {
         let showHiddenSubtitles = appState.sidebarSelection == .trash || appState.sidebarSelection == .archive
 
         VStack(spacing: 0) {
+            if isSidebarCollapsed {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    sortOrderMenu(compact: true)
+                    if appState.sidebarSelection == .trash {
+                        emptyTrashButton(compact: true)
+                    } else if appState.sidebarSelection != .archive {
+                        newItemButton(compact: true)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
             List(selection: $store.selectedCipherIDs) {
                 ForEach(displayed) { item in
                     listRowView(item: item, showHiddenSubtitles: showHiddenSubtitles)
@@ -36,12 +51,14 @@ struct MacVaultListColumnView: View {
         }
         .navigationTitle(listColumnTitleText)
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                sortOrderMenu(compact: false)
-                if appState.sidebarSelection == .trash {
-                    emptyTrashButton(compact: false)
-                } else if appState.sidebarSelection != .archive {
-                    newItemButton(compact: false)
+            if !isSidebarCollapsed {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    sortOrderMenu(compact: false)
+                    if appState.sidebarSelection == .trash {
+                        emptyTrashButton(compact: false)
+                    } else if appState.sidebarSelection != .archive {
+                        newItemButton(compact: false)
+                    }
                 }
             }
         }

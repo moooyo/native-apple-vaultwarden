@@ -2308,7 +2308,8 @@ public struct ItemDetailScreen: View {
                     .popover(isPresented: $showItemInfoPopover) {
                         itemInfoPopoverContent(cipher: cipher)
                     }
-
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button {
                             Task { await store.toggleFavorite(id: cipherID) }
