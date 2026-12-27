@@ -130,6 +130,7 @@ final class MacAppState {
     @ObservationIgnored private var windowFocusObservers: [NSObjectProtocol] = []
     @ObservationIgnored private weak var observedKeyWindow: NSWindow?
     @ObservationIgnored private var keyWindowFirstResponderObservation: NSKeyValueObservation?
+    @ObservationIgnored private var pendingFirstResponderRefresh = false
     @ObservationIgnored weak var mainWindow: NSWindow? {
         didSet { refreshWindowFocusState() }
     }
@@ -310,29 +311,19 @@ final class MacAppState {
     }
 
     private func stopObservingWindowFocus() {
-        keyWindowFirstResponderObservation?.invalidate()
-        keyWindowFirstResponderObservation = nil
-        observedKeyWindow = nil
         for observer in windowFocusObservers {
             NotificationCenter.default.removeObserver(observer)
         }
         windowFocusObservers.removeAll()
+        keyWindowFirstResponderObservation?.invalidate()
+        keyWindowFirstResponderObservation = nil
+        observedKeyWindow = nil
+        pendingFirstResponderRefresh = false
     }
 
     func refreshWindowFocusState() {
         let keyWindow = NSApp.keyWindow
-        if observedKeyWindow !== keyWindow {
-            keyWindowFirstResponderObservation?.invalidate()
-            keyWindowFirstResponderObservation = nil
-            observedKeyWindow = keyWindow
-            if let keyWindow {
-                keyWindowFirstResponderObservation = keyWindow.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
-                    MainActor.assumeIsolated {
-                        self?.updateFirstResponderFlag()
-                    }
-                }
-            }
-        }
+        observeFirstResponder(for: keyWindow)
         let mainIsKey: Bool
         if let keyWindow {
             if let mainWindow {
@@ -351,13 +342,32 @@ final class MacAppState {
         if hasAttachedWindowSheet != attachedSheet {
             hasAttachedWindowSheet = attachedSheet
         }
-        updateFirstResponderFlag()
+        scheduleFirstResponderRefresh()
     }
 
-    private func updateFirstResponderFlag() {
-        let editing = NSApp.keyWindow?.firstResponder is NSTextView
-        if isFirstResponderTextInput != editing {
-            isFirstResponderTextInput = editing
+    private func observeFirstResponder(for keyWindow: NSWindow?) {
+        guard observedKeyWindow !== keyWindow else { return }
+        keyWindowFirstResponderObservation?.invalidate()
+        keyWindowFirstResponderObservation = nil
+        observedKeyWindow = keyWindow
+        guard let keyWindow else { return }
+        keyWindowFirstResponderObservation = keyWindow.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleFirstResponderRefresh()
+            }
+        }
+    }
+
+    private func scheduleFirstResponderRefresh() {
+        guard !pendingFirstResponderRefresh else { return }
+        pendingFirstResponderRefresh = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingFirstResponderRefresh = false
+            let editing = NSApp.keyWindow?.firstResponder is NSTextView
+            if self.isFirstResponderTextInput != editing {
+                self.isFirstResponderTextInput = editing
+            }
         }
     }
 

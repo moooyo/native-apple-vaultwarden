@@ -191,7 +191,7 @@ private struct OpenVaultCommands: Commands {
     var body: some Commands {
         let isUnlocked = store.isUnlocked
 
-        CommandGroup(replacing: .newItem) {
+        CommandMenu(Text("Vault", bundle: .vaultUI)) {
             Button {
                 revealMainWindow()
                 appState.beginCreatingNewItem()
@@ -228,9 +228,9 @@ private struct OpenVaultCommands: Commands {
                 appState.isExportSheetPresented = true
             } label: { Text("Export…", bundle: .vaultUI) }
             .disabled(!isUnlocked)
-        }
 
-        CommandMenu(Text("Vault", bundle: .vaultUI)) {
+            Divider()
+
             Button { Task { _ = await store.sync(forceFullSync: true) } } label: { Text("Sync Vault", bundle: .vaultUI) }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!isUnlocked || store.isSyncing)
@@ -484,6 +484,24 @@ private struct MacSettingsHostView: View {
 struct MacWindowAccessor: NSViewRepresentable {
     let onWindowChange: @MainActor (NSWindow?) -> Void
 
+    @MainActor
+    final class Coordinator {
+        weak var lastWindow: NSWindow?
+        var hasReportedWindow = false
+        var onWindowChange: @MainActor (NSWindow?) -> Void
+
+        init(onWindowChange: @escaping @MainActor (NSWindow?) -> Void) {
+            self.onWindowChange = onWindowChange
+        }
+
+        func reportIfChanged(_ window: NSWindow?) {
+            if hasReportedWindow && lastWindow === window { return }
+            hasReportedWindow = true
+            lastWindow = window
+            onWindowChange(window)
+        }
+    }
+
     final class ProbeView: NSView {
         var onMoveToWindow: ((NSWindow?) -> Void)?
 
@@ -493,24 +511,29 @@ struct MacWindowAccessor: NSViewRepresentable {
         }
     }
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onWindowChange: onWindowChange)
+    }
+
     func makeNSView(context: Context) -> ProbeView {
         let view = ProbeView()
-        view.onMoveToWindow = { window in
+        let coordinator = context.coordinator
+        view.onMoveToWindow = { [weak coordinator] window in
             DispatchQueue.main.async {
-                onWindowChange(window)
+                coordinator?.reportIfChanged(window)
             }
         }
         return view
     }
 
     func updateNSView(_ nsView: ProbeView, context: Context) {
-        nsView.onMoveToWindow = { window in
-            DispatchQueue.main.async {
-                onWindowChange(window)
+        let coordinator = context.coordinator
+        coordinator.onWindowChange = onWindowChange
+        if !coordinator.hasReportedWindow || coordinator.lastWindow !== nsView.window {
+            let window = nsView.window
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.reportIfChanged(window)
             }
-        }
-        DispatchQueue.main.async {
-            onWindowChange(nsView.window)
         }
     }
 }

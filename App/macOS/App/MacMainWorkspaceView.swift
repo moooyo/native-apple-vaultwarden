@@ -10,7 +10,21 @@ struct MacMainWorkspaceView: View {
     @Bindable var appState: MacAppState
     let store: VaultStore
     let account: AccountInfo
-    @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
+    @State private var isSidebarCollapsed = false
+
+    private var twoColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { isSidebarCollapsed ? .detailOnly : .all },
+            set: { isSidebarCollapsed = ($0 == .detailOnly) }
+        )
+    }
+
+    private var threeColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { isSidebarCollapsed ? .doubleColumn : .all },
+            set: { isSidebarCollapsed = ($0 == .doubleColumn || $0 == .detailOnly) }
+        )
+    }
 
     private var searchPrompt: Text {
         let dest = appState.sidebarSelection ?? .allItems
@@ -53,42 +67,44 @@ struct MacMainWorkspaceView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $sidebarVisibility) {
-            MacSidebarColumnView(appState: appState, store: store, account: account)
-                .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
-        } detail: {
-            Group {
-                if appState.sidebarSelection?.isWorkspaceOnly == true {
+        Group {
+            if appState.sidebarSelection?.isWorkspaceOnly == true {
+                NavigationSplitView(columnVisibility: twoColumnVisibility) {
+                    MacSidebarColumnView(appState: appState, store: store, account: account)
+                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+                } detail: {
                     MacVaultDetailColumnView(appState: appState, store: store)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                         .vaultToastHost(coordinator: store.toastCoordinator)
-                } else {
-                    HSplitView {
-                        MacVaultListColumnView(
-                            appState: appState,
-                            store: store,
-                            isSidebarCollapsed: sidebarVisibility == .detailOnly
+                }
+            } else {
+                NavigationSplitView(columnVisibility: threeColumnVisibility) {
+                    MacSidebarColumnView(appState: appState, store: store, account: account)
+                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 300)
+                } content: {
+                    MacVaultListColumnView(
+                        appState: appState,
+                        store: store,
+                        isSidebarCollapsed: isSidebarCollapsed
+                    )
+                    .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
+                } detail: {
+                    MacVaultDetailColumnView(
+                        appState: appState,
+                        store: store,
+                        toolbarSearch: MacToolbarSearchConfig(
+                            text: $appState.searchQuery,
+                            isPresented: $appState.isSearchPresented,
+                            prompt: searchPrompt,
+                            onSubmitOrArrowDown: {
+                                appState.selectFirstDisplayedItem()
+                            }
                         )
-                        .frame(minWidth: 240, idealWidth: 300, maxWidth: 420, maxHeight: .infinity)
-
-                        MacVaultDetailColumnView(
-                            appState: appState,
-                            store: store,
-                            toolbarSearch: MacToolbarSearchConfig(
-                                text: $appState.searchQuery,
-                                isPresented: $appState.isSearchPresented,
-                                prompt: searchPrompt,
-                                onSubmitOrArrowDown: {
-                                    appState.selectFirstDisplayedItem()
-                                }
-                            )
-                        )
-                        .frame(minWidth: 360, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
-                        .vaultToastHost(coordinator: store.toastCoordinator)
-                    }
+                    )
+                    .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+                    .vaultToastHost(coordinator: store.toastCoordinator)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 560, ideal: 960)
         }
         .workspaceAlertsAndReprompt(
             store: store,
