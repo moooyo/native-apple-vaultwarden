@@ -52,11 +52,15 @@ struct MacVaultListColumnView: View {
         .navigationTitle(listColumnTitleText)
         .toolbar {
             if !isSidebarCollapsed {
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItem(placement: .primaryAction) {
                     sortOrderMenu(compact: false)
-                    if appState.sidebarSelection == .trash {
+                }
+                if appState.sidebarSelection == .trash {
+                    ToolbarItem(placement: .primaryAction) {
                         emptyTrashButton(compact: false)
-                    } else if appState.sidebarSelection != .archive {
+                    }
+                } else if appState.sidebarSelection != .archive {
+                    ToolbarItem(placement: .primaryAction) {
                         newItemButton(compact: false)
                     }
                 }
