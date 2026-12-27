@@ -294,9 +294,9 @@ private struct MacSidebarAccountButton: View {
         } label: {
             HStack(spacing: 9) {
                 AccountInitialsAvatar(email: account.email, name: account.name, size: 26)
-                Text(account.email)
+                Text(verbatim: account.email)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
