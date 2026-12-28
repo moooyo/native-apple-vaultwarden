@@ -54,6 +54,16 @@ extension VaultEngine {
         )
     }
 
+    /// Reports the domain/URL just filled by AutoFill to the running macOS host app (in memory only)
+    /// so the menu bar can prioritize matching logins and verification codes immediately afterward.
+    @discardableResult
+    public func reportAutoFillRecentDomain(_ rawDomain: String) async -> Bool {
+        guard configuration.mode == .autoFill else { return false }
+        let trimmed = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return await autoFillSessionBridge.reportRecentDomain(trimmed)
+    }
+
     // MARK: - Memory Pressure
 
     public func handleMemoryWarning() async {

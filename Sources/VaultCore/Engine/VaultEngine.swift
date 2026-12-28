@@ -334,9 +334,15 @@ public actor VaultEngine {
         autoFillSessionBridge.setClipboardClearHandler(handler)
     }
 
+    public func setAutoFillRecentDomainHandler(_ handler: (@Sendable (String) -> Void)?) {
+        guard configuration.mode == .app else { return }
+        autoFillSessionBridge.setRecentDomainHandler(handler)
+    }
+
     public func stopAutoFillSessionBridgeForTeardown() async {
         guard configuration.mode == .app else { return }
         autoFillSessionBridge.setClipboardClearHandler(nil)
+        autoFillSessionBridge.setRecentDomainHandler(nil)
         await autoFillSessionBridge.stopForTeardown()
     }
 
@@ -465,6 +471,10 @@ public actor VaultEngine {
         let items = try await VaultCrypto.buildItemIndicesOffloaded(from: ciphers, using: userKey)
         try requireEpoch(expectedEpoch)
 
+        rawEquivalentDomainGroups = localState.equivalentDomains
+        didBuildEquivalentMatcher = false
+        equivalentMatcher = EquivalentDomainMatcher()
+        didLoadAutoFillLocalState = true
         recentUseCache = localState.recentUse
         didLoadRecentUse = true
         applyProjections(items: items, folders: folders, sends: sends, userKey: userKey)

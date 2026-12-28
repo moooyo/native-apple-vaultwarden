@@ -115,6 +115,7 @@ final class MacAppState {
     private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var activityAdapter: MacSystemActivityAdapter?
     let globalHotKeyManager = MacGlobalHotKeyManager()
+    let activeWebsiteDetector = MacActiveWebsiteDetector()
 
     private(set) var bootstrapError: String?
     @ObservationIgnored private var isBootstrapping = false
@@ -122,6 +123,7 @@ final class MacAppState {
     @ObservationIgnored private var lastObservedGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedPhase: VaultStore.Phase = .signedOut
     @ObservationIgnored private var lastObservedHotKeyEnabled: Bool = false
+    @ObservationIgnored private var lastObservedDetectWebsiteEnabled: Bool = true
     @ObservationIgnored private var initialSyncTask: Task<Void, Never>?
     @ObservationIgnored private var deferredEditTask: Task<Void, Never>?
     @ObservationIgnored private var preserveSelectionOnNextSidebarChange = false
@@ -225,6 +227,11 @@ final class MacAppState {
                     VaultClipboard.shared.trackExternalSecret(changeCount: changeCount, lifetime: lifetime)
                 }
             }
+            await result.engine.setAutoFillRecentDomainHandler { [weak self] domain in
+                Task { @MainActor [weak self] in
+                    self?.activeWebsiteDetector.recordAutoFillDomain(domain)
+                }
+            }
 
             let store = VaultStore(engine: result.engine)
             await sshServer.setApprovalHandler { [weak store] request in
@@ -261,6 +268,7 @@ final class MacAppState {
             }
 
             activity.start()
+            activeWebsiteDetector.start()
             startObservingWindowFocus()
             startObservingStoreLifecycle()
             handlePhaseChanged()
@@ -274,6 +282,7 @@ final class MacAppState {
     func shutdownForTermination() async {
         isObservingStore = false
         stopObservingWindowFocus()
+        activeWebsiteDetector.stop()
         initialSyncTask?.cancel()
         initialSyncTask = nil
         deferredEditTask?.cancel()
@@ -379,6 +388,7 @@ final class MacAppState {
         lastObservedGeneration = store.contentGeneration
         lastObservedPhase = store.phase
         lastObservedHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+        lastObservedDetectWebsiteEnabled = store.policy.detectActiveWebsiteInMenuBar
         trackNextStoreLifecycleChange()
     }
 
@@ -388,6 +398,7 @@ final class MacAppState {
             _ = store.contentGeneration
             _ = store.phase
             _ = store.policy.globalLockHotKeyEnabled
+            _ = store.policy.detectActiveWebsiteInMenuBar
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.processObservedStoreLifecycleChange()
@@ -400,6 +411,7 @@ final class MacAppState {
         var currentGeneration = lastObservedGeneration
         var currentPhase = lastObservedPhase
         var currentHotKeyEnabled = lastObservedHotKeyEnabled
+        var currentDetectWebsiteEnabled = lastObservedDetectWebsiteEnabled
 
         // Re-arm observation synchronously while reading the current snapshot so lock, sign-out,
         // or clipboard-clear transitions can never be dropped while async work is in flight.
@@ -407,6 +419,7 @@ final class MacAppState {
             currentGeneration = store.contentGeneration
             currentPhase = store.phase
             currentHotKeyEnabled = store.policy.globalLockHotKeyEnabled
+            currentDetectWebsiteEnabled = store.policy.detectActiveWebsiteInMenuBar
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.processObservedStoreLifecycleChange()
@@ -420,6 +433,14 @@ final class MacAppState {
         if currentHotKeyEnabled != lastObservedHotKeyEnabled {
             lastObservedHotKeyEnabled = currentHotKeyEnabled
             syncGlobalHotKeyRegistration()
+        }
+        if currentDetectWebsiteEnabled != lastObservedDetectWebsiteEnabled {
+            lastObservedDetectWebsiteEnabled = currentDetectWebsiteEnabled
+            if currentDetectWebsiteEnabled {
+                activeWebsiteDetector.resetDismissedPermissionPrompts()
+            } else {
+                activeWebsiteDetector.clearRecentAutoFillHint()
+            }
         }
         if currentPhase != lastObservedPhase {
             let sameUnlockedAccount: Bool = {
@@ -484,6 +505,7 @@ final class MacAppState {
     func handleContentGenerationChanged() {
         if store?.isUnlocked != true {
             NSApp.keyWindow?.makeFirstResponder(nil)
+            activeWebsiteDetector.clearRecentAutoFillHint()
         }
         VaultClipboard.shared.clearIfOwned()
         syncGlobalHotKeyRegistration()
@@ -517,11 +539,13 @@ final class MacAppState {
         case .locked:
             initialSyncTask?.cancel()
             initialSyncTask = nil
+            activeWebsiteDetector.clearRecentAutoFillHint()
             globalHotKeyManager.unregister()
             store.globalLockHotKeyConflict = false
         case .signedOut:
             initialSyncTask?.cancel()
             initialSyncTask = nil
+            activeWebsiteDetector.clearRecentAutoFillHint()
             sidebarSelection = .allItems
             searchQuery = ""
             globalHotKeyManager.unregister()

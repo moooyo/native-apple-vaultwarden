@@ -4,33 +4,63 @@ import SwiftUI
 import VaultBase
 import VaultCore
 
-/// Reusable macOS Menu Bar popover UI aligned with `Mac-MenuBar.dc.html` and `CHANGES-2026-12-18.md §5`.
+/// Website context detected for the macOS menu bar popover (from browser Automation or recent AutoFill).
+public struct MacMenuBarSiteContext: Sendable, Equatable {
+    public enum Source: Sendable, Equatable {
+        case browser(name: String)
+        case recentAutoFill
+    }
+
+    public struct PermissionPrompt: Sendable, Equatable {
+        public let browserBundleID: String
+        public let browserName: String
+
+        public init(browserBundleID: String, browserName: String) {
+            self.browserBundleID = browserBundleID
+            self.browserName = browserName
+        }
+    }
+
+    public let rawURL: String
+    public let displayHost: String
+    public let source: Source
+
+    public init(rawURL: String, displayHost: String, source: Source) {
+        self.rawURL = rawURL
+        self.displayHost = displayHost
+        self.source = source
+    }
+}
+
+/// Reusable macOS Menu Bar popover UI focused on logins and live verification codes.
+///
+/// Default view shows only active Login items matching the detected current website (if any)
+/// followed by Login items with valid TOTP codes. Searching queries all active Login items.
+/// Primary row click copies the verification code when available, falling back to password.
 public struct MacMenuBarPopoverContent: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.controlActiveState) private var controlActiveState
 
     private let store: VaultStore
     private let autoPromptBiometrics: Bool
+    private let siteContext: MacMenuBarSiteContext?
+    private let browserPermissionPrompt: MacMenuBarSiteContext.PermissionPrompt?
+    private let onAuthorizeBrowser: ((String) -> Void)?
+    private let onDismissBrowserPrompt: ((String) -> Void)?
     private let onNavigateToCipher: (String) -> Void
     private let onGenerateAndCopyPassword: () -> Bool
     private let onOpenMainWindow: () -> Void
 
-    private struct CachedTOTP {
-        let period: Int
-        let step: Int
-        let code: String
-    }
-
     internal enum InlineRepromptAction: Sendable, Equatable {
         case copyPassword
         case copyTOTP
-        case copyPrimaryField
 
         var reasonKey: LocalizedStringKey {
             switch self {
             case .copyPassword: "Confirm master password to copy password"
             case .copyTOTP: "Confirm master password to copy verification code"
-            case .copyPrimaryField: "Confirm master password to copy item"
             }
         }
 
@@ -38,15 +68,26 @@ public struct MacMenuBarPopoverContent: View {
             switch self {
             case .copyPassword: "p"
             case .copyTOTP: "c"
-            case .copyPrimaryField: "primary"
             }
         }
     }
 
-    private struct PrimaryCopyField {
-        let value: String
-        let label: String
-        let isSensitive: Bool
+    internal enum PrimaryRowAction: Equatable {
+        case copyTOTP
+        case copyPassword
+        case copyUsername(String)
+        case openInApp
+    }
+
+    internal struct QuickListSections: Equatable {
+        let isSearching: Bool
+        let matchedSiteItems: [VaultItemIndex]
+        let verificationCodeItems: [VaultItemIndex]
+        let searchResultItems: [VaultItemIndex]
+
+        var orderedItems: [VaultItemIndex] {
+            isSearching ? searchResultItems : (matchedSiteItems + verificationCodeItems)
+        }
     }
 
     private struct InlineRepromptRequest {
@@ -55,13 +96,29 @@ public struct MacMenuBarPopoverContent: View {
         let action: InlineRepromptAction
     }
 
+    private struct TOTPReloadKey: Hashable {
+        let isVisible: Bool
+        let isUnlocked: Bool
+        let vaultRevision: UInt64
+    }
+
+    private struct SiteMatchKey: Hashable {
+        let isVisible: Bool
+        let isUnlocked: Bool
+        let vaultRevision: UInt64
+        let rawURL: String?
+    }
+
     @State private var quickQuery = ""
     @State private var selectedRowID: String?
     @State private var keyboardScrollTrigger = 0
     @State private var searchFocusTrigger = 0
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
-    @State private var liveTOTPCodes: [String: CachedTOTP] = [:]
+    @State private var totpSnapshotsByID: [String: TOTPCodeSnapshot] = [:]
+    @State private var expiringCipherIDs: Set<String> = []
+    @State private var recentUseDates: [String: Date] = [:]
+    @State private var matchedSiteItems: [VaultItemIndex] = []
     @State private var isPopoverVisible = false
     @State private var unlockError: String?
     @State private var biometrics = MacEmbeddedBiometricController()
@@ -79,28 +136,179 @@ public struct MacMenuBarPopoverContent: View {
     public init(
         store: VaultStore,
         autoPromptBiometrics: Bool = true,
+        siteContext: MacMenuBarSiteContext? = nil,
+        browserPermissionPrompt: MacMenuBarSiteContext.PermissionPrompt? = nil,
+        onAuthorizeBrowser: ((String) -> Void)? = nil,
+        onDismissBrowserPrompt: ((String) -> Void)? = nil,
         onNavigateToCipher: @escaping (String) -> Void,
         onGenerateAndCopyPassword: @escaping () -> Bool,
         onOpenMainWindow: @escaping () -> Void
     ) {
         self.store = store
         self.autoPromptBiometrics = autoPromptBiometrics
+        self.siteContext = siteContext
+        self.browserPermissionPrompt = browserPermissionPrompt
+        self.onAuthorizeBrowser = onAuthorizeBrowser
+        self.onDismissBrowserPrompt = onDismissBrowserPrompt
         self.onNavigateToCipher = onNavigateToCipher
         self.onGenerateAndCopyPassword = onGenerateAndCopyPassword
         self.onOpenMainWindow = onOpenMainWindow
     }
 
-    private var displayedQuickItems: [VaultItemIndex] {
-        let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return Array(store.items(matching: VaultQuery(scope: .active, sortOrder: .modifiedDescending)).prefix(7))
+    // MARK: - Pure Filtering & Ranking Helpers
+
+    internal static func resolvedLoginUsername(for item: VaultItemIndex) -> String? {
+        guard item.type == .login else { return nil }
+        if let username = item.username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty {
+            return username
         }
-        return Array(store.items(matching: VaultQuery(scope: .active, searchQuery: trimmed, sortOrder: .nameAscending)).prefix(8))
+        if let subtitle = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty {
+            return subtitle
+        }
+        return nil
     }
 
+    internal static func primaryRowAction(for item: VaultItemIndex) -> PrimaryRowAction {
+        if item.hasValidTOTP {
+            return .copyTOTP
+        }
+        if item.hasPassword {
+            return .copyPassword
+        }
+        if let username = resolvedLoginUsername(for: item) {
+            return .copyUsername(username)
+        }
+        return .openInApp
+    }
+
+    internal static func buildQuickListSections(
+        allItems: [VaultItemIndex],
+        matchedSiteItems: [VaultItemIndex],
+        recentUseDates: [String: Date],
+        query: String,
+        searchLimit: Int = 25
+    ) -> QuickListSections {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSiteMatches = matchedSiteItems.filter { $0.isActive && $0.type == .login }
+        let siteIDs = Set(activeSiteMatches.map(\.id))
+
+        if trimmed.isEmpty {
+            let totpItems = allItems
+                .filter { $0.isActive && $0.type == .login && $0.hasValidTOTP && !siteIDs.contains($0.id) }
+                .sorted { lhs, rhs in
+                    if lhs.favorite != rhs.favorite { return lhs.favorite }
+                    let lt = recentUseDates[lhs.id] ?? .distantPast
+                    let rt = recentUseDates[rhs.id] ?? .distantPast
+                    if lt != rt { return lt > rt }
+                    let ord = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                    if ord != .orderedSame { return ord == .orderedAscending }
+                    return lhs.id < rhs.id
+                }
+            return QuickListSections(
+                isSearching: false,
+                matchedSiteItems: activeSiteMatches,
+                verificationCodeItems: totpItems,
+                searchResultItems: []
+            )
+        }
+
+        let tokens = VaultStore.searchTokens(from: trimmed)
+        let matched = allItems
+            .filter { $0.isActive && $0.type == .login && VaultStore.matchesSearch($0, tokens: tokens) }
+            .sorted { lhs, rhs in
+                let lhsSite = siteIDs.contains(lhs.id)
+                let rhsSite = siteIDs.contains(rhs.id)
+                if lhsSite != rhsSite { return lhsSite }
+                if lhs.hasValidTOTP != rhs.hasValidTOTP { return lhs.hasValidTOTP }
+                if lhs.favorite != rhs.favorite { return lhs.favorite }
+                let lt = recentUseDates[lhs.id] ?? .distantPast
+                let rt = recentUseDates[rhs.id] ?? .distantPast
+                if lt != rt { return lt > rt }
+                let ord = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if ord != .orderedSame { return ord == .orderedAscending }
+                return lhs.id < rhs.id
+            }
+
+        return QuickListSections(
+            isSearching: true,
+            matchedSiteItems: [],
+            verificationCodeItems: [],
+            searchResultItems: Array(matched.prefix(max(1, searchLimit)))
+        )
+    }
+
+    private var quickSections: QuickListSections {
+        Self.buildQuickListSections(
+            allItems: store.allItems,
+            matchedSiteItems: matchedSiteItems,
+            recentUseDates: recentUseDates,
+            query: quickQuery
+        )
+    }
+
+    private var isLiveTicking: Bool {
+        isPopoverVisible && store.isUnlocked && pendingReprompt == nil && !totpSnapshotsByID.isEmpty
+    }
+
+    private var nextExpirationDate: Date? {
+        totpSnapshotsByID.values.map(\.expirationDate).min()
+    }
+
+    private var expirationTaskID: TimeInterval? {
+        guard isLiveTicking, let next = nextExpirationDate else { return nil }
+        return next.timeIntervalSinceReferenceDate
+    }
+
+    private var nextExpiringTransitionDate: Date? {
+        totpSnapshotsByID.values
+            .filter { $0.reprompt == 0 && !expiringCipherIDs.contains($0.cipherID) }
+            .map { $0.expirationDate.addingTimeInterval(-OTPRingMath.expiringThreshold) }
+            .min()
+    }
+
+    private var expiringTaskID: TimeInterval? {
+        guard isLiveTicking, let next = nextExpiringTransitionDate else { return nil }
+        return next.timeIntervalSinceReferenceDate
+    }
+
+    private var totpReloadKey: TOTPReloadKey {
+        TOTPReloadKey(
+            isVisible: isPopoverVisible,
+            isUnlocked: store.isUnlocked,
+            vaultRevision: store.vaultRevision
+        )
+    }
+
+    private var siteMatchKey: SiteMatchKey {
+        SiteMatchKey(
+            isVisible: isPopoverVisible,
+            isUnlocked: store.isUnlocked,
+            vaultRevision: store.vaultRevision,
+            rawURL: siteContext?.rawURL
+        )
+    }
+
+    private func standard30SecondSnapshot(for displayedItems: [VaultItemIndex]) -> TOTPCodeSnapshot? {
+        for item in displayedItems where item.hasValidTOTP && item.reprompt == 0 {
+            if let snap = totpSnapshotsByID[item.id], snap.period == 30 {
+                return snap
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Body
+
     public var body: some View {
+        let sections = store.isUnlocked ? quickSections : QuickListSections(
+            isSearching: false,
+            matchedSiteItems: [],
+            verificationCodeItems: [],
+            searchResultItems: []
+        )
+        let displayedItems = sections.orderedItems
+
         VStack(alignment: .leading, spacing: 0) {
-            // CHANGES-2026-12-18.md §5: No redundant `● Unlocked` pill in header when unlocked.
             HStack(spacing: VaultTokens.Spacing.sm) {
                 OpenVaultAppIconTile(size: 24)
                 Text("OpenVault", bundle: .module)
@@ -114,6 +322,8 @@ public struct MacMenuBarPopoverContent: View {
                     Text("Master Password Required", bundle: .module)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
+                } else if let standardSnap = standard30SecondSnapshot(for: displayedItems) {
+                    headerCountdownRing(snapshot: standardSnap)
                 }
             }
             .padding(.horizontal, 14)
@@ -125,7 +335,7 @@ public struct MacMenuBarPopoverContent: View {
                 if let pendingReprompt {
                     inlineRepromptContent(for: pendingReprompt)
                 } else {
-                    unlockedMenuContent
+                    unlockedMenuContent(sections: sections)
                 }
 
             case .locked(let account):
@@ -161,6 +371,40 @@ public struct MacMenuBarPopoverContent: View {
             resetTransientState()
         }
         .macWindowKeyFocusObserver(window: $hostWindow, isKey: $hostWindowIsKey)
+        .task(id: totpReloadKey) {
+            guard isPopoverVisible, store.isUnlocked else {
+                clearLiveTOTPState()
+                return
+            }
+            await loadLiveTOTPsAndRecents(at: Date())
+        }
+        .task(id: expirationTaskID) {
+            guard isLiveTicking, let next = nextExpirationDate else { return }
+            let delay = next.timeIntervalSinceNow + 0.05
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, isLiveTicking else { return }
+            await loadLiveTOTPsAndRecents(at: Date())
+        }
+        .task(id: expiringTaskID) {
+            guard isLiveTicking, let nextTransition = nextExpiringTransitionDate else { return }
+            let delay = nextTransition.timeIntervalSinceNow + 0.05
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, isLiveTicking else { return }
+            expiringCipherIDs = computeExpiringCipherIDs(at: Date())
+        }
+        .task(id: siteMatchKey) {
+            guard isPopoverVisible, store.isUnlocked, let rawURL = siteContext?.rawURL else {
+                matchedSiteItems = []
+                return
+            }
+            let matches = await store.engine.matchingLoginItems(forURL: rawURL)
+            guard !Task.isCancelled, isPopoverVisible, store.isUnlocked else { return }
+            matchedSiteItems = matches
+        }
         .onChange(of: isWindowForeground) { _, isForeground in
             if isForeground {
                 if store.isUnlocked && pendingReprompt == nil {
@@ -186,7 +430,11 @@ public struct MacMenuBarPopoverContent: View {
                 }
             case .signedOut:
                 biometrics.cancel()
+                clearLiveTOTPState()
+                matchedSiteItems = []
             case .locked:
+                clearLiveTOTPState()
+                matchedSiteItems = []
                 biometrics.resetRetries()
                 armBiometricsIfForeground()
             }
@@ -209,16 +457,78 @@ public struct MacMenuBarPopoverContent: View {
             && biometrics.contextBox != nil
     }
 
+    private func clearLiveTOTPState() {
+        totpSnapshotsByID = [:]
+        expiringCipherIDs = []
+        recentUseDates = [:]
+    }
+
     private func resetTransientState() {
         copiedResetTask?.cancel()
         copiedResetTask = nil
         copiedKey = nil
         quickQuery = ""
         selectedRowID = nil
-        liveTOTPCodes = [:]
+        clearLiveTOTPState()
+        matchedSiteItems = []
         unlockError = nil
         cancelReprompt()
     }
+
+    private func loadLiveTOTPsAndRecents(at now: Date) async {
+        let startGeneration = store.contentGeneration
+        async let recentSnapshot = store.engine.recentUseDates()
+        let codes = (try? await store.engine.totpCodes(at: now)) ?? []
+        let recents = await recentSnapshot
+        guard !Task.isCancelled,
+              isPopoverVisible,
+              store.isUnlocked,
+              store.contentGeneration == startGeneration else {
+            return
+        }
+        recentUseDates = recents
+        totpSnapshotsByID = Dictionary(uniqueKeysWithValues: codes.map { ($0.cipherID, $0) })
+        expiringCipherIDs = computeExpiringCipherIDs(at: Date())
+    }
+
+    private func computeExpiringCipherIDs(at now: Date) -> Set<String> {
+        Set(totpSnapshotsByID.values.compactMap { snap in
+            guard snap.reprompt == 0 else { return nil }
+            let remaining = TOTPRemainingTime.secondsRemaining(for: snap, at: now)
+            return OTPRingMath.isExpiring(secondsRemaining: remaining) ? snap.cipherID : nil
+        })
+    }
+
+    @ViewBuilder
+    private func headerCountdownRing(snapshot: TOTPCodeSnapshot) -> some View {
+        if isLiveTicking {
+            TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { context in
+                headerCountdownRingContent(snapshot: snapshot, at: context.date)
+            }
+        } else {
+            headerCountdownRingContent(snapshot: snapshot, at: Date())
+        }
+    }
+
+    private func headerCountdownRingContent(snapshot: TOTPCodeSnapshot, at now: Date) -> some View {
+        let remaining = TOTPRemainingTime.secondsRemaining(for: snapshot, at: now)
+        let wholeSeconds = TOTPRemainingTime.wholeSecondsRemaining(for: snapshot, at: now)
+        return OTPRingCountdown(
+            secondsRemaining: remaining,
+            period: 30,
+            size: 22,
+            lineWidth: 1.8,
+            showsLabel: true,
+            primaryLabelColor: true,
+            scalesWithDynamicType: false
+        )
+        .help(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("All 30-second codes refresh in \(wholeSeconds) seconds", bundle: .module))
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    // MARK: - Biometrics & Locked State
 
     private func armBiometricsIfForeground() {
         guard autoPromptBiometrics,
@@ -359,15 +669,15 @@ public struct MacMenuBarPopoverContent: View {
         .padding(.bottom, 14)
     }
 
+    // MARK: - Unlocked Content
+
     @ViewBuilder
-    private var unlockedMenuContent: some View {
-        let items = displayedQuickItems
-        let isSearching = !quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func unlockedMenuContent(sections: QuickListSections) -> some View {
+        let items = sections.orderedItems
+        let isSearching = sections.isSearching
         let activeRowID = resolvedActiveRowID(in: items)
         let activeItem = items.first { $0.id == activeRowID }
-        let activeUsername = (activeItem?.type == .login)
-            ? activeItem?.subtitle.flatMap { $0.isEmpty ? nil : $0 }
-            : nil
+        let activeUsername = activeItem.flatMap(Self.resolvedLoginUsername(for:))
         let useGlobalLockHint = store.policy.globalLockHotKeyEnabled && !store.globalLockHotKeyConflict
 
         HStack(spacing: 6) {
@@ -393,7 +703,7 @@ public struct MacMenuBarPopoverContent: View {
             .frame(maxWidth: .infinity)
             .frame(height: 20)
             .macPlaceholder(when: quickQuery.isEmpty) {
-                Text("Search Vault", bundle: .module)
+                Text("Search Logins", bundle: .module)
                     .font(.system(size: 13))
             }
 
@@ -418,50 +728,74 @@ public struct MacMenuBarPopoverContent: View {
             selectedRowID = nil
         }
 
+        let showBrowserPrompt = !isSearching && browserPermissionPrompt != nil
+
+        if let prompt = browserPermissionPrompt, showBrowserPrompt {
+            browserAuthorizationBanner(prompt: prompt)
+        }
+
         if !isSearching && items.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "tray")
+            VStack(spacing: 6) {
+                Image(systemName: "clock.badge.checkmark")
                     .font(.system(size: 24, weight: .regular))
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
-                Text("No recent items", bundle: .module)
+                Text("No Verification Codes", bundle: .module)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("Search to find any login item", bundle: .module)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
             .frame(height: 160)
         } else {
-            Text(isSearching ? "Results" : "Recent", bundle: .module)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
-                .accessibilityAddTraits(.isHeader)
-
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if items.isEmpty {
-                            Text("No matching items", bundle: .module)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if isSearching {
+                            sectionHeader(title: Text("Logins", bundle: .module), topPadding: 10)
+                            if sections.searchResultItems.isEmpty {
+                                Text("No matching logins", bundle: .module)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 24)
+                            } else {
+                                ForEach(sections.searchResultItems) { item in
+                                    quickItemRow(item: item, isActive: item.id == activeRowID)
+                                        .id("search:\(item.id)")
+                                }
+                            }
                         } else {
-                            ForEach(items) { item in
-                                quickItemRow(item: item, isActive: item.id == activeRowID)
-                                    .id(item.id)
+                            if !sections.matchedSiteItems.isEmpty, let siteContext {
+                                siteSectionHeader(context: siteContext)
+                                ForEach(sections.matchedSiteItems) { item in
+                                    quickItemRow(item: item, isActive: item.id == activeRowID)
+                                        .id("site:\(item.id)")
+                                }
+                            }
+
+                            if !sections.verificationCodeItems.isEmpty {
+                                sectionHeader(
+                                    title: Text("Verification Codes", bundle: .module),
+                                    topPadding: sections.matchedSiteItems.isEmpty ? 10 : 12
+                                )
+                                ForEach(sections.verificationCodeItems) { item in
+                                    quickItemRow(item: item, isActive: item.id == activeRowID)
+                                        .id("totp:\(item.id)")
+                                }
                             }
                         }
                     }
                     .padding(.horizontal, 8)
+                    .padding(.bottom, 4)
                 }
-                .frame(height: 338)
+                .frame(height: showBrowserPrompt ? 298 : 338)
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: keyboardScrollTrigger) { _, _ in
-                    if let id = selectedRowID {
-                        proxy.scrollTo(id)
+                    if let id = selectedRowID, let target = scrollTargetID(for: id, in: sections) {
+                        proxy.scrollTo(target)
                     }
                 }
             }
@@ -527,13 +861,117 @@ public struct MacMenuBarPopoverContent: View {
         }
     }
 
+    private func scrollTargetID(for cipherID: String, in sections: QuickListSections) -> String? {
+        if sections.isSearching {
+            return sections.searchResultItems.contains(where: { $0.id == cipherID }) ? "search:\(cipherID)" : nil
+        }
+        if sections.matchedSiteItems.contains(where: { $0.id == cipherID }) {
+            return "site:\(cipherID)"
+        }
+        if sections.verificationCodeItems.contains(where: { $0.id == cipherID }) {
+            return "totp:\(cipherID)"
+        }
+        return nil
+    }
+
+    private func browserAuthorizationBanner(prompt: MacMenuBarSiteContext.PermissionPrompt) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return HStack(spacing: 8) {
+            Image(systemName: "globe")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .linkColor))
+                .accessibilityHidden(true)
+
+            Text("Detect website in \(prompt.browserName)", bundle: .module)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            if let onAuthorizeBrowser {
+                Button {
+                    onAuthorizeBrowser(prompt.browserBundleID)
+                } label: {
+                    Text("Allow", bundle: .module)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let onDismissBrowserPrompt {
+                Button {
+                    onDismissBrowserPrompt(prompt.browserBundleID)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Dismiss", bundle: .module))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10), in: shape)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+    }
+
+    private func sectionHeader(title: Text, topPadding: CGFloat) -> some View {
+        title
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.top, topPadding)
+            .padding(.bottom, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func siteSectionHeader(context: MacMenuBarSiteContext) -> some View {
+        HStack(spacing: 5) {
+            switch context.source {
+            case .browser:
+                Image(systemName: "globe")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .linkColor))
+                    .accessibilityHidden(true)
+                Text("Current Website · \(context.displayHost)", bundle: .module)
+                    .foregroundStyle(Color(nsColor: .linkColor))
+            case .recentAutoFill:
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text("Recent AutoFill · \(context.displayHost)", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        .accessibilityAddTraits(.isHeader)
+    }
+
     private func resolvedActiveRowID(in items: [VaultItemIndex]) -> String? {
         if let selectedRowID, items.contains(where: { $0.id == selectedRowID }) { return selectedRowID }
         return items.first?.id
     }
 
     private func quickItemRow(item: VaultItemIndex, isActive: Bool) -> some View {
-        let username = (item.type == .login) ? item.subtitle.flatMap { $0.isEmpty ? nil : $0 } : nil
+        let username = Self.resolvedLoginUsername(for: item)
+        let showUsernameButton = username != nil && (isActive || copiedKey == "\(item.id)-u")
+        let showPasswordButton = item.hasPassword && (isActive || copiedKey == "\(item.id)-p")
 
         return HStack(spacing: 6) {
             Button {
@@ -547,11 +985,8 @@ public struct MacMenuBarPopoverContent: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if let subtitleText = VaultItemRow.defaultSubtitleText(
-                            for: item,
-                            showLoginUsername: store.policy.showUsernamesInList
-                        ) {
-                            subtitleText
+                        if store.policy.showUsernamesInList, let username {
+                            Text(username)
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -564,17 +999,14 @@ public struct MacMenuBarPopoverContent: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(isActive ? .isSelected : [])
             .accessibilityActions {
+                if item.hasValidTOTP {
+                    Button { copyQuickTOTP(item: item) } label: { Text("Copy Verification Code", bundle: .module) }
+                }
                 if let username {
                     Button { copyQuickUsername(username, cipherID: item.id) } label: { Text("Copy Username", bundle: .module) }
                 }
                 if item.hasPassword {
                     Button { copyQuickPassword(item: item) } label: { Text("Copy Password", bundle: .module) }
-                }
-                if item.hasValidTOTP {
-                    Button { copyQuickTOTP(item: item) } label: { Text("Copy Verification Code", bundle: .module) }
-                }
-                if item.type != .login {
-                    Button { copyQuickPrimaryField(item: item) } label: { Text("Copy", bundle: .module) }
                 }
                 Button {
                     onNavigateToCipher(item.id)
@@ -584,50 +1016,29 @@ public struct MacMenuBarPopoverContent: View {
                 }
             }
 
-            if copiedKey == "\(item.id)-primary" {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(VaultTokens.Colors.strong)
-                    .frame(width: 24, height: 28)
-                    .accessibilityLabel(Text("Copied", bundle: .module))
-            }
-
-            if isActive {
-                HStack(spacing: 4) {
-                    if let username {
-                        quickActionButton(
-                            symbol: copiedKey == "\(item.id)-u" ? "checkmark" : "person",
-                            help: "Copy Username"
-                        ) { copyQuickUsername(username, cipherID: item.id) }
-                    }
-
-                    if item.hasPassword {
-                        quickActionButton(
-                            symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
-                            help: "Copy Password"
-                        ) { copyQuickPassword(item: item) }
-                    }
-
-                    if item.hasValidTOTP && isPopoverVisible {
-                        if item.reprompt != 0 {
-                            quickActionButton(
-                                symbol: copiedKey == "\(item.id)-c" ? "checkmark" : "lock.fill",
-                                help: "Copy Verification Code"
-                            ) {
-                                copyQuickTOTP(item: item)
-                            }
-                        } else {
-                            quickTOTPButton(item: item)
-                        }
-                    }
-
+            HStack(spacing: 4) {
+                if showUsernameButton, let username {
                     quickActionButton(
-                        symbol: "arrow.up.forward.square",
-                        help: "Open in OpenVault"
+                        symbol: copiedKey == "\(item.id)-u" ? "checkmark" : "person",
+                        help: "Copy Username"
                     ) {
-                        onNavigateToCipher(item.id)
-                        onOpenMainWindow()
+                        selectedRowID = item.id
+                        copyQuickUsername(username, cipherID: item.id)
                     }
+                }
+
+                if showPasswordButton {
+                    quickActionButton(
+                        symbol: copiedKey == "\(item.id)-p" ? "checkmark" : "key.fill",
+                        help: "Copy Password"
+                    ) {
+                        selectedRowID = item.id
+                        copyQuickPassword(item: item)
+                    }
+                }
+
+                if item.hasValidTOTP {
+                    quickTOTPPill(item: item)
                 }
             }
         }
@@ -638,15 +1049,39 @@ public struct MacMenuBarPopoverContent: View {
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .onHover { if $0 { selectedRowID = item.id } }
+        .contextMenu {
+            if item.hasValidTOTP {
+                Button { copyQuickTOTP(item: item) } label: {
+                    Label { Text("Copy Verification Code", bundle: .module) } icon: { Image(systemName: "clock") }
+                }
+            }
+            if let username {
+                Button { copyQuickUsername(username, cipherID: item.id) } label: {
+                    Label { Text("Copy Username", bundle: .module) } icon: { Image(systemName: "person") }
+                }
+            }
+            if item.hasPassword {
+                Button { copyQuickPassword(item: item) } label: {
+                    Label { Text("Copy Password", bundle: .module) } icon: { Image(systemName: "key.fill") }
+                }
+            }
+            Divider()
+            Button {
+                onNavigateToCipher(item.id)
+                onOpenMainWindow()
+            } label: {
+                Label { Text("Open in OpenVault", bundle: .module) } icon: { Image(systemName: "arrow.up.forward.square") }
+            }
+        }
     }
 
     private func quickActionButton(symbol: String, help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         return Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(symbol == "checkmark" ? VaultTokens.Colors.strong : .primary)
-                .frame(width: 28, height: 28)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(symbol == "checkmark" ? VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme) : .primary)
+                .frame(width: 26, height: 26)
                 .background(VaultTokens.Colors.cardBackground, in: shape)
                 .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
         }
@@ -655,66 +1090,100 @@ public struct MacMenuBarPopoverContent: View {
         .accessibilityLabel(Text(help, bundle: .module))
     }
 
-    private func quickTOTPButton(item: VaultItemIndex) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    private func quickTOTPPill(item: VaultItemIndex) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         let isCopied = copiedKey == "\(item.id)-c"
-        let cached = liveTOTPCodes[item.id]
-        let period = max(1, cached?.period ?? 30)
-        let currentStep = Int(Date().timeIntervalSince1970) / period
-        let formattedCode = (cached?.step == currentStep ? cached?.code : nil).map(OTPRingMath.formattedCode)
+        let isLocked = item.reprompt != 0
+        let snapshot = isLocked ? nil : totpSnapshotsByID[item.id]
+        let formattedCode = snapshot?.code.map(OTPRingMath.formattedCode)
+        let isExpiring = !isLocked && expiringCipherIDs.contains(item.id)
+        let borderColor: Color = if isCopied {
+            VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme).opacity(0.75)
+        } else if isExpiring {
+            VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme).opacity(0.55)
+        } else {
+            VaultTokens.Colors.separator
+        }
 
-        return Button { copyQuickTOTP(item: item) } label: {
-            Group {
+        return Button {
+            selectedRowID = item.id
+            copyQuickTOTP(item: item)
+        } label: {
+            HStack(spacing: 4) {
                 if isCopied {
                     Text("Copied", bundle: .module)
-                        .foregroundStyle(VaultTokens.Colors.strong)
+                        .foregroundStyle(VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme))
+                } else if isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("••• •••")
+                        .foregroundStyle(.secondary)
                 } else if let formattedCode {
+                    if let snapshot, snapshot.period != 30 {
+                        nonStandardPeriodRing(snapshot: snapshot)
+                    }
                     Text(formattedCode)
+                        .foregroundStyle(
+                            isExpiring
+                                ? VaultTokens.Colors.accessibleOrange(colorScheme: colorScheme)
+                                : .primary
+                        )
+                        .contentTransition(reduceMotion ? .identity : .numericText())
                         .environment(\.layoutDirection, .leftToRight)
                         .privacySensitive()
                 } else {
-                    Text("Code", bundle: .module)
+                    Text("••• •••")
+                        .foregroundStyle(.secondary)
                 }
             }
             .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
             .monospacedDigit()
             .lineLimit(1)
-            .frame(width: 64, height: 28)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 68, minHeight: 26, maxHeight: 26)
             .background(VaultTokens.Colors.cardBackground, in: shape)
-            .overlay(shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5))
+            .overlay(shape.strokeBorder(borderColor, lineWidth: (isCopied || contrast == .increased) ? 1 : 0.5))
         }
         .buttonStyle(.plain)
         .help(Text("Copy Verification Code", bundle: .module))
         .accessibilityLabel(Text("Copy Verification Code", bundle: .module))
-        .accessibilityValue(formattedCode.map(Text.init) ?? Text("Code", bundle: .module))
-        .task(id: item.id) {
-            guard item.reprompt == 0 else { return }
-            // Debounce rapid pointer sweeps across menu bar rows before decrypting TOTP secret.
-            if let existing = liveTOTPCodes[item.id],
-               existing.step == Int(Date().timeIntervalSince1970) / max(1, existing.period) {
-                let periodSeconds = Double(max(1, existing.period))
-                let rem = periodSeconds - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: periodSeconds)
-                try? await Task.sleep(for: .seconds(max(0.1, rem + 0.05)))
-            } else {
-                try? await Task.sleep(for: .milliseconds(120))
+        .accessibilityValue(
+            isLocked
+                ? Text("Master password required", bundle: .module)
+                : (formattedCode.map(Text.init) ?? Text("Code", bundle: .module))
+        )
+    }
+
+    @ViewBuilder
+    private func nonStandardPeriodRing(snapshot: TOTPCodeSnapshot) -> some View {
+        if isLiveTicking {
+            TimelineView(.periodic(from: TOTPRemainingTime.wholeSecondAnchor(), by: 1.0)) { context in
+                OTPRingCountdown(
+                    secondsRemaining: TOTPRemainingTime.secondsRemaining(for: snapshot, at: context.date),
+                    period: TimeInterval(max(1, snapshot.period)),
+                    size: 14,
+                    lineWidth: 1.5,
+                    showsLabel: false,
+                    scalesWithDynamicType: false
+                )
             }
-            while !Task.isCancelled {
-                let now = Date()
-                if let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: now),
-                   let code = snapshot.code {
-                    let p = max(1, snapshot.period)
-                    liveTOTPCodes[item.id] = CachedTOTP(period: p, step: Int(now.timeIntervalSince1970) / p, code: code)
-                    let delay = max(0.1, snapshot.expirationDate.timeIntervalSinceNow + 0.05)
-                    try? await Task.sleep(for: .seconds(delay))
-                } else {
-                    break
-                }
-            }
+        } else {
+            OTPRingCountdown(
+                secondsRemaining: TOTPRemainingTime.secondsRemaining(for: snapshot, at: Date()),
+                period: TimeInterval(max(1, snapshot.period)),
+                size: 14,
+                lineWidth: 1.5,
+                showsLabel: false,
+                scalesWithDynamicType: false
+            )
         }
     }
 
+    // MARK: - Selection & Copy Actions
+
     private func moveSelection(delta: Int) {
-        let items = displayedQuickItems
+        let items = quickSections.orderedItems
         guard !items.isEmpty else { return }
         let idx = items.firstIndex { $0.id == resolvedActiveRowID(in: items) } ?? 0
         selectedRowID = items[max(0, min(items.count - 1, idx + delta))].id
@@ -722,85 +1191,22 @@ public struct MacMenuBarPopoverContent: View {
     }
 
     private func copyActiveRowPrimarySecret() {
-        let items = displayedQuickItems
+        let items = quickSections.orderedItems
         guard let target = items.first(where: { $0.id == resolvedActiveRowID(in: items) }) else { return }
         copyPrimarySecret(for: target)
     }
 
     private func copyPrimarySecret(for item: VaultItemIndex) {
-        if item.type == .login {
-            if item.hasPassword {
-                copyQuickPassword(item: item)
-            } else if item.hasValidTOTP {
-                copyQuickTOTP(item: item)
-            } else if let username = item.subtitle, !username.isEmpty {
-                copyQuickUsername(username, cipherID: item.id)
-            } else {
-                onNavigateToCipher(item.id)
-                onOpenMainWindow()
-            }
-        } else {
-            copyQuickPrimaryField(item: item)
-        }
-    }
-
-    private static func primaryCopyableField(from detail: PlaintextCipher) -> PrimaryCopyField? {
-        switch detail.type {
-        case .login:
-            if let password = detail.login?.password, !password.isEmpty {
-                return PrimaryCopyField(value: password, label: String(localized: "Password", bundle: .module), isSensitive: true)
-            }
-            if let username = detail.login?.username, !username.isEmpty {
-                return PrimaryCopyField(value: username, label: String(localized: "Username", bundle: .module), isSensitive: false)
-            }
-            return nil
-
-        case .card:
-            if let number = detail.card?.number, !number.isEmpty {
-                return PrimaryCopyField(value: number, label: String(localized: "Card Number", bundle: .module), isSensitive: true)
-            }
-            if let code = detail.card?.code, !code.isEmpty {
-                return PrimaryCopyField(value: code, label: String(localized: "Security Code", bundle: .module), isSensitive: true)
-            }
-            if let holder = detail.card?.cardholderName, !holder.isEmpty {
-                return PrimaryCopyField(value: holder, label: String(localized: "Cardholder Name", bundle: .module), isSensitive: false)
-            }
-            return nil
-
-        case .secureNote:
-            if let notes = detail.notes, !notes.isEmpty {
-                return PrimaryCopyField(value: notes, label: String(localized: "Content", bundle: .module), isSensitive: true)
-            }
-            return nil
-
-        case .sshKey:
-            if let publicKey = detail.sshKey?.publicKey, !publicKey.isEmpty {
-                return PrimaryCopyField(value: publicKey, label: String(localized: "Public Key", bundle: .module), isSensitive: false)
-            }
-            if let fingerprint = detail.sshKey?.keyFingerprint, !fingerprint.isEmpty {
-                return PrimaryCopyField(value: fingerprint, label: String(localized: "Fingerprint", bundle: .module), isSensitive: false)
-            }
-            return nil
-
-        case .identity:
-            if let email = detail.identity?.email, !email.isEmpty {
-                return PrimaryCopyField(value: email, label: String(localized: "Email", bundle: .module), isSensitive: false)
-            }
-            if let identity = detail.identity {
-                let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
-                    .compactMap { $0?.isEmpty == false ? $0 : nil }
-                    .joined(separator: " ")
-                if !fullName.isEmpty {
-                    return PrimaryCopyField(value: fullName, label: String(localized: "Name", bundle: .module), isSensitive: false)
-                }
-                if let phone = identity.phone, !phone.isEmpty {
-                    return PrimaryCopyField(value: phone, label: String(localized: "Phone", bundle: .module), isSensitive: false)
-                }
-                if let username = identity.username, !username.isEmpty {
-                    return PrimaryCopyField(value: username, label: String(localized: "Username", bundle: .module), isSensitive: false)
-                }
-            }
-            return nil
+        switch Self.primaryRowAction(for: item) {
+        case .copyTOTP:
+            copyQuickTOTP(item: item)
+        case .copyPassword:
+            copyQuickPassword(item: item)
+        case .copyUsername(let username):
+            copyQuickUsername(username, cipherID: item.id)
+        case .openInApp:
+            onNavigateToCipher(item.id)
+            onOpenMainWindow()
         }
     }
 
@@ -814,6 +1220,67 @@ public struct MacMenuBarPopoverContent: View {
         )
         flashCopied("\(cipherID)-u")
     }
+
+    private func copyQuickPassword(item: VaultItemIndex) {
+        if item.reprompt != 0 {
+            beginInlineReprompt(for: item, action: .copyPassword)
+            return
+        }
+        let startGeneration = store.contentGeneration
+        Task {
+            guard let detail = try? await store.engine.cipherDetail(id: item.id),
+                  store.isUnlocked,
+                  store.contentGeneration == startGeneration,
+                  let value = detail.login?.password, !value.isEmpty else { return }
+            store.copyPlaintext(
+                value,
+                label: String(localized: "Password", bundle: .module),
+                cipherID: item.id,
+                isSensitive: true,
+                showToast: false
+            )
+            flashCopied("\(item.id)-p")
+        }
+    }
+
+    private func copyQuickTOTP(item: VaultItemIndex) {
+        if item.reprompt != 0 {
+            beginInlineReprompt(for: item, action: .copyTOTP)
+            return
+        }
+        let now = Date()
+        if let snapshot = totpSnapshotsByID[item.id],
+           now < snapshot.expirationDate,
+           let code = snapshot.code, !code.isEmpty {
+            store.copyPlaintext(
+                code,
+                label: String(localized: "Verification Code", bundle: .module),
+                cipherID: item.id,
+                isSensitive: true,
+                showToast: false
+            )
+            flashCopied("\(item.id)-c")
+            return
+        }
+        let startGeneration = store.contentGeneration
+        Task {
+            guard let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: Date()),
+                  store.isUnlocked,
+                  store.contentGeneration == startGeneration,
+                  let code = snapshot.code, !code.isEmpty else { return }
+            totpSnapshotsByID[item.id] = snapshot
+            store.copyPlaintext(
+                code,
+                label: String(localized: "Verification Code", bundle: .module),
+                cipherID: item.id,
+                isSensitive: true,
+                showToast: false
+            )
+            flashCopied("\(item.id)-c")
+        }
+    }
+
+    // MARK: - Inline Reprompt
 
     private func inlineRepromptContent(for pending: InlineRepromptRequest) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -964,9 +1431,6 @@ public struct MacMenuBarPopoverContent: View {
                 repromptError = nil
                 if didCopy {
                     flashCopied("\(pending.item.id)-\(pending.action.copiedBadgeSuffix)")
-                } else if pending.action == .copyPrimaryField {
-                    onNavigateToCipher(pending.item.id)
-                    onOpenMainWindow()
                 }
                 searchFocusTrigger &+= 1
             } catch {
@@ -1023,91 +1487,6 @@ public struct MacMenuBarPopoverContent: View {
                   !code.isEmpty else { return false }
             deliverCopy(code, String(localized: "Verification Code", bundle: .module), item.id)
             return true
-
-        case .copyPrimaryField:
-            let detail = try await store.engine.cipherDetail(id: item.id, repromptPassword: password)
-            guard !Task.isCancelled,
-                  store.isUnlocked,
-                  store.contentGeneration == generation,
-                  let primary = primaryCopyableField(from: detail) else { return false }
-            if let copySecret {
-                copySecret(primary.value, primary.label, item.id)
-            } else {
-                store.copyPlaintext(
-                    primary.value,
-                    label: primary.label,
-                    cipherID: item.id,
-                    isSensitive: primary.isSensitive,
-                    showToast: false
-                )
-            }
-            return true
-        }
-    }
-
-    private func copyQuickPrimaryField(item: VaultItemIndex) {
-        if item.reprompt != 0 {
-            beginInlineReprompt(for: item, action: .copyPrimaryField)
-            return
-        }
-        let startGeneration = store.contentGeneration
-        Task {
-            guard let detail = try? await store.engine.cipherDetail(id: item.id),
-                  store.isUnlocked,
-                  store.contentGeneration == startGeneration else { return }
-            if let primary = Self.primaryCopyableField(from: detail) {
-                store.copyPlaintext(
-                    primary.value,
-                    label: primary.label,
-                    cipherID: item.id,
-                    isSensitive: primary.isSensitive,
-                    showToast: false
-                )
-                flashCopied("\(item.id)-primary")
-            } else {
-                onNavigateToCipher(item.id)
-                onOpenMainWindow()
-            }
-        }
-    }
-
-    private func copyQuickPassword(item: VaultItemIndex) {
-        if item.reprompt != 0 {
-            beginInlineReprompt(for: item, action: .copyPassword)
-            return
-        }
-        Task {
-            if let detail = try? await store.engine.cipherDetail(id: item.id),
-               let value = detail.login?.password, !value.isEmpty {
-                store.copyPlaintext(
-                    value,
-                    label: String(localized: "Password", bundle: .module),
-                    cipherID: item.id,
-                    isSensitive: true,
-                    showToast: false
-                )
-                flashCopied("\(item.id)-p")
-            }
-        }
-    }
-
-    private func copyQuickTOTP(item: VaultItemIndex) {
-        if item.reprompt != 0 {
-            beginInlineReprompt(for: item, action: .copyTOTP)
-            return
-        }
-        Task {
-            if let snapshot = try? await store.engine.totpCode(cipherID: item.id, at: Date()),
-               let code = snapshot.code {
-                store.copyPlaintext(
-                    code,
-                    label: String(localized: "Verification Code", bundle: .module),
-                    cipherID: item.id,
-                    isSensitive: true,
-                    showToast: false
-                )
-                flashCopied("\(item.id)-c")
-            }
         }
     }
 
@@ -1218,11 +1597,11 @@ private struct MenuBarVaultSearchField: NSViewRepresentable {
         if let found = candidates.lazy.compactMap({ code -> String? in
             guard let path = Bundle.module.path(forResource: code, ofType: "lproj"),
                   let lproj = Bundle(path: path) else { return nil }
-            return lproj.localizedString(forKey: "Search Vault", value: "Search Vault", table: nil)
+            return lproj.localizedString(forKey: "Search Logins", value: "Search Logins", table: nil)
         }).first {
             resolved = found
         } else {
-            resolved = String(localized: "Search Vault", bundle: .module)
+            resolved = String(localized: "Search Logins", bundle: .module)
         }
         localizedPromptCache[key] = resolved
         return resolved

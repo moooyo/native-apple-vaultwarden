@@ -71,6 +71,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var autoCopyTOTPOnFill: Bool
     public var globalLockHotKeyEnabled: Bool
     public var showInMenuBar: Bool
+    public var detectActiveWebsiteInMenuBar: Bool
     public var showUsernamesInList: Bool
     public var showWebsiteIcons: Bool
 
@@ -88,6 +89,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         autoCopyTOTPOnFill: Bool = true,
         globalLockHotKeyEnabled: Bool = false,
         showInMenuBar: Bool = true,
+        detectActiveWebsiteInMenuBar: Bool = true,
         showUsernamesInList: Bool = true,
         showWebsiteIcons: Bool = true
     ) {
@@ -104,6 +106,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.autoCopyTOTPOnFill = autoCopyTOTPOnFill
         self.globalLockHotKeyEnabled = globalLockHotKeyEnabled
         self.showInMenuBar = showInMenuBar
+        self.detectActiveWebsiteInMenuBar = detectActiveWebsiteInMenuBar
         self.showUsernamesInList = showUsernamesInList
         self.showWebsiteIcons = showWebsiteIcons
     }
@@ -124,6 +127,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.autoCopyTOTPOnFill = try c.decodeIfPresent(Bool.self, forKey: .autoCopyTOTPOnFill) ?? d.autoCopyTOTPOnFill
         self.globalLockHotKeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalLockHotKeyEnabled) ?? d.globalLockHotKeyEnabled
         self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? d.showInMenuBar
+        self.detectActiveWebsiteInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .detectActiveWebsiteInMenuBar) ?? d.detectActiveWebsiteInMenuBar
         self.showUsernamesInList = try c.decodeIfPresent(Bool.self, forKey: .showUsernamesInList) ?? d.showUsernamesInList
         self.showWebsiteIcons = try c.decodeIfPresent(Bool.self, forKey: .showWebsiteIcons) ?? d.showWebsiteIcons
     }

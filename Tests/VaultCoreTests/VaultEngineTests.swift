@@ -130,6 +130,92 @@ struct VaultEngineTests {
         #expect(verified?.nextCode == TOTP.code(for: expectedCfg, at: verified!.expirationDate))
     }
 
+    @Test("matchingLoginItems matches exact host, registrable domain, and equivalent domains while prioritizing TOTP and excluding non-logins")
+    func matchingLoginItemsForActiveWebsite() async throws {
+        let host = "match-\(UUID().uuidString.lowercased()).example.com"
+        let (dir, engine, userKey, protectedUserKey) = try makeEngine(host: host)
+        defer {
+            EngineMockURLProtocol.unregister(host: host)
+            TempTestDirectory.remove(dir)
+            userKey.erase()
+        }
+
+        let account = StoredAccount(
+            id: "u-match",
+            email: "alice@example.com",
+            serverURL: "https://\(host)",
+            kdfConfig: .pbkdf2(iterations: 5_000),
+            protectedUserKey: protectedUserKey
+        )
+        try await engine.database.saveAccount(account)
+
+        func makeLogin(
+            id: String,
+            name: String,
+            uri: String,
+            match: UriMatchType? = nil,
+            totp: String? = nil,
+            favorite: Bool = false,
+            archivedDate: Date? = nil
+        ) throws -> CipherResponse {
+            let draft = PlaintextCipher(
+                body: .login(PlaintextLogin(
+                    username: "user-\(id)",
+                    password: "secret-\(id)",
+                    totp: totp,
+                    uris: [PlaintextUri(uri: uri, match: match)]
+                )),
+                name: name,
+                favorite: favorite
+            )
+            let req = try VaultCrypto.encryptCipher(draft, using: userKey)
+            return CipherResponse(
+                id: id,
+                type: .login,
+                name: req.name,
+                favorite: favorite,
+                login: req.login,
+                key: req.key,
+                revisionDate: Date(),
+                archivedDate: archivedDate
+            )
+        }
+
+        let exactNoTOTP = try makeLogin(id: "exact-no-totp", name: "App Exact", uri: "https://app.github.com/login")
+        let exactWithTOTP = try makeLogin(id: "exact-totp", name: "App Exact TOTP", uri: "https://app.github.com", totp: "JBSWY3DPEHPK3PXP")
+        let regWithTOTP = try makeLogin(id: "reg-totp", name: "GitHub Root TOTP", uri: "https://github.com", totp: "GEZDGNBVGY3TQOJQ")
+        let neverMatch = try makeLogin(id: "never-match", name: "Ignored GitHub", uri: "https://app.github.com", match: .never, totp: "JBSWY3DPEHPK3PXP")
+        let archivedMatch = try makeLogin(id: "archived-match", name: "Archived GitHub", uri: "https://app.github.com", totp: "JBSWY3DPEHPK3PXP", archivedDate: Date())
+        let equivApple = try makeLogin(id: "apple-equiv", name: "Apple Account", uri: "https://apple.com", totp: "JBSWY3DPEHPK3PXP")
+
+        let sshDraft = PlaintextCipher(
+            body: .sshKey(PlaintextSshKey(privateKey: "priv", publicKey: "ssh-ed25519 AAAA", keyFingerprint: "SHA256:abc")),
+            name: "github.com SSH"
+        )
+        let sshReq = try VaultCrypto.encryptCipher(sshDraft, using: userKey)
+        let sshCipher = CipherResponse(id: "ssh-1", type: .sshKey, name: sshReq.name, sshKey: sshReq.sshKey, key: sshReq.key, revisionDate: Date())
+
+        try await engine.database.saveVaultSync(
+            ciphers: [exactNoTOTP, exactWithTOTP, regWithTOTP, neverMatch, archivedMatch, equivApple, sshCipher],
+            folders: [],
+            equivalentDomains: [["apple.com", "icloud.com"]]
+        )
+
+        _ = try await engine.unlockWithPassword("MasterPassword123!")
+
+        let ghMatches = await engine.matchingLoginItems(forURL: "https://app.github.com/sessions/two-factor")
+        #expect(ghMatches.map(\.id) == ["exact-totp", "reg-totp", "exact-no-totp"])
+
+        let icloudMatches = await engine.matchingLoginItems(forURL: "https://www.icloud.com/mail")
+        #expect(icloudMatches.map(\.id) == ["apple-equiv"])
+
+        // Non-web schemes must never match.
+        #expect(await engine.matchingLoginItems(forURL: "chrome://settings").isEmpty)
+        #expect(await engine.matchingLoginItems(forURL: "about:blank").isEmpty)
+        #expect(await engine.matchingLoginItems(forURL: "file:///tmp/test.html").isEmpty)
+        #expect(await engine.matchingLoginItems(forURL: "iosapp://com.github.app").isEmpty)
+    }
+
     @Test("downloadAttachmentToFile preserves existing destination file when HMAC verification fails")
     func atomicAttachmentDownloadDoesNotClobberOnMACFailure() async throws {
         let host = "att-\(UUID().uuidString.lowercased()).example.com"

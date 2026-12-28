@@ -249,6 +249,51 @@ struct AutoFillSessionBridgeTests {
         #expect(deniedRecorded.withLock { $0 } == false)
         await deniedHost.stopForTeardown()
     }
+
+    @Test("macOS bridge reports recent AutoFill domain to unlocked host app and rejects invalid or locked calls")
+    func macOSBridgeRecentDomainReporting() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-dom")
+        defer { TempTestDirectory.remove(dir) }
+
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+
+        let account = StoredAccount(
+            id: "acct-dom",
+            email: "alice@example.com",
+            serverURL: "https://vault.test.example",
+            kdfConfig: .pbkdf2(iterations: 5_000),
+            protectedUserKey: "2.aXY=|Y3Q=|bWFj"
+        )
+        let policy = CorePolicySnapshot()
+
+        let receivedDomains = Mutex<[String]>([])
+        let socketPath = dir.appendingPathComponent("dom.sock").path
+        let hostBridge = MacAutoFillSessionBridge(socketPath: socketPath, peerAuthorizer: { _ in true })
+        hostBridge.setRecentDomainHandler { domain in
+            receivedDomains.withLock { $0.append(domain) }
+        }
+        let clientBridge = MacAutoFillSessionBridge(socketPath: socketPath, peerAuthorizer: { _ in true })
+
+        // Locked host rejects reporting.
+        #expect(await clientBridge.reportRecentDomain("https://github.com/login") == false)
+        #expect(receivedDomains.withLock { $0 }.isEmpty)
+
+        // Unlocked host receives valid trimmed domain.
+        await hostBridge.publishUnlockedSession(account: account, userKey: userKey, policy: policy, epoch: 1)
+        #expect(await clientBridge.reportRecentDomain("  https://github.com/login  ") == true)
+        #expect(receivedDomains.withLock { $0 } == ["https://github.com/login"])
+
+        // Blank and oversized domains are rejected without invoking the handler.
+        #expect(await clientBridge.reportRecentDomain("   ") == false)
+        #expect(await clientBridge.reportRecentDomain(String(repeating: "a", count: 600)) == false)
+        #expect(receivedDomains.withLock { $0 }.count == 1)
+
+        // Locking tears down socket and rejects subsequent reports.
+        await hostBridge.clearUnlockedSession(epoch: 2)
+        #expect(await clientBridge.reportRecentDomain("github.com") == false)
+        await hostBridge.stopForTeardown()
+    }
     #endif
 
     // MARK: - iOS / iPadOS Bounded Keychain Session Bridge

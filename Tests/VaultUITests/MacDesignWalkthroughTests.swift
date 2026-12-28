@@ -613,7 +613,7 @@ struct MacDesignWalkthroughTests {
                 MacExportSheet(store: emptyUnlockedStore, onDismiss: {})
             }
 
-            // Menu Bar Popover (all 4 states) & SSH Approval Panel (all 3 states)
+            // Menu Bar Popover (all states, including matched website & browser permission prompt)
             try await snap("Mac-M01-MenuBar-Unlocked", size: CGSize(width: 380, height: 560), waitMs: 350, borderless: true) {
                 MacMenuBarPopoverContent(
                     store: store,
@@ -622,7 +622,34 @@ struct MacDesignWalkthroughTests {
                     onOpenMainWindow: {}
                 )
             }
-            try await snap("Mac-M02-MenuBar-Empty", size: CGSize(width: 380, height: 560), waitMs: 250, borderless: true) {
+            try await snap("Mac-M05-MenuBar-MatchedSite", size: CGSize(width: 380, height: 560), waitMs: 350, borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: store,
+                    siteContext: MacMenuBarSiteContext(
+                        rawURL: "https://github.com/sessions/two-factor",
+                        displayHost: "github.com",
+                        source: .browser(name: "Safari")
+                    ),
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+            try await snap("Mac-M06-MenuBar-PermissionPrompt", size: CGSize(width: 380, height: 560), waitMs: 350, borderless: true) {
+                MacMenuBarPopoverContent(
+                    store: store,
+                    browserPermissionPrompt: MacMenuBarSiteContext.PermissionPrompt(
+                        browserBundleID: "com.apple.Safari",
+                        browserName: "Safari"
+                    ),
+                    onAuthorizeBrowser: { _ in },
+                    onDismissBrowserPrompt: { _ in },
+                    onNavigateToCipher: { _ in },
+                    onGenerateAndCopyPassword: { true },
+                    onOpenMainWindow: {}
+                )
+            }
+            try await snap("Mac-M02-MenuBar-Empty", size: CGSize(width: 380, height: 360), waitMs: 250, borderless: true) {
                 MacMenuBarPopoverContent(
                     store: emptyUnlockedStore,
                     onNavigateToCipher: { _ in },

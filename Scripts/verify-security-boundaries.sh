@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # Verifies static repository invariants:
 # - Zero temporary sandbox exceptions and zero `disable-library-validation` across all targets.
-# - macOS host (`OpenVault.app`): Hardened Runtime, holding strictly App Group + Data Protection Keychain entitlements.
+# - macOS host (`OpenVault.app`): Hardened Runtime, holding strictly App Group, Data Protection Keychain, AutoFill provider, and Apple Events automation entitlements.
 # - macOS AutoFill (`OpenVaultAutoFill.appex`): App Sandbox enabled, `network.client = true`, `network.server` forbidden.
 # - Strictly 1 approved external SwiftPM dependency (`GRDB.swift` only).
 # - Strictly zero-I/O `VaultBase` module.
@@ -74,6 +74,7 @@ provider_entitlement = "com.apple.developer.authentication-services.autofill-cre
 allowed_mac_host = {
     provider_entitlement,
     "com.apple.security.application-groups",
+    "com.apple.security.automation.apple-events",
     "keychain-access-groups",
 }
 mac_ent_rel = "Config/Entitlements/OpenVault-macOS.entitlements"
@@ -116,6 +117,8 @@ for rel in ("App/macOS/App/Info-macOS.plist", "App/iOS/App/Info-iOS.plist"):
         fail(f"{rel}: missing OpenVaultAppGroupID")
     if not info.get("OpenVaultKeychainAccessGroup"):
         fail(f"{rel}: missing OpenVaultKeychainAccessGroup")
+    if rel == "App/macOS/App/Info-macOS.plist" and not info.get("NSAppleEventsUsageDescription"):
+        fail(f"{rel}: missing NSAppleEventsUsageDescription")
 
 # 5. Approved SwiftPM external dependency allowlist: strictly `grdb.swift`.
 package_resolved_path = repo / "Package.resolved"

@@ -944,6 +944,38 @@ public struct SettingsScreen: View {
                             Text("Show OpenVault in Menu Bar", bundle: .module)
                         }
 
+                        if store.policy.showInMenuBar {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Toggle(isOn: Binding(
+                                    get: { store.policy.detectActiveWebsiteInMenuBar },
+                                    set: { val in
+                                        guard store.isUnlocked else { return }
+                                        Task { await store.updatePolicy { $0.detectActiveWebsiteInMenuBar = val } }
+                                    }
+                                )) {
+                                    Text("Detect Current Website in Menu Bar", bundle: .module)
+                                }
+
+                                Text("Identify your active browser tab on demand to prioritize matching logins and verification codes.", bundle: .module)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if store.policy.detectActiveWebsiteInMenuBar {
+                                    Button {
+                                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    } label: {
+                                        Text("Open Automation Settings…", bundle: .module)
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.link)
+                                    .padding(.top, 1)
+                                }
+                            }
+                        }
+
                         Picker(selection: Binding(
                             get: { store.policy.clipboardClearSeconds },
                             set: { val in
