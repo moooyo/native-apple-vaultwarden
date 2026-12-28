@@ -713,6 +713,69 @@ extension VaultEngine {
         guard epoch == expectedEpoch else { return }
     }
 
+    /// Returns a snapshot of last-used timestamps for active ranking in UI surfaces such as the menu bar.
+    public func recentUseDates() -> [String: Date] {
+        guard isUnlocked else { return [:] }
+        return recentUseCache
+    }
+
+    /// Matches active personal login items against a web URL or hostname using Bitwarden URI match rules
+    /// and synced equivalent domains, prioritizing items with valid TOTP codes and exact host matches.
+    public func matchingLoginItems(forURL rawURL: String) async -> [VaultItemIndex] {
+        guard let (_, _, expectedEpoch) = try? requireUnlocked() else { return [] }
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = DomainNormalizer.normalizeDomain(trimmed, includeAppSchemes: false) else {
+            return []
+        }
+
+        if !didBuildEquivalentMatcher {
+            if !didLoadAutoFillLocalState {
+                let local = (try? await database.loadLocalState()) ?? AccountLocalState()
+                guard epoch == expectedEpoch, unlockedUserKey != nil else { return [] }
+                rawEquivalentDomainGroups = local.equivalentDomains
+                if !didLoadRecentUse {
+                    recentUseCache = local.recentUse
+                    didLoadRecentUse = true
+                }
+                didLoadAutoFillLocalState = true
+            }
+            equivalentMatcher = EquivalentDomainMatcher(groups: rawEquivalentDomainGroups)
+            didBuildEquivalentMatcher = true
+        }
+
+        let eqMatcher = equivalentMatcher
+        var matched: [(item: VaultItemIndex, isExactHost: Bool)] = []
+        for item in cachedItemsByID.values where item.isActive && item.type == .login {
+            if let hit = AutoFillURIMatcher.bestMatch(
+                in: item.uris,
+                queryRaw: trimmed,
+                queryNormalized: normalized,
+                equivalentDomains: eqMatcher
+            ) {
+                matched.append((item, hit.isExactHost))
+            }
+        }
+
+        matched.sort { lhs, rhs in
+            if lhs.item.hasValidTOTP != rhs.item.hasValidTOTP {
+                return lhs.item.hasValidTOTP
+            }
+            if lhs.isExactHost != rhs.isExactHost {
+                return lhs.isExactHost
+            }
+            if lhs.item.favorite != rhs.item.favorite {
+                return lhs.item.favorite
+            }
+            let lt = recentUseCache[lhs.item.id] ?? .distantPast
+            let rt = recentUseCache[rhs.item.id] ?? .distantPast
+            if lt != rt { return lt > rt }
+            let nameOrder = lhs.item.name.localizedCaseInsensitiveCompare(rhs.item.name)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            return lhs.item.id < rhs.item.id
+        }
+        return matched.map(\.item)
+    }
+
     // MARK: - Attachments
 
     @discardableResult

@@ -617,6 +617,155 @@ struct VaultUIScreenTests {
         #expect(copied.count == 2)
     }
 
+    @Test("MacMenuBarPopoverContent excludes non-logins, defaults to current website + TOTP, searches all logins, and prioritizes TOTP on primary click")
+    func macMenuBarFilteringRankingAndPrimaryAction() {
+        let now = Date()
+        let ghTOTP = VaultItemIndex(
+            id: "gh-totp",
+            type: .login,
+            name: "GitHub",
+            subtitle: "work@dev.io",
+            username: "work@dev.io",
+            hasPassword: true,
+            hasTOTP: true,
+            hasValidTOTP: true,
+            searchTerms: ["github", "work@dev.io", "github.com"],
+            revisionDate: now
+        )
+        let ghNoTOTP = VaultItemIndex(
+            id: "gh-plain",
+            type: .login,
+            name: "GitHub OSS",
+            subtitle: "oss@dev.io",
+            username: "oss@dev.io",
+            hasPassword: true,
+            hasTOTP: false,
+            hasValidTOTP: false,
+            searchTerms: ["github oss", "oss@dev.io", "github.com"],
+            revisionDate: now
+        )
+        let cfTOTP = VaultItemIndex(
+            id: "cf-totp",
+            type: .login,
+            name: "Cloudflare",
+            subtitle: "ops@dev.io",
+            favorite: true,
+            username: "ops@dev.io",
+            hasPassword: true,
+            hasTOTP: true,
+            hasValidTOTP: true,
+            searchTerms: ["cloudflare", "ops@dev.io"],
+            revisionDate: now
+        )
+        let awsTOTP = VaultItemIndex(
+            id: "aws-totp",
+            type: .login,
+            name: "AWS",
+            subtitle: "root@dev.io",
+            username: "root@dev.io",
+            hasPassword: true,
+            hasTOTP: true,
+            hasValidTOTP: true,
+            searchTerms: ["aws", "root@dev.io"],
+            revisionDate: now
+        )
+        let nasNoTOTP = VaultItemIndex(
+            id: "nas-plain",
+            type: .login,
+            name: "Synology NAS",
+            subtitle: "admin",
+            username: "admin",
+            hasPassword: true,
+            hasTOTP: false,
+            hasValidTOTP: false,
+            searchTerms: ["synology nas", "admin", "nas.local"],
+            revisionDate: now
+        )
+        let usernameOnly = VaultItemIndex(
+            id: "user-only",
+            type: .login,
+            name: "SSO Portal",
+            subtitle: "alice@corp.io",
+            username: "alice@corp.io",
+            hasPassword: false,
+            hasTOTP: false,
+            hasValidTOTP: false,
+            searchTerms: ["sso portal", "alice@corp.io"],
+            revisionDate: now
+        )
+        let emptyLogin = VaultItemIndex(
+            id: "empty-login",
+            type: .login,
+            name: "Empty Login",
+            hasPassword: false,
+            hasTOTP: false,
+            hasValidTOTP: false,
+            searchTerms: ["empty login"],
+            revisionDate: now
+        )
+        let sshKey = VaultItemIndex(
+            id: "ssh-1",
+            type: .sshKey,
+            name: "GitHub SSH Key",
+            searchTerms: ["github ssh key", "nas"],
+            revisionDate: now
+        )
+        let card = VaultItemIndex(
+            id: "card-1",
+            type: .card,
+            name: "Corporate Card",
+            searchTerms: ["corporate card", "github"],
+            revisionDate: now
+        )
+        let note = VaultItemIndex(
+            id: "note-1",
+            type: .secureNote,
+            name: "Recovery Note",
+            searchTerms: ["recovery note", "github"],
+            revisionDate: now
+        )
+        let allItems = [ghTOTP, ghNoTOTP, cfTOTP, awsTOTP, nasNoTOTP, usernameOnly, emptyLogin, sshKey, card, note]
+
+        // Default list: current website matches (both TOTP and non-TOTP) + deduplicated TOTP codes;
+        // excludes non-matched non-TOTP logins and all SSH/card/note items.
+        let defaultSections = MacMenuBarPopoverContent.buildQuickListSections(
+            allItems: allItems,
+            matchedSiteItems: [ghTOTP, ghNoTOTP],
+            recentUseDates: ["aws-totp": now],
+            query: ""
+        )
+        #expect(defaultSections.isSearching == false)
+        #expect(defaultSections.matchedSiteItems.map(\.id) == ["gh-totp", "gh-plain"])
+        #expect(defaultSections.verificationCodeItems.map(\.id) == ["cf-totp", "aws-totp"])
+        #expect(!defaultSections.orderedItems.contains(where: { $0.type != .login }))
+        #expect(!defaultSections.orderedItems.contains(where: { $0.id == "nas-plain" }))
+
+        // Search queries ALL active logins (including non-TOTP logins like Synology NAS), still excluding SSH/cards/notes.
+        let nasSearch = MacMenuBarPopoverContent.buildQuickListSections(
+            allItems: allItems,
+            matchedSiteItems: [ghTOTP, ghNoTOTP],
+            recentUseDates: [:],
+            query: "nas"
+        )
+        #expect(nasSearch.isSearching == true)
+        #expect(nasSearch.searchResultItems.map(\.id) == ["nas-plain"])
+
+        // Search matching multiple logins ranks current-site & TOTP logins ahead of others and excludes non-logins.
+        let ghSearch = MacMenuBarPopoverContent.buildQuickListSections(
+            allItems: allItems,
+            matchedSiteItems: [ghTOTP, ghNoTOTP],
+            recentUseDates: [:],
+            query: "github"
+        )
+        #expect(ghSearch.searchResultItems.map(\.id) == ["gh-totp", "gh-plain"])
+
+        // Primary row click copies TOTP when available, falling back to password -> username -> open in app.
+        #expect(MacMenuBarPopoverContent.primaryRowAction(for: ghTOTP) == .copyTOTP)
+        #expect(MacMenuBarPopoverContent.primaryRowAction(for: ghNoTOTP) == .copyPassword)
+        #expect(MacMenuBarPopoverContent.primaryRowAction(for: usernameOnly) == .copyUsername("alice@corp.io"))
+        #expect(MacMenuBarPopoverContent.primaryRowAction(for: emptyLogin) == .openInApp)
+    }
+
     @Test("MacSystemActivityAdapter ignores display-only sleep and screensaver start, locking only on true system sleep or screen lock")
     func macSystemActivityAdapterSleepAndScreenLockSemantics() async throws {
         func waitUntilLocked(_ store: VaultStore) async -> Bool {

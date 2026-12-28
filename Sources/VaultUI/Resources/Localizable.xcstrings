@@ -1146,6 +1146,16 @@
         }
       }
     },
+    "Allow": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许"
+          }
+        }
+      }
+    },
     "Allow %@ to sign with %@": {
       "localizations": {
         "zh-Hans": {
@@ -3458,6 +3468,16 @@
         }
       }
     },
+    "Current Website · %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前网站 · %@"
+          }
+        }
+      }
+    },
     "Current password is set": {
       "localizations": {
         "zh-Hans": {
@@ -3994,6 +4014,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "基本信息"
+          }
+        }
+      }
+    },
+    "Detect Current Website in Menu Bar": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在菜单栏识别当前网站"
+          }
+        }
+      }
+    },
+    "Detect website in %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "识别 %@ 当前网站"
           }
         }
       }
@@ -5793,6 +5833,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "主机名"
+          }
+        }
+      }
+    },
+    "Identify your active browser tab on demand to prioritize matching logins and verification codes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在打开菜单栏时按需读取当前浏览器标签页，优先显示匹配的登录项与验证码。"
           }
         }
       }
@@ -7991,6 +8041,16 @@
         }
       }
     },
+    "No matching logins": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的登录项"
+          }
+        }
+      }
+    },
     "No recent items": {
       "localizations": {
         "en": {
@@ -8205,6 +8265,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "仅你可见"
+          }
+        }
+      }
+    },
+    "Open Automation Settings…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开自动化设置…"
           }
         }
       }
@@ -8898,6 +8968,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近使用"
+          }
+        }
+      }
+    },
+    "Recent AutoFill · %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近填充 · %@"
           }
         }
       }
@@ -9957,6 +10037,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索名称、账户或网站"
+          }
+        }
+      }
+    },
+    "Search to find any login item": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入关键词可搜索全部登录项"
           }
         }
       }

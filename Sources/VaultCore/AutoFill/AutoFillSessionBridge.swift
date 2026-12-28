@@ -51,6 +51,10 @@ public protocol AutoFillSessionBridging: Sendable {
 
     func scheduleClipboardClear(changeCount: Int, lifetimeSeconds: Int) async -> Bool
 
+    func setRecentDomainHandler(_ handler: (@Sendable (String) -> Void)?)
+
+    func reportRecentDomain(_ domain: String) async -> Bool
+
     func stopForTeardown() async
 }
 
@@ -61,6 +65,15 @@ public extension AutoFillSessionBridging {
 
     func scheduleClipboardClear(changeCount: Int, lifetimeSeconds: Int) async -> Bool {
         _ = (changeCount, lifetimeSeconds)
+        return false
+    }
+
+    func setRecentDomainHandler(_ handler: (@Sendable (String) -> Void)?) {
+        _ = handler
+    }
+
+    func reportRecentDomain(_ domain: String) async -> Bool {
+        _ = domain
         return false
     }
 }
@@ -428,10 +441,12 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
     private static let version: UInt8 = 1
     private static let opcodeFetchUserKey: UInt8 = 0x01
     private static let opcodeScheduleClipboardClear: UInt8 = 0x02
+    private static let opcodeReportRecentDomain: UInt8 = 0x03
     private static let statusOK: UInt8 = 0x00
     private static let statusDenied: UInt8 = 0x01
     private static let ioTimeoutMilliseconds: Int32 = 500
     private static let maxClipboardLifetimeSeconds: UInt32 = 86_400
+    private static let maxRecentDomainBytes = 512
 
     private struct ActiveSession: Sendable {
         let accountID: String
@@ -443,6 +458,7 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         var latestEpoch: UInt64 = 0
         var activeSession: ActiveSession?
         var clipboardClearHandler: (@Sendable (Int, TimeInterval) -> Void)?
+        var recentDomainHandler: (@Sendable (String) -> Void)?
     }
 
     private struct BoundSocketIdentity: Equatable, Sendable {
@@ -609,6 +625,25 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         }
     }
 
+    public func setRecentDomainHandler(_ handler: (@Sendable (String) -> Void)?) {
+        sessionState.withLock { state in
+            state.recentDomainHandler = handler
+        }
+    }
+
+    public func reportRecentDomain(_ domain: String) async -> Bool {
+        let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Data(trimmed.utf8)
+        guard !bytes.isEmpty, bytes.count <= Self.maxRecentDomainBytes else { return false }
+        let path = self.socketPath
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                let ok = Self.performClientReportRecentDomain(socketPath: path, domainBytes: bytes)
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
     // MARK: - Extension Client
 
     public func fetchUnlockedUserKey(
@@ -721,6 +756,8 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
             handleFetchUserKey(on: clientFD)
         case Self.opcodeScheduleClipboardClear:
             handleScheduleClipboardClear(on: clientFD)
+        case Self.opcodeReportRecentDomain:
+            handleReportRecentDomain(on: clientFD)
         default:
             _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
         }
@@ -796,6 +833,31 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
             return
         }
         handler(Int(changeCount), TimeInterval(lifetimeSeconds))
+        _ = Self.writeExact(Data([Self.statusOK]), to: clientFD)
+    }
+
+    private func handleReportRecentDomain(on clientFD: Int32) {
+        guard let lenBytes = Self.readExact(2, from: clientFD) else { return }
+        var lenOffset = 0
+        guard let domainLen = AutoFillSessionCodec.readBigEndian(UInt16.self, from: lenBytes, at: &lenOffset),
+              domainLen > 0,
+              Int(domainLen) <= Self.maxRecentDomainBytes,
+              let domainBytes = Self.readExact(Int(domainLen), from: clientFD),
+              let domain = String(data: domainBytes, encoding: .utf8)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !domain.isEmpty else {
+            _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
+            return
+        }
+        let handler = sessionState.withLock { state -> (@Sendable (String) -> Void)? in
+            guard state.activeSession != nil else { return nil }
+            return state.recentDomainHandler
+        }
+        guard let handler else {
+            _ = Self.writeExact(Data([Self.statusDenied]), to: clientFD)
+            return
+        }
+        handler(domain)
         _ = Self.writeExact(Data([Self.statusOK]), to: clientFD)
     }
 
@@ -878,6 +940,29 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         request.append(opcodeScheduleClipboardClear)
         AutoFillSessionCodec.appendBigEndian(changeCount, to: &request)
         AutoFillSessionCodec.appendBigEndian(lifetimeSeconds, to: &request)
+
+        guard writeExact(request, to: fd),
+              let statusFrame = readExact(1, from: fd),
+              statusFrame.first == statusOK else {
+            return false
+        }
+        return true
+    }
+
+    private static func performClientReportRecentDomain(
+        socketPath: String,
+        domainBytes: Data
+    ) -> Bool {
+        guard let fd = connectVerifiedClientSocket(at: socketPath) else { return false }
+        defer { Darwin.close(fd) }
+
+        var request = Data()
+        request.reserveCapacity(8 + domainBytes.count)
+        request.append(contentsOf: magic)
+        request.append(version)
+        request.append(opcodeReportRecentDomain)
+        AutoFillSessionCodec.appendBigEndian(UInt16(domainBytes.count), to: &request)
+        request.append(domainBytes)
 
         guard writeExact(request, to: fd),
               let statusFrame = readExact(1, from: fd),

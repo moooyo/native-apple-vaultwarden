@@ -826,6 +826,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             }
             #endif
         }
+        #if os(macOS)
+        if let hintDomain = expectedDomains.first ?? activeDomains.first {
+            _ = await engine.reportAutoFillRecentDomain(hintDomain)
+        }
+        #endif
         let credential = ASPasswordCredential(user: filled.username, password: filled.password)
         await finishAndComplete { context in
             context.completeRequest(withSelectedCredential: credential)
@@ -844,6 +849,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             repromptPassword: repromptPassword
         )
         guard !Task.isCancelled, !isTornDown else { return }
+        #if os(macOS)
+        if let hintDomain = expectedDomains.first ?? activeDomains.first {
+            _ = await engine.reportAutoFillRecentDomain(hintDomain)
+        }
+        #endif
         let credential = ASOneTimeCodeCredential(code: filled.code)
         await finishAndComplete { context in
             await context.completeOneTimeCodeRequest(using: credential)
@@ -866,6 +876,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             repromptPassword: repromptPassword
         )
         guard !Task.isCancelled, !isTornDown else { return }
+        #if os(macOS)
+        _ = await engine.reportAutoFillRecentDomain(rpID)
+        #endif
         let credential = ASPasskeyAssertionCredential(
             userHandle: assertion.userHandle,
             relyingParty: rpID,

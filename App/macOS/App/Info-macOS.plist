@@ -33,6 +33,8 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>OpenVault uses browser automation to identify the active website and display matching logins and verification codes in the menu bar.</string>
 	<key>OpenVaultAppGroupID</key>
 	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
 	<key>OpenVaultKeychainAccessGroup</key>

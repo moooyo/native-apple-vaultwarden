@@ -1,0 +1,22 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSAppleEventsUsageDescription" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenVault uses browser automation to identify the active website and display matching logins and verification codes in the menu bar."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenVault 使用浏览器自动化识别当前访问的网站，以便在菜单栏中优先显示匹配的账号、密码与验证码。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}
