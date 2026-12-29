@@ -24,18 +24,18 @@ struct VaultNetworkTests {
         }
 
         // Bare hostnames (with optional port/path) default to https:// while explicit http:// stays rejected.
-        let bareHost = try #require(ServerEnvironment.parseServerURL("password.bf16.dev"))
-        #expect(try ServerEnvironment(baseURL: bareHost).baseURL.absoluteString == "https://password.bf16.dev")
+        let bareHost = try #require(ServerEnvironment.parseServerURL("password.zshrc.dev"))
+        #expect(try ServerEnvironment(baseURL: bareHost).baseURL.absoluteString == "https://password.zshrc.dev")
 
-        let bareHostPortPath = try #require(ServerEnvironment.parseServerURL("  password.bf16.dev:8443/vault/  "))
-        #expect(try ServerEnvironment(baseURL: bareHostPortPath).baseURL.absoluteString == "https://password.bf16.dev:8443/vault")
+        let bareHostPortPath = try #require(ServerEnvironment.parseServerURL("  password.zshrc.dev:8443/vault/  "))
+        #expect(try ServerEnvironment(baseURL: bareHostPortPath).baseURL.absoluteString == "https://password.zshrc.dev:8443/vault")
 
-        let explicitHTTP = try #require(ServerEnvironment.parseServerURL("http://password.bf16.dev"))
+        let explicitHTTP = try #require(ServerEnvironment.parseServerURL("http://password.zshrc.dev"))
         #expect(throws: NetworkingError.insecureScheme) {
             _ = try ServerEnvironment(baseURL: explicitHTTP)
         }
         #expect(ServerEnvironment.parseServerURL("   ") == nil)
-        #expect(ServerEnvironment.parseServerURL("password.bf16.dev invalid") == nil)
+        #expect(ServerEnvironment.parseServerURL("password.zshrc.dev invalid") == nil)
     }
 
     @Test("HTTPTransport cancels oversized chunked responses mid-stream and blocks redirects")

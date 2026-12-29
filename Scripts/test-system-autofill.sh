@@ -17,8 +17,8 @@ mode=$1 device=$2
 : "${OPENVAULT_LAB_EXTENSION_PROFILE:?Set the isolated AutoFill extension profile name or UUID.}"
 if [[ "$mode" == test ]]; then
   : "${OPENVAULT_LAB_RUNNER_PROFILE:?Set the isolated XCTest runner profile name or UUID.}"
-  if [[ ! "${OPENVAULT_AUTOFILL_FORM_URL:-}" =~ ^https://openvault-lab\.bf16\.dev(/[A-Za-z0-9._-]+)?/form$ ]]; then
-    printf '%s\n' 'Set OPENVAULT_AUTOFILL_FORM_URL to the disposable HTTPS form on openvault-lab.bf16.dev.' >&2
+  if [[ ! "${OPENVAULT_AUTOFILL_FORM_URL:-}" =~ ^https://openvault-lab\.zshrc\.dev(/[A-Za-z0-9._-]+)?/form$ ]]; then
+    printf '%s\n' 'Set OPENVAULT_AUTOFILL_FORM_URL to the disposable HTTPS form on openvault-lab.zshrc.dev.' >&2
     exit 2
   fi
 fi

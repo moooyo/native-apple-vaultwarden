@@ -7,7 +7,7 @@ final class AutoFillDeviceUITests: XCTestCase {
         let rawURL = try XCTUnwrap(ProcessInfo.processInfo.environment["OPENVAULT_AUTOFILL_FORM_URL"])
         let url = try XCTUnwrap(URL(string: rawURL))
         XCTAssertEqual(url.scheme, "https")
-        XCTAssertEqual(url.host, "openvault-lab.bf16.dev")
+        XCTAssertEqual(url.host, "openvault-lab.zshrc.dev")
 
         let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
         safari.open(url)

@@ -24,8 +24,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
     }
 
-    /// Parses a user-entered server address, defaulting bare hostnames (e.g. `password.bf16.dev` or
-    /// `password.bf16.dev:8443/vault`) to `https://` while preserving explicit schemes so non-HTTPS
+    /// Parses a user-entered server address, defaulting bare hostnames (e.g. `password.zshrc.dev` or
+    /// `password.zshrc.dev:8443/vault`) to `https://` while preserving explicit schemes so non-HTTPS
     /// inputs still flow through `ServerEnvironment` scheme validation.
     public static func parseServerURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
