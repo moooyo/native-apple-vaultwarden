@@ -257,13 +257,13 @@ struct AutoFillUnlockControl: View {
                             }
                             .foregroundStyle(
                                 (password.isEmpty && !isPasswordBusy)
-                                    ? AnyShapeStyle(.secondary)
+                                    ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.40))
                                     : AnyShapeStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
                             )
                             .frame(width: 28, height: 28)
                             .background(
                                 (password.isEmpty && !isPasswordBusy)
-                                    ? VaultTokens.Colors.secondaryFill
+                                    ? (colorScheme == .dark ? VaultTokens.Colors.subtleFill : Color.black.opacity(0.08))
                                     : Color.accentColor,
                                 in: Circle()
                             )
@@ -304,10 +304,12 @@ struct AutoFillUnlockControl: View {
                 } label: {
                     Text("Use Touch ID", bundle: .vaultUI)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 10)
+                .padding(.top, 8)
             }
 
             Group {
