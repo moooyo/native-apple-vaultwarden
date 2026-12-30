@@ -305,12 +305,10 @@ struct VaultUIScreenTests {
         #endif
         _ = CodesScreen(store: store)
         _ = GeneratorScreen(viewModel: generatorVM, clipboardLifetime: 30)
-        _ = SyncStatusScreen(store: store)
         _ = SettingsScreen(store: store)
         _ = ItemDetailScreen(
             store: store,
-            cipherID: "c-1",
-            onEdit: { _, _ in }
+            cipherID: "c-1"
         )
         _ = ItemEditSheet(
             viewModel: editVM,

@@ -5,6 +5,9 @@ import VaultCore
 /// Modal master-password confirmation sheet for ciphers protected by `reprompt != 0`.
 public struct RepromptPasswordSheet: View {
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let title: Text
     private let message: Text
@@ -63,9 +66,7 @@ public struct RepromptPasswordSheet: View {
 
     #if os(macOS)
     private var macBody: some View {
-        let cardShape = RoundedRectangle(cornerRadius: VaultTokens.detailCardCornerRadius, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 title
                     .font(.system(size: 16, weight: .bold))
@@ -110,8 +111,11 @@ public struct RepromptPasswordSheet: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
-                .background(VaultTokens.Colors.cardBackground, in: cardShape)
-                .overlay(cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 0.5))
+                .macPasswordFocusRing(
+                    isFocused: isPasswordFocused && controlActiveState == .key,
+                    cornerRadius: VaultTokens.detailCardCornerRadius
+                )
+                .vaultShake(trigger: failCount)
 
                 message
                     .font(VaultTokens.Typography.macFootnote)
@@ -204,6 +208,7 @@ public struct RepromptPasswordSheet: View {
                         .buttonStyle(.borderless)
                         .help(Text(showPassword ? "Hide password" : "Show password", bundle: .module))
                     }
+                    .vaultShake(trigger: failCount)
                 } footer: { message }
             }
             .formStyle(.grouped)

@@ -302,46 +302,6 @@ func clampedASCIIDigits(_ raw: String, maxLength: Int) -> String {
     String(raw.filter { $0.isASCII && $0.isNumber }.prefix(maxLength))
 }
 
-func accessibleAttributedSecret(_ secret: String, colorScheme: ColorScheme) -> AttributedString {
-    let digitColor = VaultTokens.Colors.accessibleSecretDigit(colorScheme: colorScheme)
-    var result = AttributedString()
-    var currentKind: SecretCharacterKind?
-    var runStart = secret.startIndex
-    var index = secret.startIndex
-
-    func flushRun(end: String.Index, kind: SecretCharacterKind) {
-        guard runStart < end else { return }
-        var segment = AttributedString(secret[runStart..<end])
-        switch kind {
-        case .digit:
-            segment.foregroundColor = digitColor
-        case .symbol:
-            segment.foregroundColor = VaultTokens.Colors.secretSymbol
-        case .letter:
-            segment.foregroundColor = VaultTokens.Colors.secretLetter
-        }
-        result.append(segment)
-    }
-
-    while index < secret.endIndex {
-        let kind = ColoredSecretText.classify(secret[index])
-        if let activeKind = currentKind, activeKind != kind {
-            flushRun(end: index, kind: activeKind)
-            runStart = index
-            currentKind = kind
-        } else if currentKind == nil {
-            runStart = index
-            currentKind = kind
-        }
-        index = secret.index(after: index)
-    }
-
-    if let activeKind = currentKind {
-        flushRun(end: secret.endIndex, kind: activeKind)
-    }
-    return result
-}
-
 func isAuthorizedSSHPublicKey(_ text: String) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     let prefixes = ["ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"]
@@ -580,7 +540,6 @@ public struct ErrorBannerView: View {
 public struct StatusNoticeBannerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.locale) private var locale
     public let message: String
     private let localizedKey: LocalizedStringKey?
     private let bundle: Bundle?
@@ -669,7 +628,11 @@ public struct StatusNoticeBannerView: View {
                 shape.stroke(surfaceTint.opacity(0.6), lineWidth: 1)
             }
         }
-        .onAppear { VaultAccessibility.announce(message) }
+        .onAppear {
+            if !message.isEmpty {
+                VaultAccessibility.announce(message)
+            }
+        }
     }
 }
 
@@ -740,8 +703,6 @@ struct CopyableFieldRow: View {
     var disableMacHoverReveal: Bool = false
     var onCopy: () -> Void = {}
     var onToggleReveal: (() -> Void)? = nil
-    var onBeginHoverReveal: (() -> Void)? = nil
-    var onEndHoverReveal: (() -> Void)? = nil
 
     private var hasNewlines: Bool {
         value.contains(where: \.isNewline)
@@ -795,7 +756,7 @@ struct CopyableFieldRow: View {
                         if isSecret {
                             if effectiveRevealed {
                                 if shouldWrapRevealedSecret {
-                                    Text(accessibleAttributedSecret(value, colorScheme: colorScheme))
+                                    Text(ColoredSecretText.attributedSecret(value, colorScheme: colorScheme))
                                         .font(.system(size: 12, design: .monospaced))
                                         .monospacedDigit()
                                         .environment(\.layoutDirection, .leftToRight)
@@ -805,7 +766,7 @@ struct CopyableFieldRow: View {
                                         .privacySensitive()
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 } else {
-                                    Text(accessibleAttributedSecret(singleLineSecret, colorScheme: colorScheme))
+                                    Text(ColoredSecretText.attributedSecret(singleLineSecret, colorScheme: colorScheme))
                                         .font(VaultTokens.Typography.macMonospacedSecret)
                                         .monospacedDigit()
                                         .environment(\.layoutDirection, .leftToRight)
@@ -924,7 +885,6 @@ struct CopyableFieldRow: View {
         .onHover { hovering in
             withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) { isHovering = hovering }
             if hovering {
-                onBeginHoverReveal?()
                 if canShowLargeTypePopover {
                     hoverPopoverTask?.cancel()
                     hoverPopoverTask = Task {
@@ -937,7 +897,6 @@ struct CopyableFieldRow: View {
                 hoverPopoverTask?.cancel()
                 hoverPopoverTask = nil
                 showLargeTypePopover = false
-                onEndHoverReveal?()
             }
         }
         .popover(isPresented: $showLargeTypePopover, arrowEdge: .bottom) {
@@ -955,10 +914,7 @@ struct CopyableFieldRow: View {
             showLargeTypePopover = false
             hoverPopoverTask?.cancel()
             hoverPopoverTask = nil
-            if isHovering {
-                isHovering = false
-                onEndHoverReveal?()
-            }
+            isHovering = false
         }
         .onChange(of: value) { _, _ in
             isCopied = false
@@ -970,10 +926,7 @@ struct CopyableFieldRow: View {
             hoverPopoverTask?.cancel()
             hoverPopoverTask = nil
             showLargeTypePopover = false
-            if isHovering {
-                isHovering = false
-                onEndHoverReveal?()
-            }
+            isHovering = false
         }
     }
     #endif
@@ -999,7 +952,7 @@ struct CopyableFieldRow: View {
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else if isRevealed {
-                            Text(accessibleAttributedSecret(shouldWrapRevealedSecret ? value : singleLineSecret, colorScheme: colorScheme))
+                            Text(ColoredSecretText.attributedSecret(shouldWrapRevealedSecret ? value : singleLineSecret, colorScheme: colorScheme))
                                 .font(shouldWrapRevealedSecret ? VaultTokens.Typography.footnote.monospaced() : VaultTokens.Typography.monospacedSecret)
                                 .monospacedDigit()
                                 .lineLimit(nil)
@@ -1145,7 +1098,7 @@ struct InlinePasswordGeneratorButton: View {
 
             // Live generated candidate preview + regenerate
             HStack(spacing: 8) {
-                Text(accessibleAttributedSecret(preview, colorScheme: colorScheme))
+                Text(ColoredSecretText.attributedSecret(preview, colorScheme: colorScheme))
                     .font(.system(size: 13, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(2)

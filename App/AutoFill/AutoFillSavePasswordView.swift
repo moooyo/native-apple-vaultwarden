@@ -10,8 +10,6 @@ struct AutoFillSavePasswordView: View {
     let serviceIdentifier: String
     let existingMatches: [CredentialCandidate]
     let folders: [FolderSummary]
-    let initialTitle: String
-    let initialUsername: String
     let password: String
     let onSave: @MainActor (_ title: String, _ username: String, _ targetCipherID: String?, _ folderID: String?) async throws -> Void
     let onComplete: @MainActor () async -> Void
@@ -43,8 +41,6 @@ struct AutoFillSavePasswordView: View {
         self.serviceIdentifier = serviceIdentifier
         self.existingMatches = existingMatches
         self.folders = folders
-        self.initialTitle = initialTitle
-        self.initialUsername = initialUsername
         self.password = password
         self.onSave = onSave
         self.onComplete = onComplete

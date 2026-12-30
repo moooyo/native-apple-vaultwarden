@@ -304,7 +304,7 @@ public struct ImportExportScreen: View {
                 ErrorBannerView(message: errorMessage)
             }
             if let statusMessage {
-                successNoticeBanner(message: statusMessage)
+                StatusNoticeBannerView(message: statusMessage, style: .success)
             }
 
             if mode == .importVault {
@@ -313,29 +313,6 @@ public struct ImportExportScreen: View {
                 exportSection
             }
         }
-    }
-
-    private func successNoticeBanner(message: String) -> some View {
-        let green = VaultTokens.Colors.accessibleGreen(colorScheme: colorScheme)
-        let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(VaultTokens.compactRadius)), isUniform: true)
-        return HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(green)
-                .accessibilityHidden(true)
-            Text(verbatim: message)
-                .font(VaultTokens.Typography.footnote)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: VaultTokens.Spacing.xs)
-        }
-        .padding(VaultTokens.Spacing.md)
-        .background(green.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
-        .overlay {
-            if contrast == .increased {
-                shape.stroke(green.opacity(0.6), lineWidth: 1)
-            }
-        }
-        .onAppear { VaultAccessibility.announce(message) }
     }
 
     private var importSection: some View {

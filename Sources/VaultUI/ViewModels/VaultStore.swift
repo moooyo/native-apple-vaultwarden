@@ -604,10 +604,6 @@ public final class VaultStore {
         recentServers = await engine.recentServers()
     }
 
-    public func recordRecentServer(url: String) async {
-        recentServers = await engine.recordRecentServer(url: url)
-    }
-
     public func lock() async {
         refreshGeneration &+= 1
         if eventTask != nil { suppressedSessionChangedEvents += 1 }

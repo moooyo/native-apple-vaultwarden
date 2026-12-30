@@ -130,6 +130,7 @@ public struct MacMenuBarPopoverContent: View {
     @State private var isVerifyingReprompt = false
     @State private var repromptError: String?
     @State private var repromptShakeTrigger = 0
+    @State private var isRepromptFieldFocused = false
     @State private var repromptFocusTrigger = 0
     @State private var repromptTask: Task<Void, Never>?
 
@@ -601,51 +602,32 @@ public struct MacMenuBarPopoverContent: View {
             if let error = unlockError { ErrorBannerView(message: error) }
 
             if account.biometricUnlockEnabled && store.biometricAvailable {
-                Group {
-                    if isShowingEmbeddedTouchID(for: account), let box = biometrics.contextBox {
-                        VStack(spacing: 8) {
-                            MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
-                                .id(ObjectIdentifier(box.context))
-                                .frame(width: 64, height: 64)
-                                .transaction { $0.animation = nil }
-                                .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
-
-                            Text("Unlock with Touch ID", bundle: .module)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                    } else {
-                        Button {
-                            biometrics.resetRetries()
-                            if !isWindowForeground, let window = hostWindow {
-                                window.orderFrontRegardless()
-                                window.makeKey()
-                                if biometrics.fallbackActive || !autoPromptBiometrics {
-                                    startBiometricUnlock(for: account, automatic: false)
-                                }
-                            } else {
+                VStack(spacing: 8) {
+                    MacTouchIDGlyphSlot(
+                        contextBox: biometrics.contextBox,
+                        isShowingEmbedded: isShowingEmbeddedTouchID(for: account),
+                        isWindowForeground: isWindowForeground,
+                        isBusy: biometrics.isRunning,
+                        shakeTrigger: shakeTrigger
+                    ) {
+                        biometrics.resetRetries()
+                        if !isWindowForeground, let window = hostWindow {
+                            window.orderFrontRegardless()
+                            window.makeKey()
+                            if biometrics.fallbackActive || !autoPromptBiometrics {
                                 startBiometricUnlock(for: account, automatic: false)
                             }
-                        } label: {
-                            HStack(spacing: VaultTokens.Spacing.sm) {
-                                if biometrics.isRunning {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "touchid")
-                                }
-                                Text("Unlock with Touch ID", bundle: .module)
-                            }
-                            .frame(maxWidth: .infinity)
+                        } else {
+                            startBiometricUnlock(for: account, automatic: false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.large)
-                        .disabled(biometrics.isRunning)
                     }
+
+                    Text("Unlock with Touch ID", bundle: .module)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
                 }
-                .vaultShake(trigger: shakeTrigger)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
 
                 Button {
                     biometrics.cancel()
@@ -1313,6 +1295,7 @@ public struct MacMenuBarPopoverContent: View {
             HStack(spacing: 8) {
                 MacSecurePasswordField(
                     text: $repromptPassword,
+                    isFocused: $isRepromptFieldFocused,
                     focusTrigger: repromptFocusTrigger,
                     autoFocus: true,
                     isDisabled: isVerifyingReprompt,
@@ -1332,10 +1315,7 @@ public struct MacMenuBarPopoverContent: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 36)
-            .background(VaultTokens.Colors.cardBackground, in: cardShape)
-            .overlay(
-                cardShape.strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
-            )
+            .macPasswordFocusRing(isFocused: isRepromptFieldFocused && isWindowForeground, cornerRadius: 12)
             .vaultShake(trigger: repromptShakeTrigger)
 
             HStack(spacing: 8) {

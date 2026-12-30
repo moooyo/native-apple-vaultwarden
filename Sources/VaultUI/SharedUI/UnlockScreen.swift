@@ -20,10 +20,8 @@ public struct UnlockScreen: View {
     private let account: AccountInfo
     private let isBiometricAutoTriggerPaused: Bool
     private let onSignOut: () -> Void
-    private let onUnlocked: (() -> Void)?
 
     @State private var password = ""
-    @State private var showPassword = false
     @State private var showPasswordInput = false
     @State private var isUnlocking = false
     @State private var didUnlock = false
@@ -35,33 +33,30 @@ public struct UnlockScreen: View {
     @State private var successCount = 0
     @State private var failCount = 0
     @State private var passwordUnlockTask: Task<Void, Never>?
-    @State private var unlockExitTask: Task<Void, Never>?
     #if os(macOS)
     @State private var macBiometrics = MacEmbeddedBiometricController()
     @State private var macHostWindow: NSWindow?
     @State private var macWindowIsKey: Bool?
-    @State private var isMacPasswordFieldFocused = false
     @State private var macPasswordFocusTrigger = 0
+    @FocusState private var isMacKeyCaptureFocused: Bool
     #else
+    @State private var showPassword = false
     @State private var biometricBox: BiometricContextBox?
     @State private var biometricTask: Task<Void, Never>?
     @State private var activeBiometricAttemptID: UUID?
-    #endif
     @FocusState private var isPasswordFieldFocused: Bool
-    @FocusState private var isMacKeyCaptureFocused: Bool
+    #endif
 
     public init(
         store: VaultStore,
         account: AccountInfo,
         isBiometricAutoTriggerPaused: Bool = false,
-        onSignOut: @escaping () -> Void,
-        onUnlocked: (() -> Void)? = nil
+        onSignOut: @escaping () -> Void
     ) {
         self.store = store
         self.account = account
         self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
         self.onSignOut = onSignOut
-        self.onUnlocked = onUnlocked
     }
 
     private var canUseBiometrics: Bool {
@@ -82,11 +77,11 @@ public struct UnlockScreen: View {
             Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
             Button(role: .destructive) {
                 password = ""
+                #if !os(macOS)
                 showPassword = false
+                #endif
                 passwordUnlockTask?.cancel()
                 passwordUnlockTask = nil
-                unlockExitTask?.cancel()
-                unlockExitTask = nil
                 cancelBiometricAttempt()
                 onSignOut()
             } label: { Text("Sign Out", bundle: .module) }
@@ -106,11 +101,11 @@ public struct UnlockScreen: View {
         #endif
         .onDisappear {
             password = ""
+            #if !os(macOS)
             showPassword = false
+            #endif
             passwordUnlockTask?.cancel()
             passwordUnlockTask = nil
-            unlockExitTask?.cancel()
-            unlockExitTask = nil
             cancelBiometricAttempt()
         }
     }
@@ -407,7 +402,6 @@ public struct UnlockScreen: View {
     }
 
     private var macUnlockBody: some View {
-        let fieldShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let passwordVisible = showPasswordInput || !canUseBiometrics
 
         return ZStack {
@@ -457,85 +451,28 @@ public struct UnlockScreen: View {
                             .transition(.opacity.combined(with: .offset(y: -8)))
                         }
                     } else {
-                        HStack(spacing: 6) {
-                            MacSecurePasswordField(
-                                text: $password,
-                                isFocused: $isMacPasswordFieldFocused,
-                                focusTrigger: macPasswordFocusTrigger,
-                                autoFocus: true,
-                                isDisabled: isUnlocking || didUnlock,
-                                accessibilityLabel: String(localized: "Master Password", bundle: .module),
-                                onSubmit: { submitPassword() },
-                                onCancel: {
-                                    guard canUseBiometrics && !isUnlocking && !didUnlock else { return false }
-                                    returnToMacTouchID()
-                                    return true
-                                }
-                            )
-                            .macPlaceholder(when: password.isEmpty) {
-                                Text("Master Password", bundle: .module)
-                                    .font(.system(size: 14))
-                            }
-                            .privacySensitive()
-                            .onChange(of: password) { _, newValue in
+                        MacPasswordCapsule(
+                            text: $password,
+                            isWindowForeground: isWindowForeground,
+                            focusTrigger: macPasswordFocusTrigger,
+                            isBusy: isUnlocking,
+                            didSucceed: didUnlock,
+                            shakeTrigger: passwordFailed ? failCount : 0,
+                            submitAccessibilityLabel: "Unlock",
+                            onSubmit: { submitPassword() },
+                            onCancel: {
+                                guard canUseBiometrics && !isUnlocking && !didUnlock else { return false }
+                                returnToMacTouchID()
+                                return true
+                            },
+                            onTextChanged: { newValue in
                                 if !newValue.isEmpty {
                                     passwordFailed = false
                                     errorMessage = nil
                                 }
                             }
-
-                            Button(action: submitPassword) {
-                                Group {
-                                    if didUnlock {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .bold))
-                                    } else if isUnlocking {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "arrow.right")
-                                            .font(.system(size: 13, weight: .semibold))
-                                    }
-                                }
-                                .foregroundStyle(
-                                    (password.isEmpty && !isUnlocking && !didUnlock)
-                                        ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.40))
-                                        : AnyShapeStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
-                                )
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    (password.isEmpty && !isUnlocking && !didUnlock)
-                                        ? (colorScheme == .dark ? VaultTokens.Colors.subtleFill : Color.black.opacity(0.08))
-                                        : Color.accentColor,
-                                    in: Circle()
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(password.isEmpty || isUnlocking || didUnlock)
-                            .accessibilityLabel(Text("Unlock", bundle: .module))
-                        }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 5)
-                        .frame(width: 280, height: 36)
-                        .background(VaultTokens.Colors.cardBackground, in: fieldShape)
-                        .clipShape(fieldShape)
-                        .overlay {
-                            let showsFocusRing = isMacPasswordFieldFocused && isWindowForeground
-                            fieldShape.strokeBorder(
-                                showsFocusRing ? Color.accentColor.opacity(0.80) : VaultTokens.Colors.separator,
-                                lineWidth: showsFocusRing ? 1.75 : 0.5
-                            )
-                        }
-                        .overlay {
-                            if isMacPasswordFieldFocused && isWindowForeground {
-                                fieldShape
-                                    .stroke(Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 3.5)
-                                    .padding(-1.5)
-                            }
-                        }
-                        .contentShape(fieldShape)
+                        )
                         .onTapGesture {}
-                        .vaultShake(trigger: passwordFailed ? failCount : 0)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                     }
                 }
@@ -652,69 +589,36 @@ public struct UnlockScreen: View {
     }
 
     private var macTouchIDGlyph: some View {
-        Group {
-            if isShowingEmbeddedTouchID, let box = macBiometrics.contextBox {
-                MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
-                    .id(ObjectIdentifier(box.context))
-                    .frame(width: 64, height: 64)
-                    .transaction { $0.animation = nil }
-                    .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
-            } else {
-                Button {
-                    if showPasswordInput {
-                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
-                            showPasswordInput = false
-                            password = ""
-                            passwordFailed = false
-                            errorMessage = nil
-                        }
-                        isMacKeyCaptureFocused = true
-                    } else {
-                        errorMessage = nil
-                    }
-                    macBiometrics.resetRetries()
-                    if !isWindowForeground, let window = macHostWindow {
-                        NSApp.activate(ignoringOtherApps: true)
-                        window.makeKeyAndOrderFront(nil)
-                        if macBiometrics.fallbackActive {
-                            startBiometricUnlock(automatic: false)
-                        }
-                    } else {
-                        startBiometricUnlock(automatic: false)
-                    }
-                } label: {
-                    ZStack {
-                        if didUnlock {
-                            Image(systemName: "checkmark.circle")
-                                .font(.system(size: 46, weight: .regular))
-                                .foregroundStyle(Color.accentColor)
-                        } else if isUnlocking || macBiometrics.isRunning {
-                            ProgressView()
-                                .controlSize(.regular)
-                        } else {
-                            Image(systemName: "touchid")
-                                .font(.system(size: 48, weight: .light))
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        colors: [Color(red: 1.0, green: 0.361, blue: 0.510), Color(red: 0.878, green: 0.141, blue: 0.298)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                        }
-                    }
-                    .frame(width: 64, height: 64)
-                    .contentShape(Rectangle())
+        MacTouchIDGlyphSlot(
+            contextBox: macBiometrics.contextBox,
+            isShowingEmbedded: isShowingEmbeddedTouchID,
+            isWindowForeground: isWindowForeground,
+            isBusy: isUnlocking || macBiometrics.isRunning,
+            didSucceed: didUnlock,
+            shakeTrigger: biometricFailed ? failCount : 0
+        ) {
+            if showPasswordInput {
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion)) {
+                    showPasswordInput = false
+                    password = ""
+                    passwordFailed = false
+                    errorMessage = nil
                 }
-                .buttonStyle(.plain)
-                .disabled(isUnlocking || macBiometrics.isRunning || didUnlock)
-                .opacity(isWindowForeground ? 1.0 : 0.32)
-                .saturation(isWindowForeground ? 1.0 : 0.0)
-                .vaultShake(trigger: biometricFailed ? failCount : 0)
-                .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
+                isMacKeyCaptureFocused = true
+            } else {
+                errorMessage = nil
+            }
+            macBiometrics.resetRetries()
+            if !isWindowForeground, let window = macHostWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                if macBiometrics.fallbackActive {
+                    startBiometricUnlock(automatic: false)
+                }
+            } else {
+                startBiometricUnlock(automatic: false)
             }
         }
-        .transaction { $0.animation = nil }
     }
 
     private func returnToMacTouchID() {
@@ -800,12 +704,6 @@ public struct UnlockScreen: View {
                     password = ""
                     didUnlock = true
                     successCount &+= 1
-                    unlockExitTask?.cancel()
-                    unlockExitTask = Task {
-                        try? await Task.sleep(for: VaultMotion.unlockExitDelay)
-                        guard !Task.isCancelled else { return }
-                        onUnlocked?()
-                    }
                 case .cancelled, .embeddedUnavailable:
                     break
                 case .userFallback:
@@ -859,9 +757,6 @@ public struct UnlockScreen: View {
                 guard !Task.isCancelled, !didUnlock else { return }
                 didUnlock = true
                 successCount &+= 1
-                try? await Task.sleep(for: VaultMotion.unlockExitDelay)
-                guard !Task.isCancelled else { return }
-                onUnlocked?()
             } catch let error as VaultCoreError {
                 guard !Task.isCancelled else { return }
                 switch error {
@@ -906,7 +801,9 @@ public struct UnlockScreen: View {
         guard !password.isEmpty, !isUnlocking, !didUnlock else { return }
         let candidate = password
         password = ""
+        #if !os(macOS)
         showPassword = false
+        #endif
         cancelBiometricAttempt()
         isUnlocking = true
         passwordFailed = false
@@ -921,9 +818,6 @@ public struct UnlockScreen: View {
                 guard !Task.isCancelled, !didUnlock else { return }
                 didUnlock = true
                 successCount &+= 1
-                try? await Task.sleep(for: VaultMotion.unlockExitDelay)
-                guard !Task.isCancelled else { return }
-                onUnlocked?()
             } catch {
                 isUnlocking = false
                 passwordUnlockTask = nil

@@ -599,9 +599,6 @@ struct MacDesignWalkthroughTests {
             try await snap("Mac-E09-NewItem-SSH", size: CGSize(width: 600, height: 614)) {
                 ItemEditSheet(viewModel: ItemEditViewModel(store: emptyUnlockedStore, type: .sshKey), onSaved: { _ in }, onCancel: {})
             }
-            try await snap("Mac-E10-SyncStatus-Empty", size: CGSize(width: 560, height: 420)) {
-                NavigationStack { SyncStatusScreen(store: emptyUnlockedStore) }
-            }
             let emptyGenVM = GeneratorViewModel(engine: emptyUnlockedEngine)
             emptyGenVM.mode = .username
             emptyGenVM.aliasBaseName = ""

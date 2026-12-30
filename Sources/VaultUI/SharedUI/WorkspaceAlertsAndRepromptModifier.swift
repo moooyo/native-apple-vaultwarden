@@ -7,7 +7,6 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     @Bindable var store: VaultStore
     let isActive: Bool
     let isModalSheetPresented: Bool
-    let onFolderDeleted: (@MainActor () -> Void)?
 
     @State private var presenterID = UUID()
     @State private var ownsDialogPresentation = false
@@ -17,13 +16,11 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
     public init(
         store: VaultStore,
         isActive: Bool = true,
-        isModalSheetPresented: Bool = false,
-        onFolderDeleted: (@MainActor () -> Void)? = nil
+        isModalSheetPresented: Bool = false
     ) {
         self.store = store
         self.isActive = isActive
         self.isModalSheetPresented = isModalSheetPresented
-        self.onFolderDeleted = onFolderDeleted
     }
 
     private var canPresentDialog: Bool {
@@ -228,7 +225,7 @@ public struct WorkspaceAlertsAndRepromptModifier: ViewModifier {
                 .disabled(store.folderNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         case .deleteFolder(let folder):
             Button(role: .destructive) {
-                Task { await store.confirmDeleteFolder(folder, onDeleted: onFolderDeleted) }
+                Task { await store.confirmDeleteFolder(folder) }
             } label: { Text("Delete", bundle: .module) }
         case .permanentDelete(let item):
             Button(role: .destructive) { store.confirmPermanentDelete(item) } label: {
@@ -261,15 +258,13 @@ public extension View {
     func workspaceAlertsAndReprompt(
         store: VaultStore,
         isActive: Bool = true,
-        isModalSheetPresented: Bool = false,
-        onFolderDeleted: (@MainActor () -> Void)? = nil
+        isModalSheetPresented: Bool = false
     ) -> some View {
         modifier(
             WorkspaceAlertsAndRepromptModifier(
                 store: store,
                 isActive: isActive,
-                isModalSheetPresented: isModalSheetPresented,
-                onFolderDeleted: onFolderDeleted
+                isModalSheetPresented: isModalSheetPresented
             )
         )
     }

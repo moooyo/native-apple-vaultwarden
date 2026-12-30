@@ -239,20 +239,6 @@ public final class ItemEditViewModel {
         set { var s = draft.sshKey ?? PlaintextSshKey(); s.keyFingerprint = newValue; draft.sshKey = s }
     }
 
-    public func generateStrongPassword(options: PasswordOptions = PasswordOptions(length: 20)) {
-        let generated = (try? PasswordGenerator.generate(options: options)) ?? UUID().uuidString
-        var login = draft.login ?? PlaintextLogin()
-        login.password = generated
-        draft.login = login
-    }
-
-    public func generatePassphrase(options: PassphraseOptions = PassphraseOptions()) {
-        guard let generated = try? PassphraseGenerator.generate(options: options), !generated.isEmpty else { return }
-        var login = draft.login ?? PlaintextLogin()
-        login.password = generated
-        draft.login = login
-    }
-
     /// Computes an OpenSSH `SHA256:...` fingerprint from an authorized public key line.
     public static func computeOpenSSHFingerprint(from authorizedKeyLine: String) -> String? {
         let trimmed = authorizedKeyLine.trimmingCharacters(in: .whitespacesAndNewlines)

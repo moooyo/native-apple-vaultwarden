@@ -102,10 +102,6 @@ public struct CodeCardView: View {
         TOTPRemainingTime.secondsRemaining(for: entry.snapshot, at: now ?? Date())
     }
 
-    private var wholeSecondsRemaining: Int {
-        TOTPRemainingTime.wholeSecondsRemaining(for: entry.snapshot, at: now ?? Date())
-    }
-
     private var isExpiring: Bool {
         guard !isLocked else { return false }
         if let isExpiringOverride { return isExpiringOverride }

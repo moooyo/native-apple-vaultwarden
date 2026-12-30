@@ -95,7 +95,6 @@ public enum VaultTokens: Sendable {
 
         // MARK: Secret character classes
         public static let secretLetter: Color = .primary
-        public static let secretDigit: Color = .indigo
         public static let secretSymbol: Color = .pink
 
         /// WCAG AA (>= 4.5:1) accessible orange text/icon foreground across Light and Dark modes.
@@ -182,12 +181,6 @@ public enum VaultTokens: Sendable {
             #endif
         }
 
-        #if os(macOS)
-        public static var macSelectedContentBackground: Color {
-            Color(nsColor: .selectedContentBackgroundColor)
-        }
-        #endif
-
         public static var separator: Color {
             #if os(macOS)
             Color(nsColor: .separatorColor)
@@ -214,7 +207,7 @@ public enum VaultTokens: Sendable {
 public struct OpenVaultMark: View {
     nonisolated public static let assetName = "OpenVaultMark"
 
-    /// Raw SwiftUI `Image` loaded from `VaultDesignSystem`'s asset catalog.
+    /// Raw SwiftUI `Image` loaded from `VaultUI`'s asset catalog.
     nonisolated public static var image: Image {
         Image(assetName, bundle: .module)
     }
