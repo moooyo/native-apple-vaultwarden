@@ -442,7 +442,7 @@ public final class BitwardenAPIClient: Sendable {
         cipherID: String,
         attachmentID: String,
         fileURL: URL,
-        preformattedMultipartBoundary: String? = nil
+        preformattedMultipartBoundary: String
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["ciphers", cipherID, "attachment", attachmentID])
         try await uploadMultipartFile(to: url, fileURL: fileURL, preformattedMultipartBoundary: preformattedMultipartBoundary)
@@ -497,7 +497,7 @@ public final class BitwardenAPIClient: Sendable {
         sendID: String,
         fileID: String,
         fileURL: URL,
-        preformattedMultipartBoundary: String? = nil
+        preformattedMultipartBoundary: String
     ) async throws {
         let url = try environment.apiURL(pathComponents: ["sends", sendID, "file", fileID])
         try await uploadMultipartFile(to: url, fileURL: fileURL, preformattedMultipartBoundary: preformattedMultipartBoundary)
@@ -506,38 +506,20 @@ public final class BitwardenAPIClient: Sendable {
     private func uploadMultipartFile(
         to url: URL,
         fileURL: URL,
-        preformattedMultipartBoundary: String?
+        preformattedMultipartBoundary: String
     ) async throws {
-        let boundary: String
-        let uploadURL: URL
-        let ownedStagedURL: URL?
-        if let preformattedMultipartBoundary {
-            guard Self.isValidMultipartBoundary(preformattedMultipartBoundary) else {
-                throw NetworkingError.makeEncodingFailed("Invalid multipart boundary.")
-            }
-            boundary = preformattedMultipartBoundary
-            uploadURL = fileURL
-            ownedStagedURL = nil
-        } else {
-            boundary = Self.makeMultipartBoundary()
-            let staged = try await Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
-            uploadURL = staged
-            ownedStagedURL = staged
-        }
-        defer {
-            if let ownedStagedURL {
-                try? FileManager.default.removeItem(at: ownedStagedURL)
-            }
+        guard Self.isValidMultipartBoundary(preformattedMultipartBoundary) else {
+            throw NetworkingError.makeEncodingFailed("Invalid multipart boundary.")
         }
 
         try await executeAuthenticated { [self] bearer in
             var request = Self.makeRequest(
                 url: url,
                 method: "POST",
-                contentType: "multipart/form-data; boundary=\(boundary)"
+                contentType: "multipart/form-data; boundary=\(preformattedMultipartBoundary)"
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await self.transport.uploadFile(request, fileURL: uploadURL)
+            let (data, response) = try await self.transport.uploadFile(request, fileURL: fileURL)
             try Self.checkHTTPStatus(response, data: data, serverURL: self.environment.baseURL.absoluteString)
         }
     }
@@ -581,8 +563,7 @@ public final class BitwardenAPIClient: Sendable {
         contentType: String,
         body: Data,
         additionalHeaders: [String: String] = [:],
-        parseTwoFactorChallenge: Bool = false,
-        treatInvalidGrantAsUnauthorized: Bool = false
+        parseTwoFactorChallenge: Bool = false
     ) async throws -> Data {
         var request = Self.makeRequest(url: url, method: "POST", contentType: contentType, body: body)
         for (name, value) in additionalHeaders {
@@ -596,8 +577,7 @@ public final class BitwardenAPIClient: Sendable {
             response,
             data: data,
             serverURL: environment.baseURL.absoluteString,
-            parseTwoFactorChallenge: parseTwoFactorChallenge,
-            treatInvalidGrantAsUnauthorized: treatInvalidGrantAsUnauthorized
+            parseTwoFactorChallenge: parseTwoFactorChallenge
         )
         return data
     }
@@ -806,35 +786,5 @@ public final class BitwardenAPIClient: Sendable {
     public static func multipartTrailer(boundary: String) -> Data {
         let safeBoundary = sanitizeMultipartBoundary(boundary)
         return Data("\r\n--\(safeBoundary)--\r\n".utf8)
-    }
-
-    static func writeMultipartTempFile(from fileURL: URL, boundary: String, fileName: String = "data") async throws -> URL {
-        guard isValidMultipartBoundary(boundary) else {
-            throw NetworkingError.makeEncodingFailed("Invalid multipart boundary.")
-        }
-        return try await offloadBlocking {
-            let stagingDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-multipart-staging", isDirectory: true)
-            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let stagedURL = stagingDir.appendingPathComponent("openvault-upload-\(UUID().uuidString.lowercased()).multipart")
-            guard FileManager.default.createFile(atPath: stagedURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                throw NetworkingError.makeEncodingFailed("Unable to create multipart staging file.")
-            }
-            do {
-                let output = try FileHandle(forWritingTo: stagedURL)
-                defer { try? output.close() }
-                let input = try FileHandle(forReadingFrom: fileURL)
-                defer { try? input.close() }
-                try output.write(contentsOf: multipartHeader(boundary: boundary, fileName: fileName))
-                while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
-                    try output.write(contentsOf: chunk)
-                }
-                try output.write(contentsOf: multipartTrailer(boundary: boundary))
-                return stagedURL
-            } catch {
-                try? FileManager.default.removeItem(at: stagedURL)
-                throw error
-            }
-        }
     }
 }

@@ -30,12 +30,6 @@ public enum AccountSessionStatus: String, Codable, Sendable, Equatable, Hashable
     case reauthenticationRequired
 }
 
-public enum VaultAppearanceMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case system
-    case light
-    case dark
-}
-
 public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case askEveryTime
     case cache15Minutes
@@ -63,7 +57,6 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var lockOnSleep: Bool
     public var lockOnScreenLock: Bool
     public var clipboardClearSeconds: Int
-    public var appearanceMode: VaultAppearanceMode
     public var syncIntervalSeconds: Int
     public var sshAgentEnabled: Bool
     public var sshAgentBitwardenCompatEnabled: Bool
@@ -81,7 +74,6 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         lockOnSleep: Bool = true,
         lockOnScreenLock: Bool = true,
         clipboardClearSeconds: Int = 30,
-        appearanceMode: VaultAppearanceMode = .system,
         syncIntervalSeconds: Int = 300,
         sshAgentEnabled: Bool = false,
         sshAgentBitwardenCompatEnabled: Bool = false,
@@ -98,7 +90,6 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.lockOnSleep = lockOnSleep
         self.lockOnScreenLock = lockOnScreenLock
         self.clipboardClearSeconds = max(0, clipboardClearSeconds)
-        self.appearanceMode = appearanceMode
         self.syncIntervalSeconds = max(30, syncIntervalSeconds)
         self.sshAgentEnabled = sshAgentEnabled
         self.sshAgentBitwardenCompatEnabled = sshAgentBitwardenCompatEnabled
@@ -119,7 +110,6 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.lockOnSleep = try c.decodeIfPresent(Bool.self, forKey: .lockOnSleep) ?? d.lockOnSleep
         self.lockOnScreenLock = try c.decodeIfPresent(Bool.self, forKey: .lockOnScreenLock) ?? d.lockOnScreenLock
         self.clipboardClearSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .clipboardClearSeconds) ?? d.clipboardClearSeconds)
-        self.appearanceMode = try c.decodeIfPresent(VaultAppearanceMode.self, forKey: .appearanceMode) ?? d.appearanceMode
         self.syncIntervalSeconds = max(30, try c.decodeIfPresent(Int.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds)
         self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
         self.sshAgentBitwardenCompatEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentBitwardenCompatEnabled) ?? d.sshAgentBitwardenCompatEnabled

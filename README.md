@@ -44,7 +44,7 @@ To inspect a built macOS `.app` bundle's live signed entitlements and embedded `
 OpenVault uses a single XcodeGen specification (`project.yml`) targeting iOS 26.0 and macOS 26.0:
 
 ```sh
-OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> xcodegen generate
+xcodegen generate
 ```
 
 ### Build & Install macOS / iOS Apps

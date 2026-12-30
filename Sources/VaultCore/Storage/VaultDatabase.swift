@@ -64,11 +64,6 @@ public actor VaultDatabase {
         self.ioQueue = DispatchSerialQueue(label: "dev.moooyo.openvault.database", qos: .userInitiated)
     }
 
-    public init(databaseURL: URL) {
-        self.databaseURL = databaseURL
-        self.ioQueue = DispatchSerialQueue(label: "dev.moooyo.openvault.database", qos: .userInitiated)
-    }
-
     // MARK: - Lifecycle (iOS 0xdead10cc Prevention)
 
     public func closeConnection() {
@@ -146,7 +141,7 @@ public actor VaultDatabase {
             if !didVerifySchema {
                 let alreadyInitialized = try !createdNewFile && Self.isSchemaInitialized(in: queue)
                 if !alreadyInitialized {
-                    try Self.ensureSchemaAndMigrate(in: queue, codecs: codecs)
+                    try Self.ensureSchema(in: queue)
                     let currentMode = try queue.read { db in
                         try String.fetchOne(db, sql: "PRAGMA journal_mode")?.lowercased()
                     }
@@ -188,16 +183,13 @@ public actor VaultDatabase {
         }
     }
 
-    private static func ensureSchemaAndMigrate(in queue: DatabaseQueue, codecs: ReusableCodecs) throws {
+    private static func ensureSchema(in queue: DatabaseQueue) throws {
         try queue.write { db in
-            let currentVersion = try Int32.fetchOne(db, sql: "PRAGMA user_version") ?? 0
-
             try db.create(table: "kv", ifNotExists: true) { t in
                 t.column("key", .text).primaryKey()
                 t.column("value", .blob).notNull()
             }
 
-            let ciphersExisted = try db.tableExists("ciphers")
             try db.create(table: "ciphers", ifNotExists: true) { t in
                 t.column("id", .text).primaryKey()
                 t.column("type", .integer).notNull()
@@ -214,54 +206,10 @@ public actor VaultDatabase {
                 t.column("enc_name", .text).notNull()
             }
 
-            if currentVersion < 2 {
-                var needsBackfill = false
-                if ciphersExisted {
-                    let existingColumns = Set(try db.columns(in: "ciphers").map(\.name))
-                    if !existingColumns.contains("folder_id") {
-                        try db.execute(sql: "ALTER TABLE ciphers ADD COLUMN folder_id TEXT")
-                        needsBackfill = true
-                    }
-                    if !existingColumns.contains("is_active") {
-                        try db.execute(sql: "ALTER TABLE ciphers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
-                        needsBackfill = true
-                    }
-                    if !existingColumns.contains("reprompt") {
-                        try db.execute(sql: "ALTER TABLE ciphers ADD COLUMN reprompt INTEGER NOT NULL DEFAULT 0")
-                        needsBackfill = true
-                    }
-                    if !existingColumns.contains("has_passkeys") {
-                        try db.execute(sql: "ALTER TABLE ciphers ADD COLUMN has_passkeys INTEGER NOT NULL DEFAULT 0")
-                        needsBackfill = true
-                    }
-                }
-
-                if needsBackfill {
-                    let rows = try Row.fetchAll(db, sql: "SELECT id, enc_json FROM ciphers")
-                    for row in rows {
-                        let id: String = row["id"]
-                        let encJSON: Data = row["enc_json"]
-                        guard let cipher = try? codecs.decodeBitwarden(CipherResponse.self, from: encJSON) else {
-                            continue
-                        }
-                        let isActive = (cipher.organizationId == nil && cipher.deletedDate == nil && cipher.archivedDate == nil) ? 1 : 0
-                        let hasPasskeys = !(cipher.login?.fido2Credentials?.isEmpty ?? true) ? 1 : 0
-                        try db.execute(
-                            sql: "UPDATE ciphers SET folder_id = ?, is_active = ?, reprompt = ?, has_passkeys = ? WHERE id = ?",
-                            arguments: [cipher.folderId, isActive, cipher.reprompt, hasPasskeys, id]
-                        )
-                    }
-                }
-
-                try db.create(index: "idx_ciphers_type", on: "ciphers", columns: ["type"], ifNotExists: true)
-                try db.create(index: "idx_ciphers_folder_id", on: "ciphers", columns: ["folder_id"], ifNotExists: true)
-                try db.create(index: "idx_ciphers_autofill", on: "ciphers", columns: ["type", "is_active", "reprompt"], ifNotExists: true)
-                try db.execute(sql: "PRAGMA user_version = \(currentSchemaVersion)")
-            } else {
-                try db.create(index: "idx_ciphers_type", on: "ciphers", columns: ["type"], ifNotExists: true)
-                try db.create(index: "idx_ciphers_folder_id", on: "ciphers", columns: ["folder_id"], ifNotExists: true)
-                try db.create(index: "idx_ciphers_autofill", on: "ciphers", columns: ["type", "is_active", "reprompt"], ifNotExists: true)
-            }
+            try db.create(index: "idx_ciphers_type", on: "ciphers", columns: ["type"], ifNotExists: true)
+            try db.create(index: "idx_ciphers_folder_id", on: "ciphers", columns: ["folder_id"], ifNotExists: true)
+            try db.create(index: "idx_ciphers_autofill", on: "ciphers", columns: ["type", "is_active", "reprompt"], ifNotExists: true)
+            try db.execute(sql: "PRAGMA user_version = \(currentSchemaVersion)")
         }
     }
 
@@ -520,51 +468,6 @@ public actor VaultDatabase {
                     .map { try self.decodeCipher($0.enc_json) }
             }
         }
-    }
-
-    /// Streams ciphers of a given type in bounded keyset-paginated batches, releasing the SQLite
-    /// read lock between batches so decryption never starves concurrent writers and peak RAM stays low.
-    public func mapCiphers<T: Sendable>(
-        ofType type: CipherType,
-        _ transform: @Sendable (CipherResponse) throws -> T?
-    ) throws -> [T] {
-        let queue = try openQueue()
-        var results: [T] = []
-        var lastID: String?
-        while true {
-            let batch: [(id: String, encJSON: Data)] = try mapError {
-                try queue.read { db in
-                    let rows: [Row]
-                    if let lastID {
-                        rows = try Row.fetchAll(
-                            db,
-                            sql: "SELECT id, enc_json FROM ciphers WHERE type = ? AND id > ? ORDER BY id ASC LIMIT ?",
-                            arguments: [type.rawValue, lastID, Self.streamBatchSize]
-                        )
-                    } else {
-                        rows = try Row.fetchAll(
-                            db,
-                            sql: "SELECT id, enc_json FROM ciphers WHERE type = ? ORDER BY id ASC LIMIT ?",
-                            arguments: [type.rawValue, Self.streamBatchSize]
-                        )
-                    }
-                    return rows.map { ($0["id"], $0["enc_json"]) }
-                }
-            }
-            guard !batch.isEmpty else { break }
-            lastID = batch.last?.id
-            for entry in batch {
-                let mapped: T? = try autoreleasepool {
-                    let cipher = try self.decodeCipher(entry.encJSON)
-                    return try transform(cipher)
-                }
-                if let mapped {
-                    results.append(mapped)
-                }
-            }
-            if batch.count < Self.streamBatchSize { break }
-        }
-        return results
     }
 
     /// Streams active personal login ciphers using the indexed `(type, is_active, reprompt)` columns

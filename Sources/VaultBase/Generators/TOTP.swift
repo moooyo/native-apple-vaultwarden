@@ -182,13 +182,6 @@ public enum TOTP: Sendable {
         return formatNumericCode(binaryCode, digits: safeDigits)
     }
 
-    /// Parses `input` and generates a TOTP or Steam Guard code at `date`, erasing the decoded secret buffer before returning.
-    public static func code(for input: String, at date: Date = Date()) throws -> String {
-        var configuration = try parse(input)
-        defer { configuration.eraseSecret() }
-        return code(for: configuration, at: date)
-    }
-
     /// Returns the number of whole seconds remaining in the current time window (`1...period`).
     ///
     /// Total by construction: non-positive `period` values are clamped to `1`.

@@ -81,10 +81,6 @@ extension SecureEnclaveKeyStore {
         return await hasKey(tag: tag, accessGroup: accessGroup)
     }
 
-    public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
-        try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, fallbackTitle: nil, using: nil)
-    }
-
     public func unwrap(
         _ ciphertext: Data,
         tag: String,

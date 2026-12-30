@@ -329,9 +329,9 @@ struct VaultDatabaseAndSecurityTests {
         #expect(current.rlim_max == 0)
     }
 
-    @Test("VaultDatabase migrates legacy 3-column ciphers schema to user_version=2 and backfills indexed metadata columns")
-    func databaseUserVersionMigrationAndBackfill() async throws {
-        let dir = try TempTestDirectory.make(prefix: "ov-migrate")
+    @Test("VaultDatabase initializes schema at user_version=2 and indexes metadata columns for AutoFill and folder deletion")
+    func databaseSchemaAndIndexedMetadataColumns() async throws {
+        let dir = try TempTestDirectory.make(prefix: "ov-schema")
         defer { TempTestDirectory.remove(dir) }
         let dbPath = dir.appendingPathComponent(VaultDatabase.databaseFileName).path
 
@@ -365,35 +365,14 @@ struct VaultDatabaseAndSecurityTests {
             deletedDate: Date()
         )
 
-        // Seed a legacy v0 SQLite database with the old 3-column `ciphers` table.
-        var rawDB: OpaquePointer?
-        #expect(sqlite3_open(dbPath, &rawDB) == SQLITE_OK)
-        let createSQL = """
-        PRAGMA journal_mode = DELETE;
-        CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-        CREATE TABLE ciphers (id TEXT PRIMARY KEY, type INTEGER NOT NULL, enc_json BLOB NOT NULL);
-        CREATE INDEX idx_ciphers_type ON ciphers(type);
-        CREATE TABLE folders (id TEXT PRIMARY KEY, revision TEXT, enc_name TEXT NOT NULL);
-        """
-        #expect(sqlite3_exec(rawDB, createSQL, nil, nil, nil) == SQLITE_OK)
-
-        let encoder = BitwardenJSON.encoder()
-        for cipher in [activeLogin, trashedLogin] {
-            let blob = try encoder.encode(cipher)
-            var stmt: OpaquePointer?
-            #expect(sqlite3_prepare_v2(rawDB, "INSERT INTO ciphers (id, type, enc_json) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK)
-            sqlite3_bind_text(stmt, 1, (cipher.id as NSString).utf8String, -1, nil)
-            sqlite3_bind_int(stmt, 2, Int32(cipher.type.rawValue))
-            _ = blob.withUnsafeBytes { raw in
-                sqlite3_bind_blob(stmt, 3, raw.baseAddress, Int32(raw.count), nil)
-            }
-            #expect(sqlite3_step(stmt) == SQLITE_DONE)
-            sqlite3_finalize(stmt)
-        }
-        sqlite3_close(rawDB)
-
-        // Opening via VaultDatabase must migrate to user_version = 2 and backfill metadata columns.
         let db = VaultDatabase(directoryURL: dir)
+        try await db.saveVaultSync(
+            ciphers: [activeLogin, trashedLogin],
+            folders: [FolderResponse(id: "f-work", name: try SymmetricCrypto.encrypt("Work", using: userKey), revisionDate: Date())],
+            sends: nil,
+            equivalentDomains: []
+        )
+
         let activeIDs: [String] = try await db.mapActiveAutoFillLogins(requirePasskeys: true) { $0.id }
         #expect(activeIDs == ["c-active"])
 

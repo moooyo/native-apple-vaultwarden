@@ -307,12 +307,6 @@ public final class HTTPTransport: Sendable {
         return queue
     }
 
-    public static func makeEphemeralConfiguration(
-        basedOn base: URLSessionConfiguration? = nil
-    ) -> URLSessionConfiguration {
-        makeEphemeralConfiguration(basedOn: base, defaultResourceTimeout: defaultAPIResourceTimeout)
-    }
-
     private static func makeEphemeralConfiguration(
         basedOn base: URLSessionConfiguration?,
         defaultResourceTimeout: TimeInterval
@@ -494,7 +488,7 @@ public final class HTTPTransport: Sendable {
         }
     }
 
-    private static func commitStagedFile(from tempURL: URL, to destinationURL: URL) throws {
+    static func commitStagedFile(from tempURL: URL, to destinationURL: URL) throws {
         let fm = FileManager.default
         let parent = destinationURL.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)

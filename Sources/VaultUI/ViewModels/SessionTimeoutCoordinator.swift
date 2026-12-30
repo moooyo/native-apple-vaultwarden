@@ -18,7 +18,6 @@ public enum AutoLockSystemEvent: Sendable, Equatable {
 public final class SessionTimeoutCoordinator {
     private let store: VaultStore
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
-    private let systemIdleSecondsProvider: (@Sendable () -> TimeInterval)?
 
     private var lastActivityAt: ContinuousClock.Instant
     private var watchdogTask: Task<Void, Never>?
@@ -26,12 +25,10 @@ public final class SessionTimeoutCoordinator {
 
     public init(
         store: VaultStore,
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-        systemIdleSeconds: (@Sendable () -> TimeInterval)? = nil
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.store = store
         self.nowProvider = now
-        self.systemIdleSecondsProvider = systemIdleSeconds
         self.lastActivityAt = now()
     }
 
@@ -93,7 +90,7 @@ public final class SessionTimeoutCoordinator {
                 await triggerTimeoutAction()
             }
         case .screenLock:
-            if policy.lockOnScreenLock || policy.autoLockPolicy == .onScreenLock {
+            if policy.lockOnScreenLock {
                 await triggerTimeoutAction()
             }
         case .background:
@@ -110,14 +107,6 @@ public final class SessionTimeoutCoordinator {
             if nowProvider() - lastActivityAt >= .seconds(minutes * 60) {
                 await triggerTimeoutAction()
             }
-        case .onSystemIdle(let minutes) where minutes > 0:
-            if let systemIdleSecondsProvider {
-                if systemIdleSecondsProvider() >= TimeInterval(minutes * 60) {
-                    await triggerTimeoutAction()
-                }
-            } else if nowProvider() - lastActivityAt >= .seconds(minutes * 60) {
-                await triggerTimeoutAction()
-            }
         default:
             return
         }
@@ -127,13 +116,6 @@ public final class SessionTimeoutCoordinator {
         guard store.isUnlocked else { return nil }
         switch store.policy.autoLockPolicy {
         case .minutes(let minutes) where minutes > 0:
-            let elapsed = nowProvider() - lastActivityAt
-            return .seconds(minutes * 60) - elapsed
-        case .onSystemIdle(let minutes) where minutes > 0:
-            if let systemIdleSecondsProvider {
-                let remainingSeconds = TimeInterval(minutes * 60) - systemIdleSecondsProvider()
-                return remainingSeconds <= 0 ? .zero : .seconds(remainingSeconds)
-            }
             let elapsed = nowProvider() - lastActivityAt
             return .seconds(minutes * 60) - elapsed
         default:

@@ -938,24 +938,9 @@ extension VaultEngine {
 
         do {
             try await offloadBlocking {
-                let fm = FileManager.default
                 let didStartScope = destinationURL.startAccessingSecurityScopedResource()
                 defer { if didStartScope { destinationURL.stopAccessingSecurityScopedResource() } }
-                let parent = destinationURL.deletingLastPathComponent()
-                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                if fm.fileExists(atPath: destinationURL.path) {
-                    do {
-                        _ = try fm.replaceItemAt(destinationURL, withItemAt: decryptedTemp)
-                    } catch {
-                        // Cross-volume EXDEV fallback: stage a sibling on the destination volume first.
-                        let sibling = parent.appendingPathComponent(".openvault-att-\(UUID().uuidString.lowercased()).tmp")
-                        defer { try? fm.removeItem(at: sibling) }
-                        try fm.copyItem(at: decryptedTemp, to: sibling)
-                        _ = try fm.replaceItemAt(destinationURL, withItemAt: sibling)
-                    }
-                } else {
-                    try fm.moveItem(at: decryptedTemp, to: destinationURL)
-                }
+                try HTTPTransport.commitStagedFile(from: decryptedTemp, to: destinationURL)
             }
         } catch {
             throw VaultCoreError.map(error, maximumAttachmentBytes: maxBytes)

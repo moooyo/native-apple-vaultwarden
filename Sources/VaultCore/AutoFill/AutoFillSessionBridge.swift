@@ -317,16 +317,16 @@ public actor KeychainAutoFillSessionBridge: AutoFillSessionBridging {
         switch policy.autoLockPolicy {
         case .immediately:
             return false
-        case .minutes(let m), .onSystemIdle(let m):
+        case .minutes(let m):
             return m > 0
-        case .onSleep, .onScreenLock, .onRestart, .never:
+        case .onSleep, .never:
             return true
         }
     }
 
     private static func timeoutNanoseconds(for policy: AutoLockPolicy) -> UInt64? {
         switch policy {
-        case .minutes(let minutes), .onSystemIdle(let minutes):
+        case .minutes(let minutes):
             guard minutes > 0 else { return 0 }
             let seconds = UInt64(minutes).multipliedReportingOverflow(by: 60)
             guard !seconds.overflow else { return nil }
@@ -334,7 +334,7 @@ public actor KeychainAutoFillSessionBridge: AutoFillSessionBridging {
             return nanos.overflow ? nil : nanos.partialValue
         case .immediately:
             return 0
-        case .onSleep, .onScreenLock, .onRestart, .never:
+        case .onSleep, .never:
             return nil
         }
     }
@@ -461,15 +461,9 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         var recentDomainHandler: (@Sendable (String) -> Void)?
     }
 
-    private struct BoundSocketIdentity: Equatable, Sendable {
-        let path: String
-        let dev: dev_t
-        let ino: ino_t
-    }
-
     private struct ListenerHandle: @unchecked Sendable {
         var acceptSource: (any DispatchSourceRead)?
-        var boundSocket: BoundSocketIdentity?
+        var boundSocket: BoundUnixSocketIdentity?
     }
 
     public let socketPath: String
@@ -715,19 +709,19 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
             // Must resume before canceling a DispatchSource on Darwin to avoid a suspended-source SIGTRAP.
             source.resume()
             source.cancel()
-            Self.unlinkIfMatching(created.identity)
+            MacUnixSocket.unlinkIfMatching(created.identity)
         }
     }
 
     private func detachAndCloseListener() {
-        let detached = listenerHandle.withLock { handle -> (source: (any DispatchSourceRead)?, bound: BoundSocketIdentity?) in
+        let detached = listenerHandle.withLock { handle -> (source: (any DispatchSourceRead)?, bound: BoundUnixSocketIdentity?) in
             let current = (handle.acceptSource, handle.boundSocket)
             handle.acceptSource = nil
             handle.boundSocket = nil
             return current
         }
         detached.source?.cancel()
-        Self.unlinkIfMatching(detached.bound)
+        MacUnixSocket.unlinkIfMatching(detached.bound)
     }
 
     // MARK: - Server Request Handling
@@ -868,7 +862,7 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
         guard Darwin.lstat(socketPath, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFSOCK,
               st.st_uid == geteuid(),
-              var addr = makeUnixAddress(for: socketPath) else {
+              var addr = MacUnixSocket.makeAddress(for: socketPath) else {
             return nil
         }
 
@@ -1032,153 +1026,35 @@ public final class MacAutoFillSessionBridge: AutoFillSessionBridging, Sendable {
 
     // MARK: - Low-Level Unix Socket Utilities
 
-    private enum ExistingSocketState {
-        case absent
-        case staleSocket
-        case activeListener
-        case occupiedByOther
-    }
-
-    private static func makeUnixAddress(for path: String) -> sockaddr_un? {
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let utf8 = Array(path.utf8)
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard !utf8.isEmpty, utf8.count < maxLen else { return nil }
-        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
-            buf.initializeMemory(as: UInt8.self, repeating: 0)
-            for (index, byte) in utf8.enumerated() {
-                buf[index] = byte
-            }
-        }
-        return addr
-    }
-
-    private static func probeExistingSocket(at path: String) -> ExistingSocketState {
-        var st = stat()
-        if Darwin.lstat(path, &st) != 0 {
-            return errno == ENOENT ? .absent : .occupiedByOther
-        }
-        guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == geteuid() else {
-            return .occupiedByOther
-        }
-        guard var addr = makeUnixAddress(for: path) else { return .occupiedByOther }
-
-        let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard probeFD >= 0 else { return .occupiedByOther }
-        defer { Darwin.close(probeFD) }
-        _ = fcntl(probeFD, F_SETFD, FD_CLOEXEC)
-        let flags = fcntl(probeFD, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(probeFD, F_SETFL, flags | O_NONBLOCK) }
-
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(probeFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if rc == 0 { return .activeListener }
-        switch errno {
-        case EINPROGRESS, EAGAIN, EISCONN:
-            return .activeListener
-        case ECONNREFUSED, ENOENT:
-            return .staleSocket
-        default:
-            return .occupiedByOther
-        }
-    }
-
     private static func removeStaleUnownedSocket(at path: String) {
-        if probeExistingSocket(at: path) == .staleSocket {
+        if MacUnixSocket.probeExisting(at: path) == .staleSocket {
             _ = Darwin.unlink(path)
         }
     }
 
-    private func createListeningSocket(at path: String) -> (fd: Int32, identity: BoundSocketIdentity)? {
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        let dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFD >= 0 else {
-            Self.logger.error("AutoFill bridge socket directory unavailable (errno=\(errno)).")
-            return nil
-        }
-        defer { Darwin.close(dirFD) }
-
-        var dirSt = stat()
-        let currentUID = geteuid()
-        guard Darwin.fstat(dirFD, &dirSt) == 0,
-              (dirSt.st_mode & S_IFMT) == S_IFDIR,
-              dirSt.st_uid == currentUID else {
-            Self.logger.error("AutoFill bridge socket directory failed ownership verification.")
-            return nil
-        }
-
-        guard var addr = Self.makeUnixAddress(for: path) else {
-            Self.logger.error("AutoFill bridge socket path exceeds sockaddr_un.sun_path limit.")
-            return nil
-        }
-
-        switch Self.probeExistingSocket(at: path) {
-        case .absent:
-            break
-        case .staleSocket:
-            _ = Darwin.unlink(path)
-        case .activeListener, .occupiedByOther:
-            Self.logger.warning("Refusing to overwrite occupied AutoFill bridge socket path.")
-            return nil
-        }
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-
-        let bindRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+    private func createListeningSocket(at path: String) -> (fd: Int32, identity: BoundUnixSocketIdentity)? {
+        do {
+            return try MacUnixSocket.createListeningSocket(
+                at: path,
+                options: .init(
+                    createParentDirectory: false,
+                    restrictParentDirectoryPermissions: false,
+                    allowStickyParentDirectory: false,
+                    allowSymlinksToSockets: false,
+                    backlog: 8
+                )
+            )
+        } catch {
+            switch error {
+            case .pathTooLong:
+                Self.logger.error("AutoFill bridge socket path exceeds sockaddr_un.sun_path limit.")
+            case .activeListener, .occupiedPath:
+                Self.logger.warning("Refusing to overwrite occupied AutoFill bridge socket path.")
+            case .setupFailed(let detail):
+                Self.logger.error("AutoFill bridge socket setup failed: \(detail, privacy: .public)")
             }
-        }
-        guard bindRC == 0 else {
-            Darwin.close(fd)
             return nil
         }
-
-        var sockSt = stat()
-        guard Darwin.lstat(path, &sockSt) == 0,
-              (sockSt.st_mode & S_IFMT) == S_IFSOCK,
-              sockSt.st_uid == currentUID else {
-            Darwin.close(fd)
-            return nil
-        }
-        let identity = BoundSocketIdentity(path: path, dev: sockSt.st_dev, ino: sockSt.st_ino)
-
-        guard Darwin.chmod(path, 0o600) == 0 else {
-            Darwin.close(fd)
-            Self.unlinkIfMatching(identity)
-            return nil
-        }
-
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
-
-        guard Darwin.listen(fd, 8) == 0 else {
-            Darwin.close(fd)
-            Self.unlinkIfMatching(identity)
-            return nil
-        }
-
-        return (fd, identity)
-    }
-
-    private static func unlinkIfMatching(_ identity: BoundSocketIdentity?) {
-        guard let identity else { return }
-        var st = stat()
-        guard Darwin.lstat(identity.path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFSOCK,
-              st.st_dev == identity.dev,
-              st.st_ino == identity.ino else {
-            return
-        }
-        _ = Darwin.unlink(identity.path)
     }
 
     private static func configureBlockingSocket(_ fd: Int32, timeoutMilliseconds: Int32) {

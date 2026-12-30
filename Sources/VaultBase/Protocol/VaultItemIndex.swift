@@ -136,7 +136,6 @@ public struct VaultItemIndex: Identifiable, Sendable, Equatable, Hashable {
     public var isTrashed: Bool { deletedDate != nil }
     public var isArchived: Bool { archivedDate != nil && deletedDate == nil }
     public var isActive: Bool { deletedDate == nil && archivedDate == nil }
-    public var hasPasskey: Bool { !passkeys.isEmpty }
 
     public init(
         id: String,

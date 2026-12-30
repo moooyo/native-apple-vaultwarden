@@ -155,10 +155,6 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
         guard labelCount >= 2 else { return false }
         return labelCount > PublicSuffixList.publicSuffixLabelCount(forHost: rpID)
     }
-
-    static func decodeBinary(_ raw: String) -> Data? {
-        CredentialIDCodec.decodeBinary(raw)
-    }
 }
 
 /// Completed WebAuthn / FIDO2 assertion ready to encode as Bitwarden's `twoFactorToken`

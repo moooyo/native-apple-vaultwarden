@@ -13,38 +13,9 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public var folders: [FolderResponse] { folderResults.compactMap(\.value) }
     public var droppedFolderErrors: [String] { folderResults.compactMap(\.error) }
     public var sends: [SendResponse] { sendResults.compactMap(\.value) }
-    public var droppedSendErrors: [String] { sendResults.compactMap(\.error) }
     package var hasCompleteCiphers: Bool { cipherResults.allSatisfy { $0.error == nil } }
     package var hasCompleteFolders: Bool { folderResults.allSatisfy { $0.error == nil } }
     package var hasCompleteSends: Bool { sendResults.allSatisfy { $0.error == nil } }
-
-    public init(
-        profile: ProfileResponse,
-        ciphers: [CipherResponse] = [],
-        folders: [FolderResponse] = [],
-        sends: [SendResponse] = [],
-        domains: DomainsResponse? = nil
-    ) {
-        self.profile = profile
-        self.cipherResults = ciphers.map(Failable.init(value:))
-        self.folderResults = folders.map(Failable.init(value:))
-        self.sendResults = sends.map(Failable.init(value:))
-        self.domains = domains
-    }
-
-    public init(
-        profile: ProfileResponse,
-        cipherResults: [Failable<CipherResponse>],
-        folderResults: [Failable<FolderResponse>],
-        sendResults: [Failable<SendResponse>] = [],
-        domains: DomainsResponse? = nil
-    ) {
-        self.profile = profile
-        self.cipherResults = cipherResults
-        self.folderResults = folderResults
-        self.sendResults = sendResults
-        self.domains = domains
-    }
 
     enum CodingKeys: String, CodingKey {
         case profile

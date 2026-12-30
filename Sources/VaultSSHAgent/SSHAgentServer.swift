@@ -55,17 +55,11 @@ public actor SSHAgentServer: SSHAgentManaging {
     private let acceptQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.accept")
     private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-agent.io")
 
-    private struct BoundSocketIdentity: Equatable, Sendable {
-        let path: String
-        let dev: dev_t
-        let ino: ino_t
-    }
-
     private var listenFD: Int32 = -1
-    private var boundSocket: BoundSocketIdentity?
+    private var boundSocket: BoundUnixSocketIdentity?
     private var acceptSource: (any DispatchSourceRead)?
     private var compatListenFD: Int32 = -1
-    private var boundCompatSocket: BoundSocketIdentity?
+    private var boundCompatSocket: BoundUnixSocketIdentity?
     private var compatAcceptSource: (any DispatchSourceRead)?
     private var bitwardenCompatEnabled = false
     private var bitwardenCompatConflict = false
@@ -110,8 +104,8 @@ public actor SSHAgentServer: SSHAgentManaging {
             waiter.continuation.resume(returning: false)
         }
         promptWaiters.removeAll()
-        Self.unlinkIfMatching(boundSocket)
-        Self.unlinkIfMatching(boundCompatSocket)
+        MacUnixSocket.unlinkIfMatching(boundSocket)
+        MacUnixSocket.unlinkIfMatching(boundCompatSocket)
     }
 
     public func setApprovalHandler(_ handler: SSHApprovalHandler?) {
@@ -247,12 +241,12 @@ public actor SSHAgentServer: SSHAgentManaging {
             return
         }
 
-        switch Self.probeExistingSocketPath(compatPath) {
+        switch MacUnixSocket.probeExisting(at: compatPath, allowSymlinksToSockets: true) {
         case .activeListener, .occupiedByOther:
             // Respect any active listener (e.g. official Bitwarden Desktop) or non-socket file.
             bitwardenCompatConflict = true
             return
-        case .absent, .staleRemovable:
+        case .absent, .staleSocket:
             break
         }
 
@@ -276,7 +270,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         compatAcceptSource = nil
         compatListenFD = -1
         source?.cancel()
-        Self.unlinkIfMatching(oldBound)
+        MacUnixSocket.unlinkIfMatching(oldBound)
     }
 
     private func makeAcceptSource(for fd: Int32) -> any DispatchSourceRead {
@@ -326,7 +320,7 @@ public actor SSHAgentServer: SSHAgentManaging {
         acceptSource = nil
         listenFD = -1
         source?.cancel()
-        Self.unlinkIfMatching(oldBound)
+        MacUnixSocket.unlinkIfMatching(oldBound)
 
         approvals.removeAll()
         didIndexEmptyVault = false
@@ -1022,183 +1016,33 @@ public actor SSHAgentServer: SSHAgentManaging {
 
     // MARK: - Socket Setup
 
-    private enum ExistingSocketPathState {
-        case absent
-        case staleRemovable
-        case activeListener
-        case occupiedByOther
-    }
-
-    private static func makeUnixAddress(for path: String) throws -> sockaddr_un {
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathUTF8 = Array(path.utf8)
-        guard pathUTF8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            throw SSHAgentError.socketPathTooLong(pathUTF8.count)
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            for (i, byte) in pathUTF8.enumerated() { raw[i] = byte }
-            raw[pathUTF8.count] = 0
-        }
-        return addr
-    }
-
-    private static func unlinkIfMatching(_ identity: BoundSocketIdentity?) {
-        guard let identity else { return }
-        var st = stat()
-        guard Darwin.lstat(identity.path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFSOCK,
-              st.st_dev == identity.dev,
-              st.st_ino == identity.ino else {
-            return
-        }
-        _ = Darwin.unlink(identity.path)
-    }
-
-    private static func probeExistingSocketPath(_ path: String) -> ExistingSocketPathState {
-        var st = stat()
-        if Darwin.lstat(path, &st) != 0 {
-            return errno == ENOENT ? .absent : .occupiedByOther
-        }
-        let fileType = st.st_mode & S_IFMT
-        guard fileType == S_IFSOCK || fileType == S_IFLNK else {
-            return .occupiedByOther
-        }
-
-        // For symlinks, refuse to remove links pointing to non-sockets (e.g. regular files or directories);
-        // only dangling symlinks (ENOENT) or links pointing to stale sockets may be replaced.
-        if fileType == S_IFLNK {
-            var targetSt = stat()
-            if Darwin.fstatat(AT_FDCWD, path, &targetSt, 0) == 0 {
-                guard (targetSt.st_mode & S_IFMT) == S_IFSOCK else {
-                    return .occupiedByOther
-                }
-            } else if errno != ENOENT {
-                return .occupiedByOther
-            }
-        }
-
-        guard var addr = try? makeUnixAddress(for: path) else {
-            return .occupiedByOther
-        }
-
-        let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard probeFD >= 0 else { return .occupiedByOther }
-        defer { Darwin.close(probeFD) }
-        _ = fcntl(probeFD, F_SETFD, FD_CLOEXEC)
-        let flags = fcntl(probeFD, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(probeFD, F_SETFL, flags | O_NONBLOCK) }
-
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(probeFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if rc == 0 {
-            return .activeListener
-        }
-        switch errno {
-        case EINPROGRESS, EAGAIN, EISCONN:
-            return .activeListener
-        case ECONNREFUSED, ENOENT:
-            return .staleRemovable
-        default:
-            return .occupiedByOther
-        }
-    }
-
     private func createListeningSocket(
         at path: String,
         restrictParentDirectoryPermissions: Bool
-    ) throws -> (fd: Int32, identity: BoundSocketIdentity) {
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        if restrictParentDirectoryPermissions {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } else {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-
-        // Open parent directory without following a final symlink, verify ownership, and apply fchmod on the FD.
-        let dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFD >= 0 else {
-            throw SSHAgentError.socketSetupFailed("Invalid socket parent directory (errno=\(errno))")
-        }
-        defer { Darwin.close(dirFD) }
-
-        var dirSt = stat()
-        guard Darwin.fstat(dirFD, &dirSt) == 0,
-              (dirSt.st_mode & S_IFMT) == S_IFDIR else {
-            throw SSHAgentError.socketSetupFailed("fstat() failed on socket parent directory (errno=\(errno))")
-        }
-        let currentUID = geteuid()
-        if restrictParentDirectoryPermissions {
-            guard dirSt.st_uid == currentUID else {
-                throw SSHAgentError.socketSetupFailed("Socket parent directory is not owned by current user")
-            }
-            guard Darwin.fchmod(dirFD, 0o700) == 0 else {
-                throw SSHAgentError.socketSetupFailed("fchmod(0700) on socket parent directory failed (errno=\(errno))")
-            }
-        } else {
-            guard dirSt.st_uid == currentUID || (dirSt.st_mode & S_ISVTX) != 0 else {
-                throw SSHAgentError.socketSetupFailed("Socket parent directory is not owned by current user")
+    ) throws -> (fd: Int32, identity: BoundUnixSocketIdentity) {
+        do {
+            return try MacUnixSocket.createListeningSocket(
+                at: path,
+                options: .init(
+                    createParentDirectory: true,
+                    restrictParentDirectoryPermissions: restrictParentDirectoryPermissions,
+                    allowStickyParentDirectory: !restrictParentDirectoryPermissions,
+                    allowSymlinksToSockets: true,
+                    backlog: 16
+                )
+            )
+        } catch {
+            switch error {
+            case .pathTooLong(let length):
+                throw SSHAgentError.socketPathTooLong(length)
+            case .activeListener(let p):
+                throw SSHAgentError.socketSetupFailed("An active SSH agent is already listening at \(p)")
+            case .occupiedPath(let p):
+                throw SSHAgentError.socketSetupFailed("Refusing to overwrite non-socket path at \(p)")
+            case .setupFailed(let detail):
+                throw SSHAgentError.socketSetupFailed(detail)
             }
         }
-
-        var addr = try Self.makeUnixAddress(for: path)
-
-        // Probe existing path with lstat before unlinking so we never clobber regular files,
-        // symlinks to non-sockets, or active listeners.
-        switch Self.probeExistingSocketPath(path) {
-        case .absent:
-            break
-        case .staleRemovable:
-            _ = Darwin.unlink(path)
-        case .activeListener:
-            throw SSHAgentError.socketSetupFailed("An active SSH agent is already listening at \(path)")
-        case .occupiedByOther:
-            throw SSHAgentError.socketSetupFailed("Refusing to overwrite non-socket path at \(path)")
-        }
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw SSHAgentError.socketSetupFailed("socket() failed (errno=\(errno))") }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw SSHAgentError.socketSetupFailed("bind() failed (errno=\(err))")
-        }
-
-        var sockSt = stat()
-        guard Darwin.lstat(path, &sockSt) == 0,
-              (sockSt.st_mode & S_IFMT) == S_IFSOCK,
-              sockSt.st_uid == currentUID else {
-            let err = errno
-            Darwin.close(fd)
-            throw SSHAgentError.socketSetupFailed("Bound socket verification failed (errno=\(err))")
-        }
-        let identity = BoundSocketIdentity(path: path, dev: sockSt.st_dev, ino: sockSt.st_ino)
-
-        guard Darwin.chmod(path, 0o600) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            Self.unlinkIfMatching(identity)
-            throw SSHAgentError.socketSetupFailed("chmod(0600) failed (errno=\(err))")
-        }
-        guard Darwin.listen(fd, 16) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            Self.unlinkIfMatching(identity)
-            throw SSHAgentError.socketSetupFailed("listen() failed (errno=\(err))")
-        }
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        return (fd, identity)
     }
 }
 #endif
