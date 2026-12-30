@@ -367,4 +367,103 @@ public final class MacEmbeddedBiometricController {
         }
     }
 }
+
+/// Unified 64×64 macOS Touch ID glyph slot shared across the main lock screen, menu bar
+/// popover, SSH approval panel, and AutoFill unlock surfaces.
+public struct MacTouchIDGlyphSlot: View {
+    public enum FallbackStyle: Sendable {
+        case touchID
+        case lock
+    }
+
+    private static let touchIDGradient = LinearGradient(
+        colors: [
+            Color(red: 1.0, green: 0.361, blue: 0.510),
+            Color(red: 0.878, green: 0.141, blue: 0.298),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
+    public let contextBox: BiometricContextBox?
+    public let isShowingEmbedded: Bool
+    public let isWindowForeground: Bool
+    public let isBusy: Bool
+    public let didSucceed: Bool
+    public let fallbackStyle: FallbackStyle
+    public let shakeTrigger: Int
+    public let accessibilityLabel: LocalizedStringKey
+    public let onTap: () -> Void
+
+    public init(
+        contextBox: BiometricContextBox?,
+        isShowingEmbedded: Bool,
+        isWindowForeground: Bool,
+        isBusy: Bool,
+        didSucceed: Bool = false,
+        fallbackStyle: FallbackStyle = .touchID,
+        shakeTrigger: Int = 0,
+        accessibilityLabel: LocalizedStringKey = "Unlock with Touch ID",
+        onTap: @escaping () -> Void
+    ) {
+        self.contextBox = contextBox
+        self.isShowingEmbedded = isShowingEmbedded
+        self.isWindowForeground = isWindowForeground
+        self.isBusy = isBusy
+        self.didSucceed = didSucceed
+        self.fallbackStyle = fallbackStyle
+        self.shakeTrigger = shakeTrigger
+        self.accessibilityLabel = accessibilityLabel
+        self.onTap = onTap
+    }
+
+    public var body: some View {
+        Group {
+            if isShowingEmbedded, let box = contextBox {
+                MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
+                    .id(ObjectIdentifier(box.context))
+                    .frame(width: 64, height: 64)
+                    .transaction { $0.animation = nil }
+                    .accessibilityLabel(Text(accessibilityLabel, bundle: .module))
+            } else {
+                Button(action: onTap) {
+                    ZStack {
+                        if didSucceed {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 46, weight: .regular))
+                                .foregroundStyle(Color.accentColor)
+                        } else if isBusy {
+                            ProgressView()
+                                .controlSize(.regular)
+                        } else {
+                            switch fallbackStyle {
+                            case .touchID:
+                                Image(systemName: "touchid")
+                                    .font(.system(size: 46, weight: .light))
+                                    .foregroundStyle(Self.touchIDGradient)
+                                    .opacity(isWindowForeground ? 1.0 : 0.32)
+                                    .saturation(isWindowForeground ? 1.0 : 0.0)
+                            case .lock:
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 28, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 56, height: 56)
+                                    .background(Color.accentColor.opacity(0.12), in: Circle())
+                                    .opacity(isWindowForeground ? 1.0 : 0.32)
+                                    .saturation(isWindowForeground ? 1.0 : 0.0)
+                            }
+                        }
+                    }
+                    .frame(width: 64, height: 64)
+                    .contentShape(Rectangle())
+                    .vaultShake(trigger: shakeTrigger)
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy || didSucceed)
+                .accessibilityLabel(Text(accessibilityLabel, bundle: .module))
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
+}
 #endif

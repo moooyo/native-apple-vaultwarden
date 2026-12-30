@@ -88,7 +88,6 @@ public final class GeneratorViewModel {
     public private(set) var entropyBits: Double = 0
     public private(set) var strengthLevel: PasswordStrengthLevel = .veryWeak
     public private(set) var history: [GeneratorHistoryItem] = []
-    public private(set) var isLoadingHistory: Bool = false
     public var errorMessage: String?
 
     @ObservationIgnored private let engine: VaultEngine?
@@ -200,7 +199,6 @@ public final class GeneratorViewModel {
         guard let engine else { return }
         historyGeneration &+= 1
         let startGeneration = historyGeneration
-        isLoadingHistory = true
         errorMessage = nil
         do {
             let loaded = try await engine.generatorHistory()
@@ -210,14 +208,6 @@ public final class GeneratorViewModel {
             guard historyGeneration == startGeneration else { return }
             errorMessage = error.localizedDescription
         }
-        if historyGeneration == startGeneration {
-            isLoadingHistory = false
-        }
-    }
-
-    public func recordCurrentSecret() async {
-        guard !generatedValue.isEmpty else { return }
-        await recordSecret(generatedValue)
     }
 
     public func recordSecret(_ value: String, mode overrideMode: GeneratorMode? = nil) async {
@@ -260,7 +250,6 @@ public final class GeneratorViewModel {
         entropyBits = 0
         strengthLevel = .veryWeak
         history = []
-        isLoadingHistory = false
         errorMessage = nil
         lastAliasSuffix = nil
     }
@@ -275,7 +264,6 @@ public final class GeneratorViewModel {
         entropyBits = 0
         strengthLevel = .veryWeak
         history = []
-        isLoadingHistory = false
         errorMessage = nil
         lastAliasSuffix = nil
     }

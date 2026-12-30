@@ -65,7 +65,6 @@ public struct ItemDetailScreen: View {
     private let infoCommandTrigger: Int
     private let editCommandTrigger: Int
     private let dismissOnDelete: Bool
-    private let onEdit: ((PlaintextCipher, String?) -> Void)?
     private let onCloned: (@MainActor (String) -> Void)?
     private let autoOpenEdit: Bool
     private let onAutoOpenEditConsumed: (@MainActor () -> Void)?
@@ -127,7 +126,6 @@ public struct ItemDetailScreen: View {
         editCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
         macToolbarSearch: MacToolbarSearchConfig? = nil,
-        onEdit: ((PlaintextCipher, String?) -> Void)? = nil,
         onCloned: (@MainActor (String) -> Void)? = nil,
         autoOpenEdit: Bool = false,
         onAutoOpenEditConsumed: (@MainActor () -> Void)? = nil,
@@ -140,7 +138,6 @@ public struct ItemDetailScreen: View {
         self.editCommandTrigger = editCommandTrigger
         self.dismissOnDelete = dismissOnDelete
         self.macToolbarSearch = macToolbarSearch
-        self.onEdit = onEdit
         self.onCloned = onCloned
         self.autoOpenEdit = autoOpenEdit
         self.onAutoOpenEditConsumed = onAutoOpenEditConsumed
@@ -154,7 +151,6 @@ public struct ItemDetailScreen: View {
         infoCommandTrigger: Int = 0,
         editCommandTrigger: Int = 0,
         dismissOnDelete: Bool = false,
-        onEdit: ((PlaintextCipher, String?) -> Void)? = nil,
         onCloned: (@MainActor (String) -> Void)? = nil,
         autoOpenEdit: Bool = false,
         onAutoOpenEditConsumed: (@MainActor () -> Void)? = nil,
@@ -166,7 +162,6 @@ public struct ItemDetailScreen: View {
         self.infoCommandTrigger = infoCommandTrigger
         self.editCommandTrigger = editCommandTrigger
         self.dismissOnDelete = dismissOnDelete
-        self.onEdit = onEdit
         self.onCloned = onCloned
         self.autoOpenEdit = autoOpenEdit
         self.onAutoOpenEditConsumed = onAutoOpenEditConsumed

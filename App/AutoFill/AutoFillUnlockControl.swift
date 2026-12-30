@@ -83,8 +83,6 @@ struct AutoFillCloseButton: View {
 /// Shared biometric + Master Password unlock control used by both direct AutoFill auth
 /// and the locked credential picker so both surfaces share identical styling and behavior.
 struct AutoFillUnlockControl: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
@@ -111,7 +109,6 @@ struct AutoFillUnlockControl: View {
     @State private var biometrics = MacEmbeddedBiometricController()
     @State private var hostWindow: NSWindow?
     @State private var hostWindowIsKey: Bool?
-    @State private var isPasswordFieldFocused = false
     @State private var passwordFocusTrigger = 0
     @FocusState private var isKeyCaptureFocused: Bool
     #else
@@ -189,9 +186,7 @@ struct AutoFillUnlockControl: View {
     }
 
     private var macBody: some View {
-        let fieldShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             if effectiveBiometrics && !passwordVisible {
                 macTouchIDGlyph
                     .padding(.top, 4)
@@ -214,83 +209,29 @@ struct AutoFillUnlockControl: View {
                     .contentTransition(.opacity)
                     .transition(.opacity.combined(with: .offset(y: -6)))
                 } else {
-                    let showsFocusRing = isPasswordFieldFocused && isWindowForeground
-                    HStack(spacing: 6) {
-                        MacSecurePasswordField(
-                            text: $password,
-                            isFocused: $isPasswordFieldFocused,
-                            focusTrigger: passwordFocusTrigger,
-                            autoFocus: true,
-                            isDisabled: isPasswordBusy,
-                            accessibilityLabel: String(localized: "Master Password", bundle: .vaultUI),
-                            onSubmit: { submitPassword() },
-                            onCancel: {
-                                if canReturnToBiometrics {
-                                    returnToMacTouchID()
-                                    return true
-                                }
-                                cancelAllAuth()
-                                onCancel()
+                    MacPasswordCapsule(
+                        text: $password,
+                        isWindowForeground: isWindowForeground,
+                        focusTrigger: passwordFocusTrigger,
+                        isBusy: isPasswordBusy,
+                        shakeTrigger: biometricFailed ? 0 : shakeTrigger,
+                        submitAccessibilityLabel: submitTitleKey,
+                        onSubmit: { submitPassword() },
+                        onCancel: {
+                            if canReturnToBiometrics {
+                                returnToMacTouchID()
                                 return true
                             }
-                        )
-                        .macPlaceholder(when: password.isEmpty) {
-                            Text("Master Password", bundle: .vaultUI)
-                                .font(.system(size: 14))
-                        }
-                        .privacySensitive()
-                        .onChange(of: password) { _, newValue in
+                            cancelAllAuth()
+                            onCancel()
+                            return true
+                        },
+                        onTextChanged: { newValue in
                             if !newValue.isEmpty {
                                 errorMessage = nil
                             }
                         }
-
-                        Button(action: submitPassword) {
-                            Group {
-                                if isPasswordBusy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 13, weight: .semibold))
-                                }
-                            }
-                            .foregroundStyle(
-                                (password.isEmpty && !isPasswordBusy)
-                                    ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.40))
-                                    : AnyShapeStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
-                            )
-                            .frame(width: 28, height: 28)
-                            .background(
-                                (password.isEmpty && !isPasswordBusy)
-                                    ? (colorScheme == .dark ? VaultTokens.Colors.subtleFill : Color.black.opacity(0.08))
-                                    : Color.accentColor,
-                                in: Circle()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(password.isEmpty || isPasswordBusy)
-                        .accessibilityLabel(Text(submitTitleKey, bundle: .vaultUI))
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 4)
-                    .frame(width: 280, height: 36)
-                    .background(VaultTokens.Colors.cardBackground, in: fieldShape)
-                    .clipShape(fieldShape)
-                    .overlay {
-                        fieldShape.strokeBorder(
-                            showsFocusRing ? Color.accentColor.opacity(0.80) : VaultTokens.Colors.separator,
-                            lineWidth: showsFocusRing ? 1.75 : (contrast == .increased ? 1 : 0.5)
-                        )
-                    }
-                    .overlay {
-                        if showsFocusRing {
-                            fieldShape
-                                .stroke(Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 3.5)
-                                .padding(-1.5)
-                        }
-                    }
-                    .vaultShake(trigger: biometricFailed ? 0 : shakeTrigger)
+                    )
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                 }
             }
@@ -421,46 +362,16 @@ struct AutoFillUnlockControl: View {
         }
     }
 
-    @ViewBuilder
     private var macTouchIDGlyph: some View {
-        if isShowingEmbeddedTouchID, let box = biometrics.contextBox {
-            MacEmbeddedTouchIDView(context: box.context, controlSize: .regular)
-                .id(ObjectIdentifier(box.context))
-                .frame(width: 64, height: 64)
-                .transaction { $0.animation = nil }
-                .accessibilityLabel(Text("Unlock with Touch ID", bundle: .vaultUI))
-        } else {
-            Button {
-                biometrics.resetRetries()
-                startMacBiometricAuth(automatic: false)
-            } label: {
-                ZStack {
-                    if biometrics.isRunning {
-                        ProgressView().controlSize(.regular)
-                    } else {
-                        Image(systemName: "touchid")
-                            .font(.system(size: 46, weight: .light))
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 1.0, green: 0.361, blue: 0.510),
-                                        Color(red: 0.878, green: 0.141, blue: 0.298),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .opacity(isWindowForeground ? 1.0 : 0.32)
-                            .saturation(isWindowForeground ? 1.0 : 0.0)
-                    }
-                }
-                .frame(width: 64, height: 64)
-                .contentShape(Rectangle())
-                .vaultShake(trigger: biometricFailed ? shakeTrigger : 0)
-            }
-            .buttonStyle(.plain)
-            .disabled(isBusy)
-            .accessibilityLabel(Text("Unlock with Touch ID", bundle: .vaultUI))
+        MacTouchIDGlyphSlot(
+            contextBox: biometrics.contextBox,
+            isShowingEmbedded: isShowingEmbeddedTouchID,
+            isWindowForeground: isWindowForeground,
+            isBusy: isBusy,
+            shakeTrigger: biometricFailed ? shakeTrigger : 0
+        ) {
+            biometrics.resetRetries()
+            startMacBiometricAuth(automatic: false)
         }
     }
 
