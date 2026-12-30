@@ -58,7 +58,13 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
             self.onKeyStateChanged = onKeyStateChanged
         }
 
+        private static let isAppExtension: Bool =
+            Bundle.main.bundleURL.pathExtension == "appex"
+
         private static func effectiveKeyState(for window: NSWindow) -> Bool {
+            if isAppExtension {
+                return window.isKeyWindow
+            }
             if let panel = window as? NSPanel, panel.styleMask.contains(.nonactivatingPanel) {
                 return window.isKeyWindow
             }
@@ -82,7 +88,8 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
             }
 
             let center = NotificationCenter.default
-            let isNonActivatingPanel = (window as? NSPanel)?.styleMask.contains(.nonactivatingPanel) == true
+            let tracksAppActivation = !Self.isAppExtension
+                && (window as? NSPanel)?.styleMask.contains(.nonactivatingPanel) != true
             let sync: @MainActor () -> Void = { [weak self, weak window] in
                 guard let self, let window else { return }
                 self.onKeyStateChanged(Self.effectiveKeyState(for: window))
@@ -99,7 +106,7 @@ private struct MacWindowKeyFocusObserver: NSViewRepresentable {
                     MainActor.assumeIsolated { resign() }
                 },
             ]
-            if !isNonActivatingPanel {
+            if tracksAppActivation {
                 newObservers.append(
                     center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { _ in
                         MainActor.assumeIsolated { sync() }
