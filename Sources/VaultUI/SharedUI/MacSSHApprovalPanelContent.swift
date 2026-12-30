@@ -356,7 +356,9 @@ public struct MacSSHApprovalPanelContent: View {
                     } label: {
                         Text("Use Touch ID", bundle: .module)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -481,13 +483,13 @@ public struct MacSSHApprovalPanelContent: View {
                 }
                 .foregroundStyle(
                     (password.isEmpty && !isPasswordBusy)
-                        ? AnyShapeStyle(.secondary)
+                        ? AnyShapeStyle(colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.40))
                         : AnyShapeStyle(VaultTokens.Colors.onFill(colorScheme: colorScheme, contrast: contrast))
                 )
                 .frame(width: 28, height: 28)
                 .background(
                     (password.isEmpty && !isPasswordBusy)
-                        ? VaultTokens.Colors.secondaryFill
+                        ? (colorScheme == .dark ? VaultTokens.Colors.subtleFill : Color.black.opacity(0.08))
                         : Color.accentColor,
                     in: Circle()
                 )
