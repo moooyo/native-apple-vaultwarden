@@ -46,9 +46,9 @@ final class AutoFillPickerModel {
 
     var onSelect: (CredentialCandidate) -> Void = { _ in }
     var onSearch: (String, Bool) -> Void = { _, _ in }
-    var onUnlock: () -> Void = {}
-    var onUnlockWithPassword: (String) -> Void = { _ in }
-    var onCancel: () -> Void = {}
+    var onUnlockWithBiometrics: (@MainActor @Sendable (BiometricContextBox?) async -> AutoFillBiometricAttemptResult)?
+    var onUnlockWithPassword: @MainActor @Sendable (String) async throws -> Void = { _ in }
+    var onCancel: @MainActor @Sendable () -> Void = {}
 
     func moveSelection(offset: Int) {
         guard !candidates.isEmpty, !isFilling else { return }
@@ -179,17 +179,11 @@ struct AutoFillPickerView: View {
 
             Spacer(minLength: 8)
 
-            Button(action: model.onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 36, height: 36)
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(model.isSearchingAll ? nil : .cancelAction)
-            .accessibilityLabel(Text("Close", bundle: .vaultUI))
+            AutoFillCloseButton(
+                cancelsWithEscape: !model.isSearchingAll
+                    && !(model.canUnlock && model.isBiometricAvailable && model.showPasswordUnlock),
+                action: model.onCancel
+            )
         }
         .padding(.horizontal, 20)
         .padding(.top, 16)
@@ -273,149 +267,60 @@ private struct AutoFillInlineSearchBar: View {
     }
 }
 
-/// Isolated unlock placeholder child view keeping Master Password input strictly in local `@State`.
+/// Isolated unlock placeholder child view reusing `AutoFillUnlockControl` so picker unlock
+/// matches direct AutoFill unlock styling and embedded Touch ID behavior.
 private struct AutoFillUnlockPlaceholderView: View {
     @Bindable var model: AutoFillPickerModel
     let message: String
-
-    @State private var passwordFallback = ""
-    @State private var revealPassword = false
-    @FocusState private var isPasswordFocused: Bool
 
     var body: some View {
         if model.statusKind == .loading {
             ProgressView(message)
         } else {
-            let biometry = VaultBiometryDisplay.current
-            let shouldShowPassword = model.showPasswordUnlock || !model.isBiometricAvailable
             GeometryReader { proxy in
                 ScrollView {
                     VStack(spacing: 14) {
-                        Image(systemName: model.statusKind == .error ? "exclamationmark.triangle" : "lock.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(model.statusKind == .error ? VaultTokens.Colors.weak : .secondary)
-                        Text(message)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
+                        if model.statusKind == .error && !model.canUnlock {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 32))
+                                .foregroundStyle(VaultTokens.Colors.weak)
+                        } else {
+                            OpenVaultLockBadgeIcon(size: 56, isLocked: true)
+                        }
+
+                        Text(
+                            (model.canUnlock && model.statusKind == .error)
+                                ? String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+                                : message
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
 
                         if model.canUnlock {
-                            if shouldShowPassword {
-                                VStack(spacing: 10) {
-                                    HStack(spacing: 8) {
-                                        Group {
-                                            if revealPassword {
-                                                TextField("", text: $passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
-                                                    .autocorrectionDisabled()
-                                                    #if os(iOS)
-                                                    .textInputAutocapitalization(.never)
-                                                    #endif
-                                            } else {
-                                                SecureField("", text: $passwordFallback, prompt: Text("Master Password", bundle: .vaultUI))
-                                            }
-                                        }
-                                        .labelsHidden()
-                                        .textFieldStyle(.plain)
-                                        .disablePasswordAutoFill()
-                                        .privacySensitive()
-                                        .focused($isPasswordFocused)
-                                        .onSubmit { submitPasswordFallback() }
-
-                                        Button {
-                                            revealPassword.toggle()
-                                            isPasswordFocused = true
-                                        } label: {
-                                            Image(systemName: revealPassword ? "eye.slash" : "eye")
-                                                .foregroundStyle(.secondary)
-                                                #if os(iOS)
-                                                .frame(
-                                                    minWidth: VaultTokens.Spacing.minTouchTarget,
-                                                    minHeight: VaultTokens.Spacing.minTouchTarget
-                                                )
-                                                #else
-                                                .frame(minWidth: 28, minHeight: 28)
-                                                #endif
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(Text(revealPassword ? "Hide password" : "Show password", bundle: .vaultUI))
-                                    }
-                                    .padding(.leading, 12)
-                                    .padding(.trailing, 4)
-                                    .frame(minHeight: 44)
-                                    .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                                    }
-                                    .frame(maxWidth: 300)
-
-                                    Button(action: submitPasswordFallback) {
-                                        Text("Unlock", bundle: .vaultUI).frame(minWidth: 160)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .buttonBorderShape(.capsule)
-                                    .disabled(passwordFallback.isEmpty)
-
-                                    if model.isBiometricAvailable {
-                                        Button {
-                                            passwordFallback = ""
-                                            revealPassword = false
-                                            model.showPasswordUnlock = false
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: biometry.symbolName)
-                                                biometry.unlockTitle
-                                            }
-                                            .font(.subheadline)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .onAppear { isPasswordFocused = true }
-                            } else {
-                                Button(action: model.onUnlock) {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: biometry.symbolName)
-                                        biometry.unlockTitle
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .buttonBorderShape(.capsule)
-                                .controlSize(.large)
-
-                                Button {
+                            AutoFillUnlockControl(
+                                canUseBiometrics: model.isBiometricAvailable,
+                                showPasswordInput: $model.showPasswordUnlock,
+                                initialError: model.statusKind == .error ? message : nil,
+                                onUnlockWithBiometrics: model.onUnlockWithBiometrics,
+                                onUnlockWithPassword: model.onUnlockWithPassword,
+                                onBiometricsInvalidated: {
+                                    model.isBiometricAvailable = false
                                     model.showPasswordUnlock = true
-                                    isPasswordFocused = true
-                                } label: {
-                                    Text("Use Master Password", bundle: .vaultUI)
-                                        .font(.subheadline)
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Color.accentColor)
-                            }
+                                },
+                                onCancel: model.onCancel
+                            )
+                            .padding(.top, 4)
                         }
                     }
-                    .padding(24)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 28)
                     .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .onDisappear {
-                passwordFallback = ""
-                revealPassword = false
-            }
         }
-    }
-
-    private func submitPasswordFallback() {
-        let pw = passwordFallback
-        guard !pw.isEmpty else { return }
-        passwordFallback = ""
-        revealPassword = false
-        model.onUnlockWithPassword(pw)
     }
 }
 

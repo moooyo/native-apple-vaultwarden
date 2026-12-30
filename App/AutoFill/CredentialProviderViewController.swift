@@ -15,11 +15,6 @@ typealias PlatformHostingController = NSHostingController
 /// Single-class AutoFill credential provider backed by unified `VaultEngine(mode: .autoFill)`.
 @MainActor
 final class CredentialProviderViewController: ASCredentialProviderViewController {
-    private enum PickerUnlockMethod {
-        case biometrics
-        case password(String)
-    }
-
     private let pickerModel = AutoFillPickerModel()
     private var hostingController: PlatformHostingController<AnyView>?
     private var engine: VaultEngine?
@@ -352,8 +347,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pickerModel.showPasswordUnlock = false
         pickerModel.isBiometricAvailable = false
         pickerModel.onCancel = { [weak self] in self?.cancel(code: .userCanceled) }
-        pickerModel.onUnlock = { [weak self] in self?.performPickerUnlock(using: .biometrics) }
-        pickerModel.onUnlockWithPassword = { [weak self] pw in self?.performPickerUnlock(using: .password(pw)) }
+        pickerModel.onUnlockWithBiometrics = { [weak self] box in
+            guard let self else { return .cancelled }
+            return await self.performPickerBiometricUnlock(context: box)
+        }
+        pickerModel.onUnlockWithPassword = { [weak self] pw in
+            guard let self else { throw VaultCoreError.cancelled }
+            try await self.performPickerPasswordUnlock(pw)
+        }
         pickerModel.onSearch = { [weak self] query, searchAll in self?.handleSearch(query: query, searchAll: searchAll) }
         pickerModel.onSelect = { [weak self] candidate in self?.handleSelection(candidate) }
         embedPickerView()
@@ -368,25 +369,58 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 }
                 if unlocked {
                     guard !Task.isCancelled, !self.isTornDown else { return }
-                    self.pickerModel.canUnlock = false
-                    self.pickerModel.showPasswordUnlock = false
-                    let shouldAutoSearch = self.activeDomains.isEmpty && kind != .passkey
-                    self.pickerModel.isSearching = true
-                    self.pickerModel.isSearchingAll = shouldAutoSearch
-                    self.handleSearch(query: "", searchAll: shouldAutoSearch)
+                    self.completePickerUnlockAndSearch()
                     return
                 }
                 let bioAvailable = await engine.isBiometricUnlockAvailable()
                 guard !Task.isCancelled, !self.isTornDown else { return }
                 self.pickerModel.isBiometricAvailable = bioAvailable
+                #if os(macOS)
+                self.pickerModel.showPasswordUnlock = !bioAvailable
+                self.pickerModel.statusKind = .info
+                self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+                self.pickerModel.canUnlock = true
+                #else
                 if bioAvailable {
-                    self.performPickerUnlock(using: .biometrics)
+                    let result = await self.performPickerBiometricUnlock(context: nil)
+                    guard !Task.isCancelled, !self.isTornDown else { return }
+                    switch result {
+                    case .succeeded:
+                        return
+                    case .userFallback:
+                        self.pickerModel.showPasswordUnlock = true
+                        self.pickerModel.statusKind = .info
+                        self.pickerModel.statusMessage = String(localized: "Enter your master password to unlock OpenVault.", bundle: .vaultUI)
+                        self.pickerModel.canUnlock = true
+                    case .cancelled, .embeddedUnavailable:
+                        self.pickerModel.showPasswordUnlock = false
+                        self.pickerModel.statusKind = .info
+                        self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
+                        self.pickerModel.canUnlock = true
+                    case .biometricInvalidated(let message):
+                        self.pickerModel.isBiometricAvailable = false
+                        self.pickerModel.showPasswordUnlock = true
+                        self.pickerModel.statusKind = .error
+                        self.pickerModel.statusMessage = message
+                        self.pickerModel.canUnlock = true
+                    case .authFailed(let message):
+                        self.pickerModel.showPasswordUnlock = false
+                        self.pickerModel.statusKind = .error
+                        self.pickerModel.statusMessage = message ?? String(localized: "Biometric authentication failed.", bundle: .vaultUI)
+                        self.pickerModel.canUnlock = true
+                    case .otherError(let message):
+                        self.pickerModel.showPasswordUnlock = false
+                        self.pickerModel.statusKind = .error
+                        self.pickerModel.statusMessage = message
+                        self.pickerModel.canUnlock = true
+                    }
                     return
                 }
                 self.pickerModel.showPasswordUnlock = true
                 self.pickerModel.statusKind = .info
                 self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
                 self.pickerModel.canUnlock = true
+                #endif
             } catch {
                 guard !Task.isCancelled, !self.isTornDown else { return }
                 self.pickerModel.statusKind = .error
@@ -396,70 +430,54 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    private func performPickerUnlock(using method: PickerUnlockMethod) {
-        pickerModel.statusKind = .loading
-        pickerModel.statusMessage = String(localized: "Unlocking OpenVault…", bundle: .vaultUI)
+    private func completePickerUnlockAndSearch() {
         pickerModel.canUnlock = false
-        runTask { [weak self] in
-            guard let self else { return }
-            do {
-                let engine = try self.ensureEngine()
-                switch method {
-                case .biometrics:
-                    _ = try await engine.unlockWithBiometrics(
-                        reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI),
-                        fallbackTitle: self.biometricFallbackTitle
-                    )
-                case .password(let password):
-                    _ = try await engine.unlockWithPassword(password)
-                }
-                guard !Task.isCancelled, !self.isTornDown else { return }
-                self.pickerModel.showPasswordUnlock = false
-                let shouldAutoSearch = self.pickerModel.isSearchingAll || (self.activeDomains.isEmpty && self.pickerModel.kind != .passkey)
-                self.pickerModel.isSearching = true
-                self.pickerModel.isSearchingAll = shouldAutoSearch
-                self.handleSearch(
-                    query: self.pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines),
-                    searchAll: shouldAutoSearch
-                )
-            } catch {
-                guard !Task.isCancelled, !self.isTornDown else { return }
-                if case VaultCoreError.securityBridge(.userFallback) = error {
-                    self.pickerModel.candidates = []
-                    self.pickerModel.showPasswordUnlock = true
-                    self.pickerModel.statusKind = .info
-                    self.pickerModel.statusMessage = String(localized: "Enter your master password to unlock OpenVault.", bundle: .vaultUI)
-                    self.pickerModel.canUnlock = true
-                    return
-                }
-                if case VaultCoreError.cancelled = error {
-                    self.pickerModel.candidates = []
-                    self.pickerModel.showPasswordUnlock = false
-                    self.pickerModel.statusKind = .info
-                    self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
-                    self.pickerModel.canUnlock = true
-                    return
-                }
-                if case VaultCoreError.securityBridge(.userCancelled) = error {
-                    self.pickerModel.candidates = []
-                    self.pickerModel.showPasswordUnlock = false
-                    self.pickerModel.statusKind = .info
-                    self.pickerModel.statusMessage = String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI)
-                    self.pickerModel.canUnlock = true
-                    return
-                }
-                if case VaultCoreError.securityBridge(.biometricInvalidated) = error {
-                    self.pickerModel.isBiometricAvailable = false
-                    self.pickerModel.showPasswordUnlock = true
-                } else if case .password = method {
-                    self.pickerModel.showPasswordUnlock = true
-                }
-                self.pickerModel.candidates = []
-                self.pickerModel.statusKind = .error
-                self.pickerModel.statusMessage = error.localizedDescription
-                self.pickerModel.canUnlock = true
+        pickerModel.showPasswordUnlock = false
+        pickerModel.statusKind = .info
+        pickerModel.statusMessage = nil
+        let shouldAutoSearch = pickerModel.isSearchingAll || (activeDomains.isEmpty && pickerModel.kind != .passkey)
+        pickerModel.isSearching = true
+        pickerModel.isSearchingAll = shouldAutoSearch
+        handleSearch(
+            query: pickerModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchAll: shouldAutoSearch
+        )
+    }
+
+    private func performPickerBiometricUnlock(context: BiometricContextBox?) async -> AutoFillBiometricAttemptResult {
+        guard !isTornDown else { return .cancelled }
+        do {
+            let engine = try ensureEngine()
+            _ = try await engine.unlockWithBiometrics(
+                reason: String(localized: "Unlock OpenVault to browse credentials.", bundle: .vaultUI),
+                fallbackTitle: biometricFallbackTitle,
+                context: context
+            )
+            guard !Task.isCancelled, !isTornDown else {
+                await engine.lock()
+                return .cancelled
             }
+            completePickerUnlockAndSearch()
+            return .succeeded
+        } catch {
+            guard !Task.isCancelled, !isTornDown else { return .cancelled }
+            let mapped = AutoFillBiometricAttemptResult.mapError(error)
+            if case .biometricInvalidated = mapped {
+                pickerModel.isBiometricAvailable = false
+            }
+            return mapped
         }
+    }
+
+    private func performPickerPasswordUnlock(_ password: String) async throws {
+        guard !isTornDown else { throw VaultCoreError.cancelled }
+        let engine = try ensureEngine()
+        _ = try await engine.unlockWithPassword(password)
+        if Task.isCancelled || isTornDown {
+            await engine.lock()
+            throw VaultCoreError.cancelled
+        }
+        completePickerUnlockAndSearch()
     }
 
     private func handleSearch(query: String, searchAll: Bool) {
@@ -921,8 +939,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         return bootstrapped.engine
     }
 
-    /// Unlocks via the active host session when available, falling back to biometrics and finally
-    /// an interactive Master Password prompt when the host app is locked or biometrics fails.
+    /// Unlocks via the active host session when available, falling back to interactive biometrics
+    /// (embedded Touch ID on macOS) and Master Password unlock when the host app is locked.
     private func unlockEngineWithFallback(domain: String, reason: String) async throws -> VaultEngine {
         guard !isTornDown else { throw AutoFillError.cancelled }
         if let engine, await engine.isUnlocked { return engine }
@@ -930,9 +948,23 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         if await activeEngine.unlockFromHostSession() {
             return activeEngine
         }
-        var initialError: String?
 
-        if await activeEngine.isBiometricUnlockAvailable() {
+        let biometricAvailable = await activeEngine.isBiometricUnlockAvailable()
+        #if os(macOS)
+        return try await presentInteractiveUnlock(
+            engine: activeEngine,
+            domain: domain,
+            reason: reason,
+            canUseBiometrics: biometricAvailable,
+            initialShowPassword: !biometricAvailable,
+            initialError: nil
+        )
+        #else
+        var initialError: String?
+        var stillBiometricAvailable = biometricAvailable
+        var initialShowPassword = !biometricAvailable
+
+        if biometricAvailable {
             do {
                 _ = try await activeEngine.unlockWithBiometrics(
                     reason: reason,
@@ -941,28 +973,41 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 return activeEngine
             } catch VaultCoreError.securityBridge(.userFallback) {
                 initialError = nil
+                initialShowPassword = true
             } catch VaultCoreError.cancelled, VaultCoreError.securityBridge(.userCancelled) {
                 throw VaultCoreError.cancelled
+            } catch VaultCoreError.securityBridge(.biometricInvalidated) {
+                stillBiometricAvailable = false
+                initialShowPassword = true
+                initialError = VaultCoreError.securityBridge(.biometricInvalidated).localizedDescription
             } catch {
+                initialShowPassword = false
                 initialError = error.localizedDescription
             }
         }
 
-        return try await presentMasterPasswordUnlock(
+        return try await presentInteractiveUnlock(
             engine: activeEngine,
             domain: domain,
+            reason: reason,
+            canUseBiometrics: stillBiometricAvailable,
+            initialShowPassword: initialShowPassword,
             initialError: initialError
         )
+        #endif
     }
 
-    private func presentMasterPasswordUnlock(
+    private func presentInteractiveUnlock(
         engine: VaultEngine,
         domain: String,
+        reason: String,
+        canUseBiometrics: Bool,
+        initialShowPassword: Bool,
         initialError: String?
     ) async throws -> VaultEngine {
         cancelPendingMasterPasswordUnlock?()
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VaultEngine, Error>) in
                 if Task.isCancelled || self.isTornDown {
                     continuation.resume(throwing: VaultCoreError.cancelled)
                     return
@@ -977,11 +1022,38 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 self.cancelPendingMasterPasswordUnlock = {
                     finish(.failure(VaultCoreError.cancelled))
                 }
+                let biometricHandler: (@MainActor (BiometricContextBox?) async -> AutoFillBiometricAttemptResult)?
+                if canUseBiometrics {
+                    biometricHandler = { [weak self] box in
+                        guard let self, !self.isTornDown else { return .cancelled }
+                        do {
+                            _ = try await engine.unlockWithBiometrics(
+                                reason: reason,
+                                fallbackTitle: self.biometricFallbackTitle,
+                                context: box
+                            )
+                            if Task.isCancelled || self.isTornDown {
+                                await engine.lock()
+                                return .cancelled
+                            }
+                            finish(.success(engine))
+                            return .succeeded
+                        } catch {
+                            guard !Task.isCancelled, !self.isTornDown else { return .cancelled }
+                            return AutoFillBiometricAttemptResult.mapError(error)
+                        }
+                    }
+                } else {
+                    biometricHandler = nil
+                }
                 self.embedRootView(
-                    AutoFillMasterPasswordUnlockView(
+                    AutoFillDirectUnlockView(
                         domain: domain,
+                        canUseBiometrics: canUseBiometrics,
+                        initialShowPassword: initialShowPassword,
                         initialError: initialError,
-                        onUnlock: { [weak self] password in
+                        onUnlockWithBiometrics: biometricHandler,
+                        onUnlockWithPassword: { [weak self] password in
                             guard let self, !self.isTornDown else {
                                 throw VaultCoreError.cancelled
                             }
@@ -1042,13 +1114,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 self.cancelPendingMasterPasswordUnlock = {
                     finish(.failure(VaultCoreError.cancelled))
                 }
-                let promptView = AutoFillMasterPasswordUnlockView(
+                let promptView = AutoFillDirectUnlockView(
                     domain: domain,
                     titleKey: "Confirm master password",
                     subtitle: reason,
                     submitTitleKey: "Verify",
+                    canUseBiometrics: false,
+                    initialShowPassword: true,
                     initialError: nil,
-                    onUnlock: { [weak self] password in
+                    onUnlockWithBiometrics: nil,
+                    onUnlockWithPassword: { [weak self] password in
                         guard let self, !self.isTornDown else {
                             throw VaultCoreError.cancelled
                         }
@@ -1087,21 +1162,31 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func presentUnlocking(domain: String) {
         embedRootView(
-            NavigationStack {
-                ProgressView { Text("Unlocking OpenVault…", bundle: .vaultUI) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .navigationTitle(domain)
-                    #if os(iOS)
-                    .navigationBarTitleDisplayMode(.inline)
-                    #endif
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(role: .cancel) { [weak self] in self?.cancel(code: .userCanceled) }
+            VStack(spacing: 0) {
+                HStack {
+                    if !domain.isEmpty {
+                        HStack(spacing: 6) {
+                            OpenVaultAppIconTile(size: 22)
+                            Text(domain)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
+                    Spacer(minLength: 8)
+                    AutoFillCloseButton { [weak self] in
+                        self?.cancel(code: .userCanceled)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+
+                ProgressView { Text("Unlocking OpenVault…", bundle: .vaultUI) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
             #if os(macOS)
-            .frame(minWidth: 380, minHeight: 420)
+            .frame(minWidth: 380, idealWidth: 420, minHeight: 420, idealHeight: 480)
             #endif
         )
     }
@@ -1254,6 +1339,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pickerModel.statusMessage = nil
         pickerModel.canUnlock = false
         pickerModel.showPasswordUnlock = false
+        pickerModel.onUnlockWithBiometrics = nil
+        pickerModel.onUnlockWithPassword = { _ in }
         hostingController?.rootView = AnyView(EmptyView())
 
         let capturedEngine = engine
@@ -1266,195 +1353,5 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         await engine.lock()
         await engine.database.suspendForBackground()
         PublicSuffixList.evictCache()
-    }
-}
-
-private struct AutoFillMasterPasswordUnlockView: View {
-    let domain: String
-    let titleKey: LocalizedStringKey
-    let subtitle: String?
-    let submitTitleKey: LocalizedStringKey
-    let initialError: String?
-    let onUnlock: @MainActor (String) async throws -> Void
-    let onCancel: @MainActor () -> Void
-
-    @State private var password = ""
-    @State private var revealPassword = false
-    @State private var isUnlocking = false
-    @State private var didComplete = false
-    @State private var errorMessage: String?
-    @State private var unlockTask: Task<Void, Never>?
-    @FocusState private var isFocused: Bool
-
-    init(
-        domain: String,
-        titleKey: LocalizedStringKey = "Unlock OpenVault",
-        subtitle: String? = nil,
-        submitTitleKey: LocalizedStringKey = "Unlock",
-        initialError: String?,
-        onUnlock: @escaping @MainActor (String) async throws -> Void,
-        onCancel: @escaping @MainActor () -> Void
-    ) {
-        self.domain = domain
-        self.titleKey = titleKey
-        self.subtitle = subtitle
-        self.submitTitleKey = submitTitleKey
-        self.initialError = initialError
-        self.onUnlock = onUnlock
-        self.onCancel = onCancel
-        _errorMessage = State(initialValue: initialError)
-    }
-
-    var body: some View {
-        NavigationStack {
-            GeometryReader { proxy in
-                ScrollView {
-                    VStack(spacing: VaultTokens.Spacing.lg) {
-                        OpenVaultAppIconTile(size: 56)
-
-                        VStack(spacing: VaultTokens.Spacing.xs) {
-                            Text(titleKey, bundle: .vaultUI)
-                                .font(VaultTokens.Typography.title)
-                                .multilineTextAlignment(.center)
-                            if let subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(VaultTokens.Typography.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 320)
-                            } else if !domain.isEmpty {
-                                Text(domain)
-                                    .font(VaultTokens.Typography.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Group {
-                                if revealPassword {
-                                    TextField(text: $password) {
-                                        Text("Master Password", bundle: .vaultUI)
-                                    }
-                                    .autocorrectionDisabled()
-                                    #if os(iOS)
-                                    .textInputAutocapitalization(.never)
-                                    #endif
-                                } else {
-                                    SecureField(text: $password) {
-                                        Text("Master Password", bundle: .vaultUI)
-                                    }
-                                }
-                            }
-                            .textFieldStyle(.plain)
-                            .disablePasswordAutoFill()
-                            .privacySensitive()
-                            .focused($isFocused)
-                            .onSubmit { submit() }
-
-                            Button {
-                                revealPassword.toggle()
-                                isFocused = true
-                            } label: {
-                                Image(systemName: revealPassword ? "eye.slash" : "eye")
-                                    .foregroundStyle(.secondary)
-                                    #if os(iOS)
-                                    .frame(
-                                        minWidth: VaultTokens.Spacing.minTouchTarget,
-                                        minHeight: VaultTokens.Spacing.minTouchTarget
-                                    )
-                                    #else
-                                    .frame(minWidth: 28, minHeight: 28)
-                                    #endif
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(Text(revealPassword ? "Hide password" : "Show password", bundle: .vaultUI))
-                        }
-                        .padding(.leading, 12)
-                        .padding(.trailing, 4)
-                        .frame(minHeight: 44)
-                        .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
-                        }
-                        .frame(maxWidth: 320)
-
-                        if let errorMessage {
-                            ErrorBannerView(message: errorMessage)
-                                .frame(maxWidth: 320)
-                        }
-
-                        Button { submit() } label: {
-                            if isUnlocking {
-                                ProgressView().controlSize(.small)
-                                    .frame(maxWidth: 260)
-                            } else {
-                                Text(submitTitleKey, bundle: .vaultUI)
-                                    .frame(maxWidth: 260)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.large)
-                        .disabled(isUnlocking || password.isEmpty)
-                    }
-                    .padding(VaultTokens.Spacing.xl)
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
-                }
-                .scrollDismissesKeyboard(.interactively)
-            }
-            .background(VaultTokens.Colors.groupedBackground)
-            #if os(macOS)
-            .frame(minWidth: 380, minHeight: 420)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .cancel) {
-                        unlockTask?.cancel()
-                        unlockTask = nil
-                        password = ""
-                        revealPassword = false
-                        didComplete = true
-                        onCancel()
-                    }
-                    .keyboardShortcut(.cancelAction)
-                }
-            }
-            .onAppear { isFocused = true }
-            .onDisappear {
-                unlockTask?.cancel()
-                unlockTask = nil
-                password = ""
-                revealPassword = false
-                if !didComplete {
-                    onCancel()
-                }
-            }
-        }
-    }
-
-    private func submit() {
-        let candidate = password
-        guard !candidate.isEmpty, !isUnlocking else { return }
-        isUnlocking = true
-        errorMessage = nil
-        password = ""
-        revealPassword = false
-        unlockTask?.cancel()
-        unlockTask = Task { @MainActor in
-            do {
-                try await onUnlock(candidate)
-                didComplete = true
-                unlockTask = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                unlockTask = nil
-                isUnlocking = false
-                errorMessage = error.localizedDescription
-                isFocused = true
-            }
-        }
     }
 }

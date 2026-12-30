@@ -1414,7 +1414,7 @@ public extension View {
 }
 
 #if os(macOS)
-extension View {
+public extension View {
     /// Renders a consistent muted placeholder behind macOS `.plain` text/secure fields,
     /// avoiding AppKit's bright unfocused placeholder tint on inactive windows.
     func macPlaceholder<P: View>(

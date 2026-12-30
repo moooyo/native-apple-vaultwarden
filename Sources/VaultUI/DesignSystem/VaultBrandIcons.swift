@@ -21,7 +21,7 @@ public struct OpenVaultAppIconTile: View {
                 endPoint: .bottom
             )
             : LinearGradient(
-                colors: [Color.white, Color(red: 0.933, green: 0.949, blue: 0.980)],
+                colors: [Color(red: 0.133, green: 0.145, blue: 0.192), Color(red: 0.067, green: 0.075, blue: 0.106)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -36,13 +36,13 @@ public struct OpenVaultAppIconTile: View {
                 shape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
             } else {
                 shape.strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10),
+                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.10),
                     lineWidth: 0.5
                 )
             }
         }
         .shadow(
-            color: colorScheme == .dark ? Color.black.opacity(0.45) : Color(red: 0.094, green: 0.251, blue: 0.745).opacity(0.16),
+            color: colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.22),
             radius: size >= 64 ? 14 : 6,
             y: size >= 64 ? 6 : 2
         )

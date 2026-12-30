@@ -7,21 +7,41 @@ import SwiftUI
 /// Unlike SwiftUI's `SecureField` paired with `@FocusState`, becoming first responder with
 /// seeded text (e.g. when the user starts typing while Touch ID is active) places the insertion
 /// caret at the end instead of selecting all text and overwriting the first typed character.
-struct MacSecurePasswordField: NSViewRepresentable {
-    @Binding var text: String
-    var isFocused: Binding<Bool>?
-    var focusTrigger: Int = 0
-    var autoFocus: Bool = true
-    var isDisabled: Bool = false
-    var accessibilityLabel: String
-    var onSubmit: () -> Void
-    var onCancel: (() -> Bool)?
+public struct MacSecurePasswordField: NSViewRepresentable {
+    @Binding public var text: String
+    public var isFocused: Binding<Bool>?
+    public var focusTrigger: Int
+    public var autoFocus: Bool
+    public var isDisabled: Bool
+    public var accessibilityLabel: String
+    public var onSubmit: () -> Void
+    public var onCancel: (() -> Bool)?
 
-    func makeCoordinator() -> Coordinator {
+    public init(
+        text: Binding<String>,
+        isFocused: Binding<Bool>? = nil,
+        focusTrigger: Int = 0,
+        autoFocus: Bool = true,
+        isDisabled: Bool = false,
+        accessibilityLabel: String,
+        onSubmit: @escaping () -> Void,
+        onCancel: (() -> Bool)? = nil
+    ) {
+        self._text = text
+        self.isFocused = isFocused
+        self.focusTrigger = focusTrigger
+        self.autoFocus = autoFocus
+        self.isDisabled = isDisabled
+        self.accessibilityLabel = accessibilityLabel
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+    }
+
+    public func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> CaretEndSecureTextField {
+    public func makeNSView(context: Context) -> CaretEndSecureTextField {
         let field = CaretEndSecureTextField()
         field.isBordered = false
         field.drawsBackground = false
@@ -45,7 +65,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
         return field
     }
 
-    func updateNSView(_ field: CaretEndSecureTextField, context: Context) {
+    public func updateNSView(_ field: CaretEndSecureTextField, context: Context) {
         context.coordinator.parent = self
         field.autoFocusOnAttach = autoFocus
         if field.isEnabled != !isDisabled {
@@ -72,11 +92,11 @@ struct MacSecurePasswordField: NSViewRepresentable {
         }
     }
 
-    final class CaretEndSecureTextField: NSSecureTextField {
+    public final class CaretEndSecureTextField: NSSecureTextField {
         var autoFocusOnAttach = true
         private var didAutoFocus = false
 
-        override func viewDidMoveToWindow() {
+        public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil, autoFocusOnAttach, !didAutoFocus else { return }
             didAutoFocus = true
@@ -108,7 +128,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTextFieldDelegate {
+    public final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: MacSecurePasswordField
         var shouldCollapseSelectionOnBeginEditing = false
         var lastFocusTrigger = 0
@@ -117,7 +137,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
             self.parent = parent
         }
 
-        func controlTextDidBeginEditing(_ obj: Notification) {
+        public func controlTextDidBeginEditing(_ obj: Notification) {
             if shouldCollapseSelectionOnBeginEditing,
                let field = obj.object as? CaretEndSecureTextField {
                 shouldCollapseSelectionOnBeginEditing = false
@@ -132,7 +152,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
             }
         }
 
-        func controlTextDidEndEditing(_ obj: Notification) {
+        public func controlTextDidEndEditing(_ obj: Notification) {
             if let isFocused = parent.isFocused {
                 DispatchQueue.main.async {
                     if isFocused.wrappedValue {
@@ -142,7 +162,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
             }
         }
 
-        func controlTextDidChange(_ obj: Notification) {
+        public func controlTextDidChange(_ obj: Notification) {
             guard let field = obj.object as? NSTextField else { return }
             shouldCollapseSelectionOnBeginEditing = false
             if parent.text != field.stringValue {
@@ -150,7 +170,7 @@ struct MacSecurePasswordField: NSViewRepresentable {
             }
         }
 
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             switch commandSelector {
             case #selector(NSResponder.insertNewline(_:)):
                 parent.onSubmit()
