@@ -214,6 +214,7 @@ struct AutoFillUnlockControl: View {
                     .contentTransition(.opacity)
                     .transition(.opacity.combined(with: .offset(y: -6)))
                 } else {
+                    let showsFocusRing = isPasswordFieldFocused && isWindowForeground
                     HStack(spacing: 6) {
                         MacSecurePasswordField(
                             text: $password,
@@ -275,13 +276,20 @@ struct AutoFillUnlockControl: View {
                     .padding(.trailing, 4)
                     .frame(width: 280, height: 36)
                     .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+                    .clipShape(fieldShape)
                     .overlay {
                         fieldShape.strokeBorder(
-                            isPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                            lineWidth: isPasswordFieldFocused ? 2 : (contrast == .increased ? 1 : 0.5)
+                            showsFocusRing ? Color.accentColor.opacity(0.80) : VaultTokens.Colors.separator,
+                            lineWidth: showsFocusRing ? 1.75 : (contrast == .increased ? 1 : 0.5)
                         )
                     }
-                    .clipShape(fieldShape)
+                    .overlay {
+                        if showsFocusRing {
+                            fieldShape
+                                .stroke(Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 3.5)
+                                .padding(-1.5)
+                        }
+                    }
                     .vaultShake(trigger: biometricFailed ? 0 : shakeTrigger)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                 }

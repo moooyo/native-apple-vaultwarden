@@ -76,6 +76,7 @@ public struct MacSSHApprovalPanelContent: View {
     @State private var callingAppIcon: NSImage
     @State private var errorMessage: String?
     @State private var shakeTrigger = 0
+    @State private var isPasswordFieldFocused = false
     @State private var passwordFocusTrigger = 0
     @FocusState private var isKeyCaptureFocused: Bool
 
@@ -442,9 +443,12 @@ public struct MacSSHApprovalPanelContent: View {
     }
 
     private var passwordFieldCapsule: some View {
-        HStack(spacing: 6) {
+        let fieldShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let showsFocusRing = isPasswordFieldFocused && isWindowForeground
+        return HStack(spacing: 6) {
             MacSecurePasswordField(
                 text: $password,
+                isFocused: $isPasswordFieldFocused,
                 focusTrigger: passwordFocusTrigger,
                 autoFocus: true,
                 isDisabled: isPasswordBusy,
@@ -496,15 +500,21 @@ public struct MacSSHApprovalPanelContent: View {
         .padding(.leading, 14)
         .padding(.trailing, 4)
         .frame(width: 280, height: 36)
-        .background(
-            VaultTokens.Colors.cardBackground,
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(VaultTokens.Colors.separator, lineWidth: contrast == .increased ? 1 : 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(VaultTokens.Colors.cardBackground, in: fieldShape)
+        .clipShape(fieldShape)
+        .overlay {
+            fieldShape.strokeBorder(
+                showsFocusRing ? Color.accentColor.opacity(0.80) : VaultTokens.Colors.separator,
+                lineWidth: showsFocusRing ? 1.75 : (contrast == .increased ? 1 : 0.5)
+            )
+        }
+        .overlay {
+            if showsFocusRing {
+                fieldShape
+                    .stroke(Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 3.5)
+                    .padding(-1.5)
+            }
+        }
         .vaultShake(trigger: shakeTrigger)
     }
 
