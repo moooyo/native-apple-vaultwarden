@@ -518,12 +518,21 @@ public struct UnlockScreen: View {
                         .padding(.trailing, 5)
                         .frame(width: 280, height: 36)
                         .background(VaultTokens.Colors.cardBackground, in: fieldShape)
-                        .overlay(
+                        .clipShape(fieldShape)
+                        .overlay {
+                            let showsFocusRing = isMacPasswordFieldFocused && isWindowForeground
                             fieldShape.strokeBorder(
-                                isMacPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                                lineWidth: isMacPasswordFieldFocused ? 2 : 0.5
+                                showsFocusRing ? Color.accentColor.opacity(0.80) : VaultTokens.Colors.separator,
+                                lineWidth: showsFocusRing ? 1.75 : 0.5
                             )
-                        )
+                        }
+                        .overlay {
+                            if isMacPasswordFieldFocused && isWindowForeground {
+                                fieldShape
+                                    .stroke(Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24), lineWidth: 3.5)
+                                    .padding(-1.5)
+                            }
+                        }
                         .contentShape(fieldShape)
                         .onTapGesture {}
                         .vaultShake(trigger: passwordFailed ? failCount : 0)

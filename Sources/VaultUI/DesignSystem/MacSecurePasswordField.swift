@@ -60,6 +60,10 @@ public struct MacSecurePasswordField: NSViewRepresentable {
         field.isEnabled = !isDisabled
         field.autoFocusOnAttach = autoFocus
         field.delegate = context.coordinator
+        let coordinator = context.coordinator
+        field.onFocusChanged = { [weak coordinator] focused in
+            coordinator?.reportFocus(focused)
+        }
         context.coordinator.shouldCollapseSelectionOnBeginEditing = !text.isEmpty
         context.coordinator.lastFocusTrigger = focusTrigger
         return field
@@ -68,6 +72,10 @@ public struct MacSecurePasswordField: NSViewRepresentable {
     public func updateNSView(_ field: CaretEndSecureTextField, context: Context) {
         context.coordinator.parent = self
         field.autoFocusOnAttach = autoFocus
+        let coordinator = context.coordinator
+        field.onFocusChanged = { [weak coordinator] focused in
+            coordinator?.reportFocus(focused)
+        }
         if field.isEnabled != !isDisabled {
             field.isEnabled = !isDisabled
         }
@@ -94,7 +102,21 @@ public struct MacSecurePasswordField: NSViewRepresentable {
 
     public final class CaretEndSecureTextField: NSSecureTextField {
         var autoFocusOnAttach = true
+        var onFocusChanged: ((Bool) -> Void)?
         private var didAutoFocus = false
+
+        public override func becomeFirstResponder() -> Bool {
+            let became = super.becomeFirstResponder()
+            if became {
+                onFocusChanged?(true)
+            }
+            return became
+        }
+
+        public override func textDidEndEditing(_ notification: Notification) {
+            super.textDidEndEditing(notification)
+            onFocusChanged?(false)
+        }
 
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -108,12 +130,18 @@ public struct MacSecurePasswordField: NSViewRepresentable {
             if window.firstResponder !== currentEditor() {
                 window.makeFirstResponder(self)
             }
+            if window.firstResponder === currentEditor() || window.firstResponder === self {
+                onFocusChanged?(true)
+            }
             collapseSelectionToEnd()
             if window.firstResponder !== currentEditor() {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isEnabled, let window = self.window else { return }
                     if window.firstResponder !== self.currentEditor() {
                         window.makeFirstResponder(self)
+                    }
+                    if window.firstResponder === self.currentEditor() || window.firstResponder === self {
+                        self.onFocusChanged?(true)
                     }
                     self.collapseSelectionToEnd()
                 }
@@ -137,29 +165,26 @@ public struct MacSecurePasswordField: NSViewRepresentable {
             self.parent = parent
         }
 
+        func reportFocus(_ focused: Bool) {
+            guard let isFocused = parent.isFocused else { return }
+            DispatchQueue.main.async {
+                if isFocused.wrappedValue != focused {
+                    isFocused.wrappedValue = focused
+                }
+            }
+        }
+
         public func controlTextDidBeginEditing(_ obj: Notification) {
             if shouldCollapseSelectionOnBeginEditing,
                let field = obj.object as? CaretEndSecureTextField {
                 shouldCollapseSelectionOnBeginEditing = false
                 field.collapseSelectionToEnd()
             }
-            if let isFocused = parent.isFocused {
-                DispatchQueue.main.async {
-                    if !isFocused.wrappedValue {
-                        isFocused.wrappedValue = true
-                    }
-                }
-            }
+            reportFocus(true)
         }
 
         public func controlTextDidEndEditing(_ obj: Notification) {
-            if let isFocused = parent.isFocused {
-                DispatchQueue.main.async {
-                    if isFocused.wrappedValue {
-                        isFocused.wrappedValue = false
-                    }
-                }
-            }
+            reportFocus(false)
         }
 
         public func controlTextDidChange(_ obj: Notification) {
