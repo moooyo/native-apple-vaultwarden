@@ -457,10 +457,7 @@ extension AutoLockPolicy {
         case .minutes(1): Text("1 minute", bundle: .module)
         case .minutes(60): Text("1 hour", bundle: .module)
         case .minutes(let m): Text("\(m) minutes", bundle: .module)
-        case .onSystemIdle(let m): Text("On system idle (\(m) min)", bundle: .module)
         case .onSleep: Text("On System Sleep", bundle: .module)
-        case .onScreenLock: Text("On Screen Lock", bundle: .module)
-        case .onRestart: Text("On App Restart", bundle: .module)
         case .never: Text("Never", bundle: .module)
         }
     }

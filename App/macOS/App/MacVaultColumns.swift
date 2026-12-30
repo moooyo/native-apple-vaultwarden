@@ -385,9 +385,7 @@ struct MacVaultDetailColumnView: View {
         default:
             if store.selectedCipherIDs.count > 1 {
                 MacBulkSelectionDetailView(store: store, selectedIDs: store.selectedCipherIDs)
-                    .macDetailToolbarSearch(toolbarSearch) {
-                        appState.selectFirstDisplayedItem()
-                    }
+                    .macDetailToolbarSearch(toolbarSearch)
             } else if let selectedID = store.selectedCipherID {
                 ItemDetailScreen(
                     store: store,
@@ -416,9 +414,7 @@ struct MacVaultDetailColumnView: View {
                     Label { Text("No Item Selected", bundle: .vaultUI) } icon: { Image(systemName: "lock.shield") }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .macDetailToolbarSearch(toolbarSearch) {
-                    appState.selectFirstDisplayedItem()
-                }
+                .macDetailToolbarSearch(toolbarSearch)
             }
         }
     }
@@ -471,10 +467,7 @@ private struct MacBulkFolderMenuContent: View {
 }
 
 private extension View {
-    func macDetailToolbarSearch(
-        _ search: MacToolbarSearchConfig?,
-        onSubmitOrArrowDown: (() -> Void)? = nil
-    ) -> some View {
+    func macDetailToolbarSearch(_ search: MacToolbarSearchConfig?) -> some View {
         toolbar {
             ToolbarSpacer(.flexible, placement: .primaryAction)
             if let search {
@@ -483,7 +476,7 @@ private extension View {
                         text: search.text,
                         isPresented: search.isPresented,
                         prompt: search.prompt,
-                        onSubmitOrArrowDown: onSubmitOrArrowDown
+                        onSubmitOrArrowDown: search.onSubmitOrArrowDown
                     )
                 }
             }

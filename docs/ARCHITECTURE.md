@@ -40,7 +40,7 @@ Single database (`openvault.sqlite3`, `0o600`, `journal_mode=DELETE`, `synchrono
 | Table | Purpose | Security |
 | --- | --- | --- |
 | `kv` | Singleton JSON blobs keyed by name (`account`, `policy`, `local_state`, `local_rev`) | Server-wrapped `EncString` user key; OAuth refresh tokens, 2FA remembered-device tokens, and Homelab custom HTTP headers live strictly in shared Data Protection Keychain; generator history entries are E2EE `EncString` under `UserKey`; `local_rev` enables O(1) cross-process staleness detection between AutoFill and host apps |
-| `ciphers` | Personal E2EE `CipherResponse` JSON keyed by `id` (indexed by `type` for direct AutoFill login queries; single source of truth without duplicate `folder_id` column) | Bitwarden E2EE `EncString` verbatim |
+| `ciphers` | Personal E2EE `CipherResponse` JSON keyed by `id` with indexed metadata columns (`type`, `folder_id`, `is_active`, `reprompt`, `has_passkeys`) for fast AutoFill queries and folder deletion | Bitwarden E2EE `EncString` verbatim |
 | `folders` | Personal E2EE `FolderResponse` keyed by `id` | Bitwarden E2EE `EncString` verbatim |
 
 ---

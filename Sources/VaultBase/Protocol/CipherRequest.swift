@@ -17,7 +17,6 @@ public struct CipherRequest: Codable, Sendable, Equatable {
     public var fields: [FieldModel]?
     public var passwordHistory: [PasswordHistoryModel]?
     public var lastKnownRevision: RevisionTimestamp?
-    public var lastKnownRevisionDate: Date? { lastKnownRevision?.date }
     public var encryptedFor: String?
 
     public init(

@@ -157,10 +157,6 @@ public enum PublicSuffixList {
 
     private static let cache = Mutex<RuleTable?>(nil)
 
-    package static var isCacheLoadedForTesting: Bool {
-        cache.withLock { $0 != nil }
-    }
-
     private static func currentTable() -> RuleTable {
         if let existing = cache.withLock({ $0 }) {
             return existing
@@ -182,13 +178,6 @@ public enum PublicSuffixList {
     /// Releases the cached PSL rule table to reclaim RAM under memory pressure.
     public static func evictCache() {
         cache.withLock { $0 = nil }
-    }
-
-    /// Returns the public-suffix label count for lowercase ASCII/Punycode `labels` (left-to-right),
-    /// implementing the full Mozilla PSL precedence (exception `!` > exact / wildcard `*` > default 1).
-    public static func publicSuffixLabelCount(for labels: [String]) -> Int {
-        guard !labels.isEmpty else { return 0 }
-        return publicSuffixLabelCount(forHost: labels.joined(separator: "."))
     }
 
     /// Returns the public-suffix label count directly from a normalized lowercase ASCII/Punycode

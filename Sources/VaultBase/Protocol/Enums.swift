@@ -49,10 +49,7 @@ public enum TwoFactorProvider: Int, Codable, Sendable, Equatable, Hashable, Case
 public enum AutoLockPolicy: Equatable, Hashable, Sendable, Codable {
     case immediately
     case minutes(Int)
-    case onSystemIdle(Int)
     case onSleep
-    case onScreenLock
-    case onRestart
     case never
 }
 

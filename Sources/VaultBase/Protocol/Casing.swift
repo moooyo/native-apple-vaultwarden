@@ -244,16 +244,6 @@ public struct Failable<T: Decodable>: Decodable {
     public let value: T?
     public let error: String?
 
-    public init(value: T) {
-        self.value = value
-        self.error = nil
-    }
-
-    public init(error: String) {
-        self.value = nil
-        self.error = error
-    }
-
     public init(from decoder: any Decoder) throws {
         do {
             self.value = try T(from: decoder)

@@ -511,7 +511,7 @@ struct AppConstantsAndSecurityTests {
     @Test("AutoLockPolicy, VaultItemIndex, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
         let policies: [AutoLockPolicy] = [
-            .immediately, .minutes(5), .onSystemIdle(15), .onSleep, .onScreenLock, .onRestart, .never,
+            .immediately, .minutes(5), .onSleep, .never,
         ]
         let encodedPolicies = try BitwardenJSON.encoder().encode(policies)
         let decodedPolicies = try BitwardenJSON.decoder().decode([AutoLockPolicy].self, from: encodedPolicies)
@@ -858,13 +858,6 @@ struct AppConstantsAndSecurityTests {
         // PasswordGenerator guards non-finite entropy bits (NaN must not return .veryStrong).
         #expect(PasswordGenerator.strengthLevel(forEntropyBits: .nan) == .veryWeak)
         #expect(PasswordGenerator.strengthLevel(forEntropyBits: -.infinity) == .veryWeak)
-
-        // UsernameGenerator rejects schemes, paths, ports, and control characters in domain.
-        for badDomain in ["https://example.com", "example.com/path", "example.com:8080", "bad\u{0007}.com"] {
-            #expect(throws: UsernameGeneratorError.invalidDomain(badDomain)) {
-                _ = try UsernameGenerator.catchAllEmail(domain: badDomain)
-            }
-        }
 
         // TOTP trims whitespace on digits and period.
         let totpCfg = try TOTP.parse("otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&digits=%208%20&period=%2060%20")

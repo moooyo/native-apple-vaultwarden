@@ -236,10 +236,6 @@ public struct SSHPublicKey: Sendable, Equatable, Hashable {
         self.comment = comment
     }
 
-    public var sha256Fingerprint: String {
-        Self.sha256Fingerprint(for: wireBlob)
-    }
-
     public static func sha256Fingerprint(for wireBlob: Data) -> String {
         let digest = SHA256.hash(data: wireBlob)
         let b64 = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
@@ -562,13 +558,6 @@ public enum SSHSignSummary {
         public var sessionID: Data? {
             if case .userauth(_, let sid, _) = kind {
                 return sid
-            }
-            return nil
-        }
-
-        public var hostKeyBlob: Data? {
-            if case .userauth(_, _, let hostKeyBlob) = kind {
-                return hostKeyBlob
             }
             return nil
         }

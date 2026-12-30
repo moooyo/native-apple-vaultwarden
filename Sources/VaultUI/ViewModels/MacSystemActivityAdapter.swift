@@ -1,6 +1,5 @@
 #if os(macOS)
 import AppKit
-import CoreGraphics
 import Foundation
 
 /// Thin macOS AppKit/NSWorkspace signal adapter forwarding local input events, system sleep,
@@ -45,13 +44,6 @@ public final class MacSystemActivityAdapter {
 
     isolated deinit {
         stop()
-    }
-
-    public nonisolated static func systemIdleSeconds() -> TimeInterval {
-        CGEventSource.secondsSinceLastEventType(
-            .combinedSessionState,
-            eventType: CGEventType(rawValue: ~0)!
-        )
     }
 
     public func start() {

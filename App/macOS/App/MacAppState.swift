@@ -93,7 +93,6 @@ final class MacAppState {
     private(set) var database: VaultDatabase?
     private(set) var engine: VaultEngine?
     private(set) var store: VaultStore?
-    private(set) var timeoutCoordinator: SessionTimeoutCoordinator?
     private(set) var activityAdapter: MacSystemActivityAdapter?
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let activeWebsiteDetector = MacActiveWebsiteDetector()
@@ -221,10 +220,7 @@ final class MacAppState {
             }
             await result.engine.restoreSSHAgentIfPersisted()
 
-            let timeout = SessionTimeoutCoordinator(
-                store: store,
-                systemIdleSeconds: { MacSystemActivityAdapter.systemIdleSeconds() }
-            )
+            let timeout = SessionTimeoutCoordinator(store: store)
             let activity = MacSystemActivityAdapter(coordinator: timeout)
 
             // Resolve persisted account, policy, and biometric availability before exposing
@@ -238,7 +234,6 @@ final class MacAppState {
             self.database = result.database
             self.engine = result.engine
             self.store = store
-            self.timeoutCoordinator = timeout
             self.activityAdapter = activity
             self.bootstrapError = nil
 

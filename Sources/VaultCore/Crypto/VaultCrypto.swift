@@ -36,10 +36,6 @@ public struct ResolvedAttachmentDecryption: Sendable {
 
 /// Pure, stateless Bitwarden E2EE cryptographic operations operating directly on typed `EncString`s.
 public enum VaultCrypto {
-    public enum MissingKeyStrategy: Sendable, Equatable {
-        case placeholder(name: String = "[Unreadable Item]")
-    }
-
     // MARK: - Master Password Unlock & Verification
 
     public static func unwrapUserKey(
@@ -133,8 +129,7 @@ public enum VaultCrypto {
 
     public static func buildItemIndex(
         from cipher: CipherResponse,
-        using userKey: SymmetricCryptoKey,
-        missingKeyStrategy: MissingKeyStrategy = .placeholder()
+        using userKey: SymmetricCryptoKey
     ) throws -> VaultItemIndex? {
         guard !userKey.isErased else { throw CryptoError.keyErased }
         guard cipher.organizationId == nil else { return nil }
@@ -145,22 +140,19 @@ public enum VaultCrypto {
         } catch CryptoError.keyErased {
             throw CryptoError.keyErased
         } catch {
-            switch missingKeyStrategy {
-            case .placeholder(let name):
-                return VaultItemIndex(
-                    id: cipher.id,
-                    type: cipher.type,
-                    name: name,
-                    folderID: cipher.folderId,
-                    favorite: cipher.favorite,
-                    reprompt: cipher.reprompt,
-                    hasAttachments: !(cipher.attachments ?? []).isEmpty,
-                    revisionDate: cipher.revisionDate,
-                    creationDate: cipher.creationDate,
-                    deletedDate: cipher.deletedDate,
-                    archivedDate: cipher.archivedDate
-                )
-            }
+            return VaultItemIndex(
+                id: cipher.id,
+                type: cipher.type,
+                name: "[Unreadable Item]",
+                folderID: cipher.folderId,
+                favorite: cipher.favorite,
+                reprompt: cipher.reprompt,
+                hasAttachments: !(cipher.attachments ?? []).isEmpty,
+                revisionDate: cipher.revisionDate,
+                creationDate: cipher.creationDate,
+                deletedDate: cipher.deletedDate,
+                archivedDate: cipher.archivedDate
+            )
         }
         let key = resolved.key
         defer { if resolved.ownsKey { key.erase() } }

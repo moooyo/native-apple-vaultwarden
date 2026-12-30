@@ -59,10 +59,6 @@ public struct CredentialKey: Sendable {
         }
     }
 
-    public init(algorithm: COSEAlgorithm = .es256) throws {
-        self = try Self.generate(algorithm: algorithm)
-    }
-
     /// Imports an ES256 (P-256) or EdDSA (Ed25519) credential key from standard PKCS#8 DER bytes.
     public init(pkcs8Representation der: Data) throws {
         if der.count == Self.ed25519PKCS8v1Prefix.count + 32,

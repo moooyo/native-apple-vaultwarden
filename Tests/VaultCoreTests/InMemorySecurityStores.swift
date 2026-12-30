@@ -11,29 +11,23 @@ public final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Send
 
     private let lock = NSLock()
     private var storage: [Key: Data] = [:]
-    private var nextSetError: SecurityBridgeError?
-    private var nextGetError: SecurityBridgeError?
-    private var nextRemoveError: SecurityBridgeError?
 
     public init() {}
 
     public func set(_ data: Data, account: String, accessGroup: String) async throws {
-        try lock.withLock {
-            if let error = nextSetError { nextSetError = nil; throw error }
+        lock.withLock {
             storage[Key(accessGroup: accessGroup, account: account)] = data
         }
     }
 
     public func get(account: String, accessGroup: String) async throws -> Data? {
-        try lock.withLock {
-            if let error = nextGetError { nextGetError = nil; throw error }
-            return storage[Key(accessGroup: accessGroup, account: account)]
+        lock.withLock {
+            storage[Key(accessGroup: accessGroup, account: account)]
         }
     }
 
     public func remove(account: String, accessGroup: String) async throws {
-        try lock.withLock {
-            if let error = nextRemoveError { nextRemoveError = nil; throw error }
+        _ = lock.withLock {
             storage.removeValue(forKey: Key(accessGroup: accessGroup, account: account))
         }
     }
@@ -41,10 +35,6 @@ public final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Send
     public func rawValue(account: String, accessGroup: String) -> Data? {
         lock.withLock { storage[Key(accessGroup: accessGroup, account: account)] }
     }
-
-    public func injectNextSetError(_ error: SecurityBridgeError?) { lock.withLock { nextSetError = error } }
-    public func injectNextGetError(_ error: SecurityBridgeError?) { lock.withLock { nextGetError = error } }
-    public func injectNextRemoveError(_ error: SecurityBridgeError?) { lock.withLock { nextRemoveError = error } }
 }
 
 public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sendable {
@@ -63,7 +53,6 @@ public final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchec
     public init() {}
 
     public var unwrapCount: Int { lock.withLock { _unwrapCount } }
-    public var keyCount: Int { lock.withLock { keys.count } }
 
     public func createBiometricKey(tag: String, accessGroup: String) async throws {
         lock.withLock {

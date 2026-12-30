@@ -9,11 +9,6 @@ extension VaultEngine {
         (try? await database.recentServers()) ?? []
     }
 
-    @discardableResult
-    public func recordRecentServer(url: String) async -> [RecentServerRecord] {
-        (try? await database.recordRecentServer(url: url)) ?? []
-    }
-
     // MARK: - Bitwarden Send CRUD
 
     @discardableResult
